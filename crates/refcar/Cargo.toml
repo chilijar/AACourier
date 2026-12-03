@@ -1,0 +1,18 @@
+[package]
+name = "refcar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "参考车机：以 carplayd 参照实现（公有领域、真机验证）驱动的 TCP 车机角色，对拍 AACourier 的协议栈"
+
+[dependencies]
+carplay-iap2-core = { path = "../../vendor/carplayd-iap2-core" }
+carplay-metadata = { path = "../../vendor/carplayd-metadata" }
+rgi = { path = "../rgi" }
+
+[[bin]]
+name = "refcar"
+path = "src/bin/refcar.rs"
+
+[dev-dependencies]
+courier = { path = "../courier" }
