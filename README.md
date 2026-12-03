@@ -35,9 +35,15 @@
 
 ```
 crates/
-└── rgi/     # RGI 信件编码：语义模型（枚举对齐 Apple 规格）、TLV 构造、固定信件（Phase 1a）
-             #   10 项单测：TLV roundtrip / 嵌套组 / 重复组列表语义 / 机动枚举线上值 / 固定信件三消息结构
+├── rgi/      # RGI 信件编码：语义模型、TLV 构造、固定信件
+├── iap2/     # 信封：链路层（SOP 成帧/校验/seq-ack/SYN，真机抓包向量对齐）
+│             #   + CourierSession 状态机（流式收包/DETECT 容忍/0x5200-0x5203）
+├── testcar/  # 假车机：TCP 车机角色驱动（握手→订阅→信件逐项语义校验→停订）
+└── courier/  # Courier 客户端：TCP 实验室模式 demo（固定信件），后续生长为无线 iPhone 角色
 ```
+
+双进程 wire 级闭环（`cargo run --bin testcar` + `cargo run --bin courier-demo`）与
+28 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错。
 
 ## 许可证
 

@@ -76,6 +76,27 @@ impl Link {
         pkt
     }
 
+    /// 构造 SYN-ACK（SYN|ACK 同置，链路建立应答，消耗一个 seq）。
+    /// 手机角色收到车机 SYN 后以此应答。
+    pub fn build_syn_ack(&mut self, params: &[u8; 16]) -> Vec<u8> {
+        let total = 9 + 16 + 1;
+        let mut pkt = vec![
+            SOP1,
+            SOP2,
+            (total >> 8) as u8,
+            (total & 0xff) as u8,
+            CTL_SYN | CTL_ACK,
+            self.my_seq,
+            self.peer_seq,
+            0,
+        ];
+        self.my_seq = self.my_seq.wrapping_add(1);
+        pkt.push(cks(&pkt[..8]));
+        pkt.extend_from_slice(params);
+        pkt.push(cks(params));
+        pkt
+    }
+
     /// 构造控制会话消息包（消耗一个 seq）。
     pub fn build_msg(&mut self, sess: u8, msg_id: u16, body: &[u8]) -> Vec<u8> {
         let payload = msg_payload(msg_id, body);
@@ -173,6 +194,98 @@ pub fn packet_len(b: &[u8]) -> Option<usize> {
         return None;
     }
     Some(declared)
+}
+
+/// 缓冲区帧头状态（流式接收用：区分"等更多字节"与"跳过坏头"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameState {
+    /// 完整帧可解析，携带其长度。
+    Complete(usize),
+    /// 帧头或帧体尚未到齐，等待更多字节。
+    Incomplete,
+    /// 非帧数据，调用方应跳过。
+    Skip,
+}
+
+/// 判定缓冲区开头的帧状态。DETECT 前缀的部分到达按 Incomplete 等待。
+pub fn frame_state(b: &[u8]) -> FrameState {
+    if b.is_empty() {
+        return FrameState::Incomplete;
+    }
+    if b[0] != SOP1 {
+        return FrameState::Skip;
+    }
+    if b.len() >= 2 && b[1] == SOP2 {
+        if b.len() < 9 {
+            return FrameState::Incomplete;
+        }
+        let declared = ((b[2] as usize) << 8) | b[3] as usize;
+        if declared < 9 {
+            return FrameState::Skip;
+        }
+        if b.len() < declared {
+            return FrameState::Incomplete;
+        }
+        return FrameState::Complete(declared);
+    }
+    // b[0]==FF：DETECT 前缀（FF 55…）部分到达则等待
+    if b.len() < 2 {
+        return FrameState::Incomplete;
+    }
+    let detect_prefix = DETECT.len().min(b.len());
+    if b[..detect_prefix] == DETECT[..detect_prefix] && b.len() < DETECT.len() {
+        return FrameState::Incomplete;
+    }
+    FrameState::Skip
+}
+
+/// 流式接收泵：缓冲字节、走完整帧、容忍 DETECT 前导与坏头，供会话层与车机侧测试共用。
+#[derive(Debug, Default)]
+pub struct RxPump {
+    buf: Vec<u8>,
+    /// 累计跳过的坏字节数（监控用）。
+    pub skipped: usize,
+}
+
+impl RxPump {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// 取出下一个完整帧并解析（跳过 DETECT/坏头/坏校验包）。
+    /// `None` = 需要更多字节。
+    pub fn next_packet(&mut self, link: &mut Link) -> Option<Rx> {
+        loop {
+            if self.buf.starts_with(&DETECT) {
+                self.buf.drain(..DETECT.len());
+                continue;
+            }
+            match frame_state(&self.buf) {
+                FrameState::Incomplete => return None,
+                FrameState::Skip => {
+                    self.buf.remove(0);
+                    self.skipped += 1;
+                }
+                FrameState::Complete(len) => {
+                    let pkt: Vec<u8> = self.buf.drain(..len).collect();
+                    match link.parse(&pkt) {
+                        Some(rx) => return Some(rx),
+                        None => {
+                            self.skipped += len; // 校验失败，整包丢弃
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 从控制会话载荷解析消息 ID（`40 40` 前缀，≥6 字节）。

@@ -1,0 +1,17 @@
+[package]
+name = "testcar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "假车机：TCP 上的最小车机角色驱动，wire 级闭环验证（DETECT/SYN 握手、0x5200 订阅、信件语义校验）"
+
+[dependencies]
+iap2 = { path = "../iap2" }
+rgi = { path = "../rgi" }
+
+[dev-dependencies]
+courier = { path = "../courier" }
+
+[[bin]]
+name = "testcar"
+path = "src/bin/testcar.rs"

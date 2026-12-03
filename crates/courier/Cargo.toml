@@ -1,0 +1,18 @@
+[package]
+name = "courier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Courier 客户端（当前：TCP 实验室模式下的固定信件 demo；后续生长为完整无线 iPhone 角色）"
+
+[dependencies]
+iap2 = { path = "../iap2" }
+rgi = { path = "../rgi" }
+
+[lib]
+name = "courier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "courier-demo"
+path = "src/bin/courier_demo.rs"

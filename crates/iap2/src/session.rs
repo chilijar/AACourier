@@ -1,28 +1,29 @@
 //! Courier 发送会话状态机：信封的驱动器。
 //!
-//! 纯字节逻辑、无 I/O——传输层（TCP 实验室模式 / USB / 无线隧道，后续 crate）喂数据进来、
+//! 纯字节逻辑、无 I/O——传输层（TCP 实验室模式 / USB / 无线隧道）喂数据进来、
 //! 把 `Event::Out` 写出去。职责：
-//! - 收包（支持合并读逐包走）、回裸 ACK、维护 seq/ack
-//! - 识别 RGI 订阅控制（0x5200/0x5203）
+//! - 流式收包（残包缓冲、DETECT 前导容忍、坏头跳过），维护 seq/ack
+//! - 链路建立：收到车机 SYN → 回 SYN-ACK
+//! - 数据帧回裸 ACK；识别 RGI 订阅控制（0x5200/0x5203）
 //! - 把 `rgi::Letter` 打成链路包序列（0x5202 → 0x5204 → 0x5201 顺序由 rgi crate 保证）
 
-use crate::link::{Link, packet_len};
+use crate::link::{Link, RxPump, CTL_ACK, CTL_SYN, SYN_PARAMS};
 use crate::msg::{CtlMessage, StartRouteGuidance, parse_ctl};
 use rgi::letter::{EncodedMessage, Letter};
 
 /// 会话事件：上层（传输层/调度器）消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// 需要写往对端的字节（ACK 等）。
+    /// 需要写往对端的字节（SYN-ACK / 裸 ACK 等）。
     Out(Vec<u8>),
+    /// 收到车机 SYN 并已回 SYN-ACK：链路建立。
+    LinkEstablished,
     /// 车机请求开始接收导航引导。
     Subscribed(StartRouteGuidance),
     /// 车机请求停止。
     Unsubscribed,
     /// 其他收到的控制消息（Identify/认证等，会话建立阶段后续实现）。
     Received { id: u16, body: Vec<u8> },
-    /// 校验失败/非帧数据被丢弃（计数监控用）。
-    Corrupt,
 }
 
 /// 发送会话。
@@ -32,12 +33,12 @@ pub struct CourierSession {
     link: Link,
     sess: u8,
     subscribed: bool,
-    corrupt: u32,
+    pump: RxPump,
 }
 
 impl CourierSession {
     pub fn new(sess: u8) -> Self {
-        Self { link: Link::new(), sess, subscribed: false, corrupt: 0 }
+        Self { link: Link::new(), sess, subscribed: false, pump: RxPump::new() }
     }
 
     /// RGI 是否处于订阅态（决定信件是否该发）。
@@ -45,42 +46,44 @@ impl CourierSession {
         self.subscribed
     }
 
-    pub fn corrupt_count(&self) -> u32 {
-        self.corrupt
+    /// 累计丢弃的坏字节数（监控用）。
+    pub fn corrupt_bytes(&self) -> usize {
+        self.pump.skipped
     }
 
-    /// 喂入收到的原始字节（可为合并的多包）。逐包处理，返回事件序列。
+    /// 喂入收到的原始字节（可为残包/合并包/夹杂 DETECT 前导）。返回事件序列。
+    /// 未构成完整帧的数据留在内部缓冲等待后续字节。
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
+        self.pump.push(bytes);
         let mut events = Vec::new();
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let Some(len) = packet_len(rest) else {
-                // 非 SOP 开头：丢弃整个剩余缓冲（sync 损坏，等下一个帧头）。
-                self.corrupt += 1;
-                break;
-            };
-            let Some(rx) = self.link.parse(rest) else {
-                self.corrupt += 1;
-                break;
-            };
-            // 每个收到的包都回裸 ACK（不消耗 seq）
-            events.push(Event::Out(self.link.build_ack()));
-            if let Some(msg) = parse_ctl(&rx.payload) {
-                match msg {
-                    CtlMessage::StartRouteGuidance(s) => {
-                        self.subscribed = true;
-                        events.push(Event::Subscribed(s));
-                    }
-                    CtlMessage::StopRouteGuidance => {
-                        self.subscribed = false;
-                        events.push(Event::Unsubscribed);
-                    }
-                    CtlMessage::Other { id, body } => {
-                        events.push(Event::Received { id, body });
+        while let Some(rx) = self.pump.next_packet(&mut self.link) {
+            if rx.ctl & CTL_SYN != 0 {
+                // 链路建立阶段
+                if rx.ctl & CTL_ACK == 0 {
+                    // 车机 SYN → 回 SYN-ACK（不回裸 ACK）
+                    events.push(Event::Out(self.link.build_syn_ack(&SYN_PARAMS)));
+                    events.push(Event::LinkEstablished);
+                }
+                // SYN-ACK（我方不主动发 SYN）：忽略
+            } else {
+                // 数据帧：回裸 ACK（不消耗 seq）
+                events.push(Event::Out(self.link.build_ack()));
+                if let Some(msg) = parse_ctl(&rx.payload) {
+                    match msg {
+                        CtlMessage::StartRouteGuidance(s) => {
+                            self.subscribed = true;
+                            events.push(Event::Subscribed(s));
+                        }
+                        CtlMessage::StopRouteGuidance => {
+                            self.subscribed = false;
+                            events.push(Event::Unsubscribed);
+                        }
+                        CtlMessage::Other { id, body } => {
+                            events.push(Event::Received { id, body });
+                        }
                     }
                 }
             }
-            rest = &rest[len..];
         }
         events
     }
@@ -101,6 +104,7 @@ impl CourierSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::{DETECT, Link};
     use crate::msg::pid_start;
     use rgi::letter::fixed_letter;
     use rgi::msg::msg_id;
@@ -128,7 +132,6 @@ mod tests {
         let evs = me.feed(&car_subscribe());
         assert!(me.subscribed());
         assert!(matches!(evs[1], Event::Subscribed(_)));
-        // 有 ACK 要回
         assert!(matches!(&evs[0], Event::Out(b) if b.len() == 9));
 
         // 发信（固定信件：3 条消息 → 3 个链路包）
@@ -159,24 +162,57 @@ mod tests {
         let stop = car_stop();
         bytes.extend_from_slice(&stop);
         let evs = me.feed(&bytes);
-        // 两包 → 2 个 ACK + Subscribed + Unsubscribed
-        assert_eq!(
-            evs.iter()
-                .filter(|e| matches!(e, Event::Out(_)))
-                .count(),
-            2
-        );
+        assert_eq!(evs.iter().filter(|e| matches!(e, Event::Out(_))).count(), 2);
         assert!(evs.iter().any(|e| matches!(e, Event::Subscribed(_))));
         assert!(evs.iter().any(|e| matches!(e, Event::Unsubscribed)));
         assert!(!me.subscribed());
     }
 
     #[test]
-    fn garbage_is_counted_not_panicking() {
+    fn partial_packets_are_held_until_complete() {
+        let mut me = CourierSession::new(0);
+        let pkt = car_subscribe();
+        // 先喂前半
+        let evs = me.feed(&pkt[..pkt.len() / 2]);
+        assert!(evs.is_empty());
+        assert!(!me.subscribed());
+        // 再喂后半
+        me.feed(&pkt[pkt.len() / 2..]);
+        assert!(me.subscribed());
+    }
+
+    #[test]
+    fn detect_preamble_then_syn_handshake() {
+        let mut me = CourierSession::new(0);
+        let mut car = Link::new();
+        // 车机：DETECT 前导 + SYN
+        let mut bytes = DETECT.to_vec();
+        bytes.extend_from_slice(&car.build_syn(&SYN_PARAMS));
+        let evs = me.feed(&bytes);
+        // 期待：SYN-ACK（26 字节）+ LinkEstablished，无裸 ACK
+        assert!(evs.iter().any(|e| matches!(e, Event::LinkEstablished)));
+        let synack = evs
+            .iter()
+            .find_map(|e| match e {
+                Event::Out(b) => Some(b.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(synack.len(), 26);
+        assert_eq!(synack[4] & 0xC0, 0xC0, "SYN|ACK 同置");
+        // DETECT 被吞、不进坏字节计数
+        assert_eq!(me.corrupt_bytes(), 0);
+        // 之后正常控制消息仍可处理
+        me.feed(&car_subscribe());
+        assert!(me.subscribed());
+    }
+
+    #[test]
+    fn garbage_is_skipped_not_panicking() {
         let mut me = CourierSession::new(0);
         let evs = me.feed(&[0xDE, 0xAD, 0xBE, 0xEF]);
         assert!(evs.is_empty());
-        assert_eq!(me.corrupt_count(), 1);
+        assert_eq!(me.corrupt_bytes(), 4);
         // 后续正常包仍可处理
         me.feed(&car_subscribe());
         assert!(me.subscribed());

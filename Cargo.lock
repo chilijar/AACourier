@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "courier"
+version = "0.1.0"
+dependencies = [
+ "iap2",
+ "rgi",
+]
+
+[[package]]
 name = "iap2"
 version = "0.1.0"
 dependencies = [
@@ -12,3 +20,12 @@ dependencies = [
 [[package]]
 name = "rgi"
 version = "0.1.0"
+
+[[package]]
+name = "testcar"
+version = "0.1.0"
+dependencies = [
+ "courier",
+ "iap2",
+ "rgi",
+]
