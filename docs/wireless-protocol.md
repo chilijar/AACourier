@@ -63,7 +63,7 @@ param 17 成对出现。真假车机的识别声明需按此核对。
 | W1 经典蓝牙传输 | 安卓 `BluetoothAdapter` 扫描（EIR UUID 匹配）→ `createRfcommSocketToServiceRecord` → 流接进现有 CourierSession | catplay `catplay_bt`（Linux/BlueZ 侧）；安卓为平台 API | 待做（轻） |
 | W2 WiFi 入网 | `WifiNetworkSpecifier`（用 0x5703 凭据）；弹窗行为已实测（experiments/wifi-probe） | 本项目实验 | 待做（轻） |
 | W3 AirPlay 会话 | mDNS/Bonjour 发现车机 → `/info` → SETUP 协商 → 配对加密段 → 流建立 | catplay `catplay_carplay`/`catplay_fairplay`/`catplay_bonjour` | **实验室闭环 ✅（2026-12-03）**：`crates/airplay` 三条路径全绿（明文管道 / 预配对 `/pair-verify` + ChaCha / 强制配对升级实证），双进程 demo 跑通，实测记录见 §6 |
-| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） | **挂钩已实测触发**（labcar `open_iap2` 每次 SETUP 探测；catplay `init_iap2` → `CsmRemote::airplay()` + `IApSendMessage` 转发为参照），接线待做 |
+| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） | **实验室闭环 ✅（2026-12-04）**：`crates/airplay/src/tunnel.rs` 全链通（识别→认证→订阅→信件→校验→停订），实测记录见 §7 |
 
 W3/W4 是无线角色的工程主体（catplay 对应 crate 的引入与适配）；W1/W2 相对轻
 （平台 API + 已有会话层）。
@@ -102,3 +102,41 @@ W3/W4 是无线角色的工程主体（catplay 对应 crate 的引入与适配�
 **catplay 潜在 bug（绕开，未改 vendor）：** `AirPlayTransmitterProxy::shutdown()`
 里 `handle.abort(); handle.await.unwrap()` 会因 `JoinError::Cancelled` 恐慌——
 demo/测试用 drop 收尾（维护任务随 `AbortOnDropHandle` 中止，连接正常关闭）。
+
+## 7. iAP2 控制隧道实测记录（W4，2026-12-04）
+
+载体：`crates/airplay/src/tunnel.rs`（`run_tunnel` 泵 + 手机侧 `PhoneCsmSession`
++ 车机侧 `CarCsmSession`），测试 `tests/tunnel_handshake.rs` 全绿、双进程 demo
+（`labcar-demo` + `courier-air-demo`）跑通。
+
+**架构（catplay 引擎 + 我们的会话逻辑）：**
+
+```text
+手机侧（airplay::tunnel）                        车机侧（labcar / 真车）
+  AirPlayTransmitterProxy.pop_command()            AirPlayReceiver（catplay 内建）
+    ↕ Command::IApSendMessage（RTSP /command）       ↕ 同一命令通道
+  AsyncClient(server=true) ←—— iAP2 链路 ——→ AsyncClient(server=false)
+    │ catplay link 引擎（手机=链路服务端，              │ catplay link 引擎（车机发起
+    │   车机发起 DETECT/SYN，对齐无线真机形态）          │   DETECT/SYN）
+    ▼                                                 ▼
+  PhoneCsmSession（我方逻辑）                CarCsmSession（我方逻辑）
+  0x1D00 发起 → 收 0x1D01 → 0x1D02          收 0x1D00 → 0x1D01（含 RGI 组件
+  → 0xAA00 → 挑战 → 0xAA05                    与容量声明）→ 认证宽放 → 0x5200
+  → 收 0x5200 → 发信件                        订阅 → 收信件逐项校验 → 0x5203
+```
+
+全链时序（实验室实测）：DETECT 交换 → SYN/SYN-ACK → 链路 Writable →
+识别（210B 声明含 RGI 组件）→ 认证（1024B mock 证书 + 512B mock 签名，宽放）
+→ 0x5200 订阅（30B）→ 信件（94B 机动 / 64B 车道 / 156B 路线）→ 车侧 26 项
+TLV 语义校验全过 → 0x5203 停订。0.03s 完成。
+
+**三项实测发现：**
+
+| # | 发现 | 处置 |
+|---|---|---|
+| 1 | **catplay CSM 注册表内建整个 RGI 族的类型**（0x5200 StartRouteGuidanceUpdates ~ 0x5204 LaneGuidanceInformation，含 RouteGuidanceDisplayComponent 组件与容量字段）——进站方向解码为 typed 包而非 unknown 透传；出站方向 `CsmUnknownPacket`（原始 TLV）同样可编码上线（"proxy mode"） | 两侧会话统一走 `rgi_packet()` 归一化：typed 或 unknown → `(msg_id, TLV 载荷)`，语义层（我方 rgi/iap2 crate）只看 TLV。信件出站保持我方编码（BMW 对齐字节） |
+| 2 | **catplay mpsc 是"缓存槽"语义**：`take()` 只返回 `sleep()` 期间预取的缓存项——泵若不把 `drain.sleep()` 放进 select，出站帧永远拿不到（车侧能工作是因为 receiver 的事件循环自带 drain 的 sleep） | 泵三路 select：`pop_command`（进站）+ `AsyncClient.sleep`（引擎事件）+ `drain.sleep`（出站预取）。此为首版隧道卡死 30s 的根因 |
+| 3 | **iAP2 TLV 字符串为 NUL 终止**（三源实证：catplay `CsmString` 编码补 NUL、carplayd 真机观测解码器容忍去 NUL、Apple 规格 null-terminated）——我方 rgi 编码器此前裸写字符串无 NUL，属真实线格式 bug（对严格解析的真实车机有风险），W4 的 typed 重序列化路径把它暴露出来 | 已修：`rgi::tlv::push_utf8` 补 NUL；新增 `rgi::tlv::utf8_lossy` 容错解码（carplayd 同款容忍度）；identify/wifi/testcar/tunnel 全链解析器同步换用 |
+
+**工程备注：** `iap2::msg::parse_start_body` 转为公开（CSM 隧道与链路成帧两种
+承载共用的 0x5200 体级解析）。

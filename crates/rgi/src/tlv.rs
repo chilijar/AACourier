@@ -49,8 +49,15 @@ impl TlvBuf {
         self.push_raw(pid, &v.to_be_bytes());
     }
 
+    /// 追加 UTF-8 字符串参数：**值尾补 NUL**（iAP2 TLV 的 C 字符串约定）。
+    ///
+    /// 线格式对齐三源实证：catplay `CsmString` 编码补 NUL（真机互操作栈）、
+    /// carplayd 解码器容忍去 NUL（BMW 真机观测）、Apple 规格为 null-terminated。
+    /// 解析侧用 [`utf8_lossy`]（容忍带/不带 NUL）。
     pub fn push_utf8(&mut self, pid: u16, s: &str) {
-        self.push_raw(pid, s.as_bytes());
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        self.push_raw(pid, &v);
     }
 
     /// `uint16[]` 参数：单个组，值为连续 BE16。
@@ -109,6 +116,16 @@ pub fn parse_groups(data: &[u8]) -> Result<Vec<(u16, &[u8])>, TlvError> {
     Ok(out)
 }
 
+/// 容错的 UTF-8 字符串解码：容忍带尾 NUL（iAP2 C 字符串约定）与不带两种形态
+/// （carplayd 真机观测解码器同款容忍度）。空值返回 None。
+pub fn utf8_lossy(val: &[u8]) -> Option<String> {
+    if val.is_empty() {
+        return None;
+    }
+    let trimmed = if val.last() == Some(&0) { &val[..val.len() - 1] } else { val };
+    Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,7 +145,9 @@ mod tests {
         assert_eq!(groups[1], (2u16, &[0x12, 0x34][..]));
         assert_eq!(groups[2], (3u16, &[0xde, 0xad, 0xbe, 0xef][..]));
         assert_eq!(groups[3], (4u16, &42u64.to_be_bytes()[..]));
-        assert_eq!(groups[4], (5u16, "滨江大道".as_bytes()));
+        // 字符串线形态：尾 NUL（iAP2 C 字符串约定）
+        assert_eq!(groups[4], (5u16, "滨江大道\0".as_bytes()));
+        assert_eq!(utf8_lossy(groups[4].1).as_deref(), Some("滨江大道"));
     }
 
     #[test]

@@ -156,15 +156,28 @@
       （catplay tx 注释实证），现代车机（v280+）的真实门槛是 `/pair-setup`——
       "FairPlay 首段"本仓语境 = 配对段。发现 catplay `Proxy::shutdown` 的
       abort→unwrap 恐慌 bug（demo/测试用 drop 收尾绕开，零 vendor 改动原则）。
+- [x] **W4 主体接线（2026-12-04 完成）：RGI 信件过 AirPlay 控制隧道实验室闭环**——
+      `crates/airplay/src/tunnel.rs`：车侧 `open_iap2` 返回 `CarCsmSession`（识别声明
+      含 RGI 组件与容量、认证宽放、0x5200 订阅、信件语义校验、0x5203 停订）；手机侧
+      `run_tunnel` 泵（`pop_command` ↔ `IApSendMessage` ↔ catplay `AsyncClient`
+      server=true，识别/认证应答 + 固定信件投递）。全链：AirPlay 会话 → iAP2 链路
+      （车机发起 DETECT/SYN）→ 识别 → 认证 → 订阅 → 信件（0x5202→0x5204→0x5201）
+      → 车侧 26 项 TLV 语义校验全过 → 停订。三项实测发现（详见
+      docs/wireless-protocol.md §7）：① catplay CSM 注册表内建整个 RGI 族的类型
+      （进站 typed / 出站 unknown 双形态，已归一化）；② catplay mpsc 是"缓存槽"
+      语义（take() 只吐 sleep() 预取项——泵必须 select 上 drain.sleep()，这是首版
+      卡死根因）；③ **iAP2 TLV 字符串为 NUL 终止**（三源实证：catplay 编码补
+      NUL、carplayd 解码容忍去 NUL、Apple 规格明示）——我们的 rgi 编码器此前
+      裸写无 NUL，是 W4 暴露的真实线格式 bug，已修（`push_utf8` 补 NUL +
+      `utf8_lossy` 容错解码，全链解析器同步更新）。
 - [x] WifiNetworkSpecifier 弹窗行为实测（experiments/wifi-probe/RESULTS.md）
 - [x] 无线架构事实修正：经典蓝牙 RFCOMM（非 BLE）+ 0x5702/0x5703 凭据交接
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] W4 主体：`CourierSession` 挂进 AirPlay 控制隧道——labcar 的 `open_iap2`
-      挂钩已被实测触发（catplay rx `wireless=true` 硬编码 + CarPlay profile，每次
-      初始 SETUP 都探测），返回 `CsmSessionBox` 即通；RGI 信件走 AirPlay 会话内
-      iAP2 隧道，参考 catplay `init_iap2`（CsmRemote::airplay + IApSendMessage 转发）
+- [ ] 1b 假导航回放（脚本化：距离倒数 + 几次转弯 + 到达）过 AirPlay 隧道——
+      letter 源从固定信件升级为脚本驱动（`tunnel::run_tunnel` 的 `letter` 参数
+      已参数化，补一个多信件序列的泵扩展 + 车侧校验集）
 - [ ] 升级路径解锁决策：vendor 一行开关（catplay rx `ALLOW_PAIR_SETUP_DOWNGRADE`
       置 false，在锁前拒绝未配对 SETUP）vs 等上游修锁语义——解锁后
       `enforce_pairing_upgrade_hits_rx_session_lock` 测试翻绿为升级成功形态

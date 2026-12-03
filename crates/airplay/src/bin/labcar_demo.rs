@@ -37,12 +37,16 @@ async fn main() {
     // 给事件通道一点时间
     tokio::time::sleep(Duration::from_millis(300)).await;
     println!("\n[labcar] ===== 车机侧报告 ===== {:#?}", car.report());
-    let ok = car.report().info_served;
+    let tunnel_report = car.tunnel_report();
+    if tunnel_report.identified || !tunnel_report.letters.is_empty() {
+        println!("\n[labcar] ===== 隧道报告 ===== {tunnel_report:#?}");
+    }
+    let ok = car.report().info_served && tunnel_report.all_ok();
     car.shutdown().await;
     if ok {
-        println!("[labcar] 握手完成 🎉");
+        println!("[labcar] 握手 + 信件校验完成 🎉");
     } else {
-        println!("[labcar] 握手未完成");
+        println!("[labcar] 握手未完成或信件校验失败: {:?}", tunnel_report.failures());
         std::process::exit(1);
     }
 }

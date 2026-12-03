@@ -249,7 +249,7 @@ fn ident_body() -> Vec<u8> {
 fn check_route(body: &[u8]) -> Vec<Check> {
     let groups = parse_groups(body).unwrap_or_default();
     let get = |pid: u16| groups.iter().find(|(p, _)| *p == pid).map(|(_, v)| v.to_vec());
-    let utf8 = |pid: u16| get(pid).and_then(|v| String::from_utf8(v).ok());
+    let utf8 = |pid: u16| get(pid).as_deref().and_then(rgi::tlv::utf8_lossy);
     let u8v = |pid: u16| get(pid).map(|v| v[0]);
     let u32v = |pid: u16| {
         get(pid).and_then(|v| (v.len() == 4).then(|| u32::from_be_bytes([v[0], v[1], v[2], v[3]])))
@@ -297,7 +297,7 @@ fn check_route(body: &[u8]) -> Vec<Check> {
 fn check_maneuver(body: &[u8]) -> Vec<Check> {
     let groups = parse_groups(body).unwrap_or_default();
     let get = |pid: u16| groups.iter().find(|(p, _)| *p == pid).map(|(_, v)| v.to_vec());
-    let utf8 = |pid: u16| get(pid).and_then(|v| String::from_utf8(v).ok());
+    let utf8 = |pid: u16| get(pid).as_deref().and_then(rgi::tlv::utf8_lossy);
     let u8v = |pid: u16| get(pid).map(|v| v[0]);
     let u16v = |pid: u16| {
         get(pid).and_then(|v| (v.len() == 2).then(|| u16::from_be_bytes([v[0], v[1]])))

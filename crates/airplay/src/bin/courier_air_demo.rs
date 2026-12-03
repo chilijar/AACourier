@@ -1,10 +1,13 @@
-//! courier-air-demo：以手机角色连 labcar（实验室 AirPlay 车机），完成一次会话握手。
+//! courier-air-demo：以手机角色连 labcar（实验室 AirPlay 车机），完成会话握手
+//! 与 W4 控制隧道的一轮信件交互。
 //!
 //! 用法：`courier-air-demo [addr]`——addr 用 labcar-demo 打印的地址。
 
 use std::time::Duration;
 
 use airplay::client;
+use airplay::tunnel;
+use rgi::letter::fixed_letter;
 
 #[tokio::main]
 async fn main() {
@@ -21,13 +24,25 @@ async fn main() {
     let summary = client::summarize(&session);
     println!("[air] 会话建立：{summary:?}");
 
+    // W4：iAP2 控制隧道——识别/认证 → 车机订阅 → 固定信件 → 停订
+    println!("[air] 起 iAP2 控制隧道，投递固定信件 …");
+    let report = tunnel::run_tunnel(&session, &fixed_letter(), Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| panic!("tunnel: {e}"));
+    println!("\n[air] ===== 隧道摘要 ===== {report:#?}");
+
     // 收尾用 drop（catplay 的 Proxy::shutdown 有 abort 后 unwrap 的潜在恐慌，绕开）
     drop(session);
-    let ok = summary.car_manufacturer == "AACourier" && summary.displays >= 1;
+
+    let ok = summary.car_manufacturer == "AACourier"
+        && report.identified
+        && report.subscribed
+        && report.letters_sent == 3
+        && report.unsubscribed;
     if ok {
-        println!("[air] AirPlay 会话握手 OK 🎉（W3 里程碑：TCP → SETUP → /info → 事件通道）");
+        println!("[air] AirPlay 会话 + RGI 信件隧道全链 OK 🎉（W3+W4：TCP → SETUP → /info → iAP2 隧道 → 信件）");
     } else {
-        println!("[air] 会话身份不符：{summary:?}");
+        println!("[air] 隧道未完成");
         std::process::exit(1);
     }
 }

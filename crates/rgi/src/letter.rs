@@ -137,12 +137,12 @@ mod tests {
         assert_eq!(groups[1], (pid_rg::STATE, &[1u8][..]));
         // maneuverState=1 Initial
         assert_eq!(groups[2], (pid_rg::MANEUVER_STATE, &[1u8][..]));
-        // currentRoad
+        // currentRoad（线形态：尾 NUL，容错解码）
         let idx = groups
             .iter()
             .position(|(p, _)| *p == pid_rg::CURRENT_ROAD_NAME)
             .unwrap();
-        assert_eq!(groups[idx].1, "滨江大道".as_bytes());
+        assert_eq!(groups[idx].1, "滨江大道\0".as_bytes());
         // distanceToNextManeuver=300
         let idx = groups
             .iter()
@@ -154,7 +154,7 @@ mod tests {
             .iter()
             .position(|(p, _)| *p == pid_rg::SOURCE_NAME)
             .unwrap();
-        assert_eq!(groups[idx].1, "AACourier".as_bytes());
+        assert_eq!(groups[idx].1, "AACourier\0".as_bytes());
         // sourceSupportsRG = 1
         let idx = groups
             .iter()
@@ -176,7 +176,7 @@ mod tests {
             .iter()
             .find(|(p, _)| *p == pid_man::DESCRIPTION)
             .unwrap();
-        assert_eq!(desc.1, "300 米后左转进入滨盛路".as_bytes());
+        assert_eq!(desc.1, "300 米后左转进入滨盛路\0".as_bytes());
     }
 
     #[test]

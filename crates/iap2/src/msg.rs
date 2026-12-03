@@ -54,7 +54,7 @@ pub fn parse_ctl(payload: &[u8]) -> Option<CtlMessage> {
     let body = payload.get(6..)?;
     match id {
         msg_id::START_ROUTE_GUIDANCE_UPDATES => {
-            Some(CtlMessage::StartRouteGuidance(parse_start(body)))
+            Some(CtlMessage::StartRouteGuidance(parse_start_body(body)))
         }
         msg_id::STOP_ROUTE_GUIDANCE_UPDATES => Some(CtlMessage::StopRouteGuidance),
         _ => Some(CtlMessage::Other { id, body: body.to_vec() }),
@@ -62,7 +62,10 @@ pub fn parse_ctl(payload: &[u8]) -> Option<CtlMessage> {
 }
 
 /// 解析 0x5200 体（TLV 组序列）。缺省字段取默认值，坏字段忽略（车端允许瘦字段）。
-fn parse_start(body: &[u8]) -> StartRouteGuidance {
+///
+/// 输入为**纯消息体**（不含 `[4040]` 头）——供 CSM 隧道（`CsmUnknownPacket` 载荷）
+/// 与链路成帧两种承载共用。
+pub fn parse_start_body(body: &[u8]) -> StartRouteGuidance {
     let mut out = StartRouteGuidance {
         component_id: 0,
         wants_source_name: false,

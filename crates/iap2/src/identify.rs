@@ -12,7 +12,7 @@
 //! 消息 ID 与参数 ID 来自 carplayd `spec.rs`（Apple 权威规格解码，公有领域）。
 
 use rgi::msg::msg_id as rgi_msg_id;
-use rgi::tlv::parse_groups;
+use rgi::tlv::{parse_groups, utf8_lossy};
 
 /// 认证面消息 ID（0xAA0x，Device/手机发出为主）。
 pub mod msg_id {
@@ -124,7 +124,7 @@ pub fn parse_ident_info(body: &[u8]) -> IdentInfo {
         return out;
     };
     for (pid, val) in groups {
-        let s = || String::from_utf8(val.to_vec()).ok();
+        let s = || utf8_lossy(val);
         let be16_list = || {
             val.chunks(2)
                 .filter(|c| c.len() == 2)
@@ -158,7 +158,7 @@ fn parse_rg_component(val: &[u8]) -> RgiComponent {
     for (pid, v) in subs {
         match pid {
             pid_rg_comp::IDENTIFIER => c.identifier = u16v(v).unwrap_or(0),
-            pid_rg_comp::NAME => c.name = String::from_utf8(v.to_vec()).ok(),
+            pid_rg_comp::NAME => c.name = utf8_lossy(v),
             pid_rg_comp::MAX_CURRENT_ROAD_NAME_LENGTH => c.max_current_road_name_length = u16v(v),
             pid_rg_comp::MAX_DESTINATION_NAME_LENGTH => c.max_destination_name_length = u16v(v),
             pid_rg_comp::MAX_AFTER_MANEUVER_ROAD_NAME_LENGTH => {

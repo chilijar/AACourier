@@ -8,7 +8,7 @@
 //!
 //! 车机是否支持无线：其 Identify 声明的 sendmsgs 含 0x5703（且 recvmsgs 含 0x5702）。
 
-use rgi::tlv::parse_groups;
+use rgi::tlv::{parse_groups, utf8_lossy};
 
 /// 无线配对面消息 ID。
 pub mod msg_id {
@@ -69,8 +69,8 @@ pub fn parse_wifi_config(body: &[u8]) -> Option<WifiConfig> {
     let mut channel = None;
     for (pid, val) in groups {
         match pid {
-            pid_wifi::SSID => ssid = String::from_utf8(val.to_vec()).ok(),
-            pid_wifi::PASSPHRASE => passphrase = String::from_utf8(val.to_vec()).ok(),
+            pid_wifi::SSID => ssid = utf8_lossy(val),
+            pid_wifi::PASSPHRASE => passphrase = utf8_lossy(val),
             pid_wifi::SECURITY_TYPE if !val.is_empty() => {
                 security = WifiSecurity::from_u8(val[0]);
             }

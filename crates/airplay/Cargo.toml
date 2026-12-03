@@ -7,10 +7,15 @@ description = "W3 集成层：以 catplay_carplay 为基座的 AirPlay 手机角
 
 [dependencies]
 catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
+catplay_csm = { path = "../../vendor/catplay/core/catplay_csm" }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 catplay_iap2_client = { path = "../../vendor/catplay/async/catplay_iap2_client" }
+catplay_plist = { path = "../../vendor/catplay/core/catplay_plist" }
 catplay_tokio = { path = "../../vendor/catplay/async/catplay_tokio" }
 catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
+
+iap2 = { path = "../iap2" }
+rgi = { path = "../rgi" }
 
 async-trait = "0.1"
 macaddr = "1"
@@ -18,6 +23,9 @@ ring = { version = "0.17", default-features = false }
 thiserror = "2"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "time"] }
 uuid = { version = "1", default-features = false, features = ["v4", "rng-rand"] }
+
+[dev-dependencies]
+catplay_tracing = { path = "../../vendor/catplay/core/catplay_tracing" }
 
 [lib]
 name = "airplay"

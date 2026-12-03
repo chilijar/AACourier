@@ -1,0 +1,661 @@
+//! # tunnel — W4：AirPlay 会话内的 iAP2 控制隧道
+//!
+//! RGI 信件的无线承载。机制（catplay 实现反向适配）：
+//!
+//! ```text
+//! 手机侧（client，本 crate 驱动）                    车机侧（labcar / 真车）
+//!   AirPlayTransmitterProxy.pop_command()              AirPlayReceiver（已内建）
+//!     ↕ Command::IApSendMessage（RTSP /command）         ↕ 同一命令通道
+//!   AsyncClient(server=true, airplay)  ←—— iAP2 链路 ——→  AsyncClient(server=false)
+//!     │ link 引擎 + 会话回调                              │ link 引擎 + 会话回调
+//!     ▼                                                  ▼
+//!   PhoneCsmSession（识别/认证应答 + 发信件）      CarCsmSession（识别声明含 RGI
+//!     0x5200(收) → 0x5202/0x5204/0x5201(发)        组件 + 0x5200 订阅 + 信件语义校验）
+//! ```
+//!
+//! - **链路角色**：真实无线 CarPlay 中车机（配件侧引擎，`server=false`）发起
+//!   iAP2 链路，手机为服务端（`server=true`）——与 catplay USB 手机侧一致。
+//! - **识别方向**：手机发 0x1D00 → 车机回 0x1D01（含 RGI 组件与消息族声明）→
+//!   手机回 0x1D02；随后认证（0xAA00 族，实验室宽放：车机 mock 证书/签名）。
+//! - **RGI 消息透传**：catplay CSM 注册表没有 0x5200~0x5204，其
+//!   [`CsmUnknownPacket`]（id + 原始 TLV 载荷，"proxy mode"）原样透传——信件编码
+//!   复用本仓 `rgi` crate（与真机字节对齐），车侧校验复用同一 TLV 语义。
+//! - **帧格式同源**：CSM 载荷头 `[40 40][total][msg_id][body]` 与本仓 iap2 链路层
+//!   的控制会话载荷格式一致（读码实证），两栈在消息体层完全互通。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use catplay_carplay::{
+    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef},
+    msg::{Command, CommandIApSendMessage},
+};
+use catplay_csm::{
+    decoder::{CsmPayloadEncode as _, CsmUnknownPacket},
+    msg::{
+        AuthenticationCertificate, AuthenticationResponse, AuthenticationSucceeded,
+        IdentificationAccepted, IdentificationInformation, RequestAuthenticationCertificate,
+        RequestAuthenticationChallengeResponse, StartIdentification, StartRouteGuidanceUpdates,
+        StopRouteGuidanceUpdates,
+    },
+};
+use catplay_iap2_client::{
+    CsmClientHandleRef, CsmRemote, CsmSession, CsmSessionError, CsmSessionResult,
+    tokio::AsyncClient,
+};
+use catplay_util::{EventReconciler as _, EventSleeper as _};
+use iap2::msg::{parse_start_body, pid_start};
+use rgi::letter::{EncodedMessage, Letter};
+use rgi::msg::{pid_lane, pid_lane_sub, pid_man, pid_rg};
+use rgi::tlv::{TlvBuf, parse_groups};
+
+/// RGI 消息族（0x5200~0x5204）。
+///
+/// **形态事实（实测）**：catplay CSM 注册表**内建了整个 RGI 族的类型定义**
+/// （`StartRouteGuidanceUpdates`/`RouteGuidanceUpdate`/
+/// `RouteGuidanceManeuverInformation`/`StopRouteGuidanceUpdates`/
+/// `LaneGuidanceInformation`）——进站方向解码为 typed 包；出站方向
+/// `CsmUnknownPacket`（原始 TLV 载荷）同样可编码上线（"proxy mode"）。因此两侧
+/// 会话统一走 [`rgi_packet`] 归一化：typed 或 unknown → `(msg_id, TLV 载荷)`，
+/// 语义层（我们的 rgi/iap2 crate）只看 TLV。
+pub mod rgi_ids {
+    pub use rgi::msg::msg_id::{
+        ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION, ROUTE_GUIDANCE_MANEUVER_INFORMATION,
+        ROUTE_GUIDANCE_UPDATE, START_ROUTE_GUIDANCE_UPDATES, STOP_ROUTE_GUIDANCE_UPDATES,
+    };
+}
+
+/// 归一化 RGI 族消息（typed / unknown 两形态）→ `(msg_id, TLV 载荷)`。
+///
+/// 非 RGI 族消息返回 None。typed 形态经 `serialize()` 还原 TLV 载荷
+/// （pid 语义无损，字段序按 catplay 结构序——我们的校验按 pid 检索，序不敏感）。
+fn rgi_packet(packet: &catplay_csm::decoder::CsmPacketBox) -> Option<(u16, Vec<u8>)> {
+    if let Some(unknown) = packet.cast::<CsmUnknownPacket>() {
+        let id = unknown.id();
+        if (0x5200..=0x5204).contains(&id) {
+            return Some((id, unknown.payload().clone()));
+        }
+        return None;
+    }
+    if packet.cast::<StartRouteGuidanceUpdates>().is_some() {
+        return Some((rgi_ids::START_ROUTE_GUIDANCE_UPDATES, packet.serialize()));
+    }
+    if packet
+        .cast::<catplay_csm::msg::RouteGuidanceUpdate>()
+        .is_some()
+    {
+        return Some((rgi_ids::ROUTE_GUIDANCE_UPDATE, packet.serialize()));
+    }
+    if packet
+        .cast::<catplay_csm::msg::RouteGuidanceManeuverInformation>()
+        .is_some()
+    {
+        return Some((rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION, packet.serialize()));
+    }
+    if packet.cast::<StopRouteGuidanceUpdates>().is_some() {
+        return Some((rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES, packet.serialize()));
+    }
+    if packet
+        .cast::<catplay_csm::msg::LaneGuidanceInformation>()
+        .is_some()
+    {
+        return Some((rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION, packet.serialize()));
+    }
+    None
+}
+
+/// 单项信件校验结果（车机侧）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+}
+
+/// 隧道会话摘要（手机侧视角）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelReport {
+    /// 车机 0x1D01 已解析（识别完成）。
+    pub identified: bool,
+    /// 车机自报的 RGI 能力（RouteGuidanceDisplayComponent + 消息族声明）。
+    pub car_rgi_supported: bool,
+    /// 机动存储容量声明（车机 Identify）。
+    pub maneuver_capacity: Option<u16>,
+    /// 车道存储容量声明。
+    pub lane_capacity: Option<u16>,
+    /// 认证完成（收到 0xAA05 前的最后一步已发出）。
+    pub authenticated: bool,
+    /// 车机 0x5200 订阅已到达。
+    pub subscribed: bool,
+    /// 订阅声明的组件 ID。
+    pub subscribe_component: Option<u16>,
+    /// 订阅勾选了 SourceName 字段。
+    pub subscribe_wants_source_name: bool,
+    /// 订阅勾选了 SourceSupportsRouteGuidance 字段。
+    pub subscribe_wants_source_supports_rg: bool,
+    /// 已发出的信件消息数。
+    pub letters_sent: usize,
+    /// 车机 0x5203 停订已到达。
+    pub unsubscribed: bool,
+}
+
+/// 隧道运行错误。
+#[derive(Debug, thiserror::Error)]
+pub enum TunnelError {
+    #[error("隧道超时（{0:?}）")]
+    Timeout(Duration),
+    #[error("AirPlay 命令通道关闭")]
+    Closed,
+    #[error("iAP2 会话错误: {0:?}")]
+    Csm(#[from] CsmSessionError),
+    #[error("发送 IApSendMessage 失败: {0}")]
+    Send(#[from] catplay_carplay::rtsp_frame::RtspError),
+}
+
+const CMD_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 手机侧 iAP2 会话逻辑（骑在 catplay link 引擎上）。
+struct PhoneCsmSession {
+    report: Arc<Mutex<TunnelReport>>,
+    letters: Vec<EncodedMessage>,
+    letter_ids: Vec<u16>,
+}
+
+impl PhoneCsmSession {
+    fn new(report: Arc<Mutex<TunnelReport>>, letter: &Letter) -> Self {
+        let letters = letter.encode();
+        let letter_ids = letters.iter().map(|m| m.msg_id).collect();
+        Self { report, letters, letter_ids }
+    }
+}
+
+#[async_trait]
+impl CsmSession for PhoneCsmSession {
+    async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        // 链路可写：发起识别（0x1D00）。顺序对齐 catplay CarPlayClientSession
+        // （真机实证形态：识别先行，认证随 0x1D02 之后）。
+        handle.send(&StartIdentification::default())?;
+        Ok(())
+    }
+
+    async fn respond(&mut self, packet: catplay_csm::decoder::CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        // 0x1D01：车机识别声明 → 记录 RGI 能力 → 0x1D02 + 发起认证
+        if let Some(info) = packet.cast::<IdentificationInformation>() {
+            let sent = IdentificationInformation::unpack_ids(&info.messages_sent_by_accessory);
+            let rgi = sent.contains(&rgi_ids::START_ROUTE_GUIDANCE_UPDATES)
+                && sent.contains(&rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES);
+            let mut report = self.report.lock().unwrap();
+            report.identified = true;
+            report.car_rgi_supported = rgi;
+            report.maneuver_capacity =
+                info.route_guidance_display_component.first().and_then(|c| c.max_guidance_maneuver_storage_capacity);
+            report.lane_capacity =
+                info.route_guidance_display_component.first().and_then(|c| c.max_lane_guidance_storage_capacity);
+            drop(report);
+
+            handle.send(&IdentificationAccepted::default())?;
+            handle.send(&RequestAuthenticationCertificate::default())?;
+            return Ok(());
+        }
+
+        // 0x1D04：车机证书 → 挑战
+        if packet.cast::<AuthenticationCertificate>().is_some() {
+            handle.send(&RequestAuthenticationChallengeResponse {
+                authentication_challenge: vec![0x42u8; 20].into(),
+            })?;
+            return Ok(());
+        }
+
+        // 0x1D06：车机签名应答 → 认证成功
+        if packet.cast::<AuthenticationResponse>().is_some() {
+            handle.send(&AuthenticationSucceeded::default())?;
+            self.report.lock().unwrap().authenticated = true;
+            return Ok(());
+        }
+
+        // RGI 族（typed/unknown 归一化）
+        if let Some((id, payload)) = rgi_packet(&packet) {
+            match id {
+                rgi_ids::START_ROUTE_GUIDANCE_UPDATES => {
+                    let srg = parse_start_body(&payload);
+                    let mut report = self.report.lock().unwrap();
+                    report.subscribed = true;
+                    report.subscribe_component = Some(srg.component_id);
+                    report.subscribe_wants_source_name = srg.wants_source_name;
+                    report.subscribe_wants_source_supports_rg = srg.wants_source_supports_rg;
+                    report.letters_sent = self.letters.len();
+                    drop(report);
+                    // 按线上顺序发信件：0x5202(burst) → 0x5204 → 0x5201
+                    for m in &self.letters {
+                        let pkt: catplay_csm::decoder::CsmPacketBox =
+                            CsmUnknownPacket(m.msg_id, m.payload.clone()).into();
+                        handle.send(&pkt)?;
+                    }
+                }
+                rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES => {
+                    self.report.lock().unwrap().unsubscribed = true;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// 车机侧 iAP2 会话逻辑（labcar 的 `open_iap2` 返回）。
+///
+/// 对手机扮演"有 RGI 能力的车机"：识别声明含 RouteGuidanceDisplayComponent
+/// （容量声明）与 0x5200/0x5203 发送族；认证宽放（mock 证书/签名，同 catplay
+/// `ClientSessionHelper::handle_auth` 的 MOCK_MFI 分支）；认证成功后主动订阅
+/// （0x5200），收信件逐项语义校验，收齐后停订（0x5203）。
+pub struct CarCsmSession {
+    /// 车侧隧道报告（与 labcar 的 CarReport 分离：纯隧道事实）。
+    pub report: Arc<Mutex<CarTunnelReport>>,
+}
+
+/// 车机侧隧道观测报告。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarTunnelReport {
+    /// 已应答手机 0x1D00（发出含 RGI 组件的识别声明）。
+    pub identified: bool,
+    /// 收到手机 0x1D02。
+    pub identification_accepted: bool,
+    /// 认证完成（收到 0xAA05…即 AuthenticationSucceeded）。
+    pub authenticated: bool,
+    /// 已发 0x5200 订阅。
+    pub subscribed: bool,
+    /// 收到的信件消息 ID 序列（应为一封固定信件的 0x5202/0x5204/0x5201）。
+    pub letters: Vec<u16>,
+    /// 信件语义校验明细。
+    pub checks: Vec<Check>,
+    /// 已发 0x5203 停订。
+    pub unsubscribed: bool,
+}
+
+impl CarTunnelReport {
+    /// 全部校验通过且信件收齐、已停订。
+    pub fn all_ok(&self) -> bool {
+        self.identified
+            && self.identification_accepted
+            && self.authenticated
+            && self.subscribed
+            && self.letters == vec![
+                rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
+                rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+                rgi_ids::ROUTE_GUIDANCE_UPDATE,
+            ]
+            && self.checks.iter().all(|c| c.ok)
+            && self.unsubscribed
+    }
+
+    pub fn failures(&self) -> Vec<&Check> {
+        self.checks.iter().filter(|c| !c.ok).collect()
+    }
+}
+
+impl CarCsmSession {
+    pub fn new() -> Self {
+        Self::with_report(Arc::new(Mutex::new(CarTunnelReport::default())))
+    }
+
+    /// 用外部共享报告构造（labcar 的 open_iap2 用，测试从 LabCar 句柄读）。
+    pub fn with_report(report: Arc<Mutex<CarTunnelReport>>) -> Self {
+        Self { report }
+    }
+
+    /// 报告句柄（测试断言用）。
+    pub fn report(&self) -> CarTunnelReport {
+        self.report.lock().unwrap().clone()
+    }
+
+    /// 构造含 RGI 能力的识别声明（对齐 testcar 真机形态：组件 + 消息族 + 容量）。
+    fn identification() -> IdentificationInformation {
+        IdentificationInformation {
+            name: "AACourier labcar".into(),
+            model_identifier: "labcar-1".into(),
+            manufacturer: "AACourier".into(),
+            serial_number: "0000000001".into(),
+            firmware_version: "0.1".into(),
+            hardware_version: "0.1".into(),
+            power_providing_capability: catplay_csm::msg::PowerProvidingCapability::Advanced,
+            maximum_current_drawn_from_device: 0,
+            current_language: "zh".into(),
+            supported_language: vec!["zh".into(), "en".into()],
+            // 车机发送族：订阅控制（0x5200/0x5203，车机→手机）
+            messages_sent_by_accessory: IdentificationInformation::pack_ids(&[
+                rgi_ids::START_ROUTE_GUIDANCE_UPDATES,
+                rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
+            ]),
+            // 车机接收族：信件（0x5202/0x5204/0x5201，手机→车机）
+            messages_received_from_device: IdentificationInformation::pack_ids(&[
+                rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
+                rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+                rgi_ids::ROUTE_GUIDANCE_UPDATE,
+            ]),
+            // RGI 组件声明（param 30）：机动 32 条 / 车道 6 条（对齐 testcar 容量）
+            route_guidance_display_component: vec![catplay_csm::msg::RouteGuidanceDisplayComponent {
+                identifier: 0,
+                name: "HUD".into(),
+                max_current_road_name_length: Some(24),
+                max_destination_name_length: Some(24),
+                max_after_maneuver_road_name_length: Some(24),
+                max_maneuver_description_length: Some(32),
+                max_guidance_maneuver_storage_capacity: Some(32),
+                max_lane_guidance_description_length: Some(16),
+                max_lane_guidance_storage_capacity: Some(6),
+            }],
+            ..IdentificationInformation::default()
+        }
+    }
+
+    /// 0x5200 订阅请求体：component 0 + 勾选 sourceName/sourceSupportsRG。
+    fn subscribe_body() -> Vec<u8> {
+        let mut t = TlvBuf::new();
+        t.push_raw(pid_start::COMPONENT_ID, &0u16.to_be_bytes());
+        // presence-only 勾选（空值 = 请求携带该字段）
+        t.push_raw(pid_start::SOURCE_NAME, &[]);
+        t.push_raw(pid_start::SOURCE_SUPPORTS_RG, &[]);
+        t.into_bytes()
+    }
+
+    /// RGI 消息装箱（CsmUnknownPacket → CsmPacketBox，供 handle.send）。
+    fn boxed_unknown(id: u16, payload: Vec<u8>) -> catplay_csm::decoder::CsmPacketBox {
+        CsmUnknownPacket(id, payload).into()
+    }
+
+    fn record(&self, f: impl FnOnce(&mut CarTunnelReport)) {
+        f(&mut self.report.lock().unwrap());
+    }
+}
+
+impl Default for CarCsmSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl CsmSession for CarCsmSession {
+    async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        Ok(()) // 等手机发起（0x1D00）
+    }
+
+    async fn respond(&mut self, packet: catplay_csm::decoder::CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        // 0x1D00：识别请求 → 含 RGI 组件的声明
+        if packet.cast::<StartIdentification>().is_some() {
+            handle.send(&Self::identification())?;
+            self.record(|r| r.identified = true);
+            return Ok(());
+        }
+
+        // 0x1D02：识别接受
+        if packet.cast::<IdentificationAccepted>().is_some() {
+            self.record(|r| r.identification_accepted = true);
+            return Ok(());
+        }
+
+        // 0xAA00：请求证书 → mock 证书（[42;1024]，catplay MOCK_MFI 同款）
+        if packet.cast::<RequestAuthenticationCertificate>().is_some() {
+            handle.send(&AuthenticationCertificate {
+                authentication_certificate: [42u8; 1024].into(),
+            })?;
+            return Ok(());
+        }
+
+        // 0xAA03：挑战 → mock 签名（[42;512]）
+        if packet.cast::<RequestAuthenticationChallengeResponse>().is_some() {
+            handle.send(&AuthenticationResponse {
+                authentication_response: [42u8; 512].into(),
+            })?;
+            return Ok(());
+        }
+
+        // 0xAA05：认证成功 → 主动订阅 RGI（真实车机行为）
+        if packet.cast::<AuthenticationSucceeded>().is_some() {
+            self.record(|r| r.authenticated = true);
+            handle.send(&Self::boxed_unknown(
+                rgi_ids::START_ROUTE_GUIDANCE_UPDATES,
+                Self::subscribe_body(),
+            ))?;
+            self.record(|r| r.subscribed = true);
+            return Ok(());
+        }
+
+        // RGI 族：信件（typed/unknown 归一化）→ 逐项语义校验
+        if let Some((id, payload)) = rgi_packet(&packet) {
+            if matches!(
+                id,
+                rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION
+                    | rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION
+                    | rgi_ids::ROUTE_GUIDANCE_UPDATE
+            ) {
+                let checks = check_letter_message(id, &payload);
+                self.record(move |r| {
+                    r.letters.push(id);
+                    r.checks.extend(checks);
+                });
+                // 一封固定信件收齐（0x5202 → 0x5204 → 0x5201）→ 停订（真实车机行为）
+                let letters_now = self.report.lock().unwrap().letters.clone();
+                if letters_now
+                    == vec![
+                        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
+                        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+                        rgi_ids::ROUTE_GUIDANCE_UPDATE,
+                    ]
+                {
+                    handle.send(&Self::boxed_unknown(
+                        rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
+                        Vec::new(),
+                    ))?;
+                    self.record(|r| r.unsubscribed = true);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道直至一轮信件交互完成。
+///
+/// 驱动（手机侧）：`pop_command` 进站（IApSendMessage → link 引擎）→ 引擎
+/// reconcile（链路事件 → 会话回调）→ drain 出站（IApSendMessage 回车机）。
+/// 完成条件：收到 0x5203 停订（一封信交互闭环）。
+pub async fn run_tunnel(
+    transmitter: &AirPlayTransmitterProxyRef,
+    letter: &Letter,
+    timeout: Duration,
+) -> Result<TunnelReport, TunnelError> {
+    let report = Arc::new(Mutex::new(TunnelReport::default()));
+    let phone_session = PhoneCsmSession::new(report.clone(), letter);
+
+    // 手机 = iAP2 链路服务端（server=true，对齐 catplay 无线/USB 手机角色）：
+    // 车机引擎（server=false）发起 DETECT/SYN，我方应答。
+    let (mut iap2, mut drain) =
+        AsyncClient::new(true, CsmRemote::airplay(), Box::new(phone_session));
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if report.lock().unwrap().unsubscribed {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(TunnelError::Timeout(timeout));
+        }
+
+        // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站唤醒
+        //    （catplay mpsc 是缓存槽语义：take() 只吐 sleep() 预取的帧，必须喂睡眠）
+        let pending = tokio::select! {
+            cmd = transmitter.pop_command() => match cmd {
+                Some(p) => Some(p),
+                None => return Err(TunnelError::Closed),
+            },
+            _ = iap2.sleep() => None,
+            _ = drain.sleep() => None,
+        };
+        if let Some(mut pending) = pending {
+            if let Command::IApSendMessage(c) = pending.command() {
+                iap2.read_frame_buf(c.data.as_ref());
+            }
+            // 对称于车机侧处理（catplay receiver 同款：恒 Ok）
+            pending.respond_ok();
+        }
+
+        // ② 引泵：链路事件 → 会话回调（识别/认证/信件）；出站帧入 drain
+        iap2.reconcile().await?;
+
+        // ③ 出站：drain → IApSendMessage 发回车机
+        while let Some(frame) = drain.take() {
+            let bytes: Vec<u8> = frame.frame.as_slice().to_vec();
+            transmitter.send_command_noresp(
+                &Command::IApSendMessage(CommandIApSendMessage {
+                    data: bytes.into(),
+                }),
+                CMD_SEND_TIMEOUT,
+            )?;
+        }
+    }
+
+    // 收尾：先放掉引擎（会话回调持有报告的共享引用），再读终态。
+    drop(iap2);
+    drop(drain);
+    let final_report = report.lock().unwrap().clone();
+    Ok(final_report)
+}
+
+// ─── 车侧信件语义校验（与 testcar 同款语义点，TLV 级断言） ─────────────────
+
+fn check(name: &str, ok: bool) -> Check {
+    Check { name: name.into(), ok }
+}
+
+fn find<'a>(groups: &'a [(u16, &'a [u8])], pid: u16) -> Option<&'a [u8]> {
+    groups.iter().find(|(p, _)| *p == pid).map(|(_, v)| *v)
+}
+
+fn utf8(groups: &[(u16, &[u8])], pid: u16) -> Option<String> {
+    find(groups, pid).and_then(rgi::tlv::utf8_lossy)
+}
+
+/// 校验一封信的一条消息（按 msg_id 分派）。
+fn check_letter_message(msg_id: u16, payload: &[u8]) -> Vec<Check> {
+    let Ok(groups) = parse_groups(payload) else {
+        return vec![check("TLV 解析", false)];
+    };
+    match msg_id {
+        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION => check_maneuver(&groups),
+        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => check_lanes(&groups),
+        rgi_ids::ROUTE_GUIDANCE_UPDATE => check_route(&groups),
+        _ => vec![],
+    }
+}
+
+fn check_maneuver(groups: &[(u16, &[u8])]) -> Vec<Check> {
+    let mut out = vec![check(
+        "机动 componentId=0",
+        find(groups, pid_man::COMPONENT_ID) == Some(&[0u8, 0][..]),
+    )];
+    out.push(check(
+        "机动类型 = 左转(1)",
+        find(groups, pid_man::MANEUVER_TYPE) == Some(&[1u8][..]),
+    ));
+    out.push(check(
+        "机动描述含『左转』",
+        utf8(groups, pid_man::DESCRIPTION).is_some_and(|s| s.contains("左转")),
+    ));
+    out.push(check(
+        "机动后路名 = 滨盛路",
+        utf8(groups, pid_man::AFTER_ROAD_NAME).as_deref() == Some("滨盛路"),
+    ));
+    out.push(check(
+        "机动距离 = 300 m",
+        find(groups, pid_man::DISTANCE_BETWEEN) == Some(&300u32.to_be_bytes()[..]),
+    ));
+    out.push(check(
+        "junctionType = 0（高德 iOS 瘦形态）",
+        find(groups, pid_man::JUNCTION_TYPE) == Some(&[0u8][..]),
+    ));
+    out
+}
+
+fn check_lanes(groups: &[(u16, &[u8])]) -> Vec<Check> {
+    let lanes: Vec<_> = groups.iter().filter(|(p, _)| *p == pid_lane::LANE_INFORMATION).collect();
+    let mut out = vec![check("车道组数 = 2", lanes.len() == 2)];
+    if lanes.len() == 2 {
+        // 第二车道（推荐、左转）：status=2、angles=[-90]、高亮=-90
+        let Ok(sub) = parse_groups(lanes[1].1) else {
+            out.push(check("车道 TLV 解析", false));
+            return out;
+        };
+        out.push(check(
+            "车道 2 status = Preferred(2)",
+            find(&sub, pid_lane_sub::STATUS) == Some(&[2u8][..]),
+        ));
+        out.push(check(
+            "车道 2 angles = [-90°]",
+            find(&sub, pid_lane_sub::ANGLES) == Some(&(-90i16).to_be_bytes()[..]),
+        ));
+        out.push(check(
+            "车道 2 高亮角 = -90°",
+            find(&sub, pid_lane_sub::HIGHLIGHTED_ANGLE) == Some(&(-90i16).to_be_bytes()[..]),
+        ));
+    }
+    out
+}
+
+fn check_route(groups: &[(u16, &[u8])]) -> Vec<Check> {
+    let mut out = vec![check(
+        "路线 componentId=0",
+        find(groups, pid_rg::COMPONENT_ID) == Some(&[0u8, 0][..]),
+    )];
+    out.push(check(
+        "路线状态 = RouteSet(1)",
+        find(groups, pid_rg::STATE) == Some(&[1u8][..]),
+    ));
+    out.push(check(
+        "机动状态 = Initial(1)",
+        find(groups, pid_rg::MANEUVER_STATE) == Some(&[1u8][..]),
+    ));
+    out.push(check(
+        "当前路名 = 滨江大道",
+        utf8(groups, pid_rg::CURRENT_ROAD_NAME).as_deref() == Some("滨江大道"),
+    ));
+    out.push(check(
+        "目的地 = 奥体中心",
+        utf8(groups, pid_rg::DESTINATION_NAME).as_deref() == Some("奥体中心"),
+    ));
+    out.push(check(
+        "距下一机动 = 300 m",
+        find(groups, pid_rg::DISTANCE_TO_NEXT_MANEUVER) == Some(&300u32.to_be_bytes()[..]),
+    ));
+    out.push(check(
+        "机动列表 = [0]",
+        find(groups, pid_rg::MANEUVER_CURRENT_LIST) == Some(&[0u8, 0][..]),
+    ));
+    out.push(check(
+        "机动总数 = 1",
+        find(groups, pid_rg::MANEUVER_TOTAL_COUNT) == Some(&[0u8, 1][..]),
+    ));
+    out.push(check(
+        "车道引导索引 = 0",
+        find(groups, pid_rg::LANE_GUIDANCE_CURRENT_INDEX) == Some(&[0u8, 0][..]),
+    ));
+    out.push(check(
+        "车道引导总数 = 1",
+        find(groups, pid_rg::LANE_GUIDANCE_TOTAL_COUNT) == Some(&[0u8, 1][..]),
+    ));
+    out.push(check(
+        "存在车道引导 = 1",
+        find(groups, pid_rg::PRESENT_LANE_GUIDANCE) == Some(&[1u8][..]),
+    ));
+    out.push(check(
+        "来源名 = AACourier",
+        utf8(groups, pid_rg::SOURCE_NAME).as_deref() == Some("AACourier"),
+    ));
+    out.push(check(
+        "来源支持 RGI = 1",
+        find(groups, pid_rg::SOURCE_SUPPORTS_ROUTE_GUIDANCE) == Some(&[1u8][..]),
+    ));
+    out
+}
