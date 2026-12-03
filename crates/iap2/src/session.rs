@@ -18,6 +18,7 @@ use crate::identify::{
 };
 use crate::link::{Link, RxPump, CTL_ACK, CTL_SYN, SYN_PARAMS};
 use crate::msg::{CtlMessage, StartRouteGuidance, parse_ctl};
+use crate::wifi::{self, WifiConfig};
 use rgi::letter::{EncodedMessage, Letter};
 
 /// 会话事件：上层（传输层/调度器）消费。
@@ -37,6 +38,8 @@ pub enum Event {
     Unsubscribed,
     /// 车机取消识别（0x1D05）：会话应拆除。
     Cancelled,
+    /// 无线配对：车机交出 WiFi 配置（0x5703，识别后自动请求所得）。
+    WifiConfigReceived(WifiConfig),
     /// 其他收到的控制消息。
     Received { id: u16, body: Vec<u8> },
 }
@@ -149,11 +152,28 @@ impl CourierSession {
                         &identify::build_identification_accepted(),
                     ));
                     events.push(Event::Identified(info));
+                    // 无线能力：车机声明可发 0x5703 → 自动请求 WiFi 配置（无线配对第一步）
+                    if self
+                        .ident
+                        .as_ref()
+                        .is_some_and(|i| i.sendmsgs.contains(&wifi::msg_id::WIFI_CONFIG))
+                    {
+                        events.push(self.out_msg(
+                            wifi::msg_id::REQUEST_WIFI_CONFIG,
+                            &wifi::build_request_wifi_config(),
+                        ));
+                    }
                 }
                 ident_msg_id::CANCEL_IDENTIFICATION => {
                     self.subscribed = false;
                     self.identified = false;
                     events.push(Event::Cancelled);
+                }
+                wifi::msg_id::WIFI_CONFIG => {
+                    // 车机交出 WiFi 配置（无线配对）
+                    if let Some(cfg) = wifi::parse_wifi_config(&body) {
+                        events.push(Event::WifiConfigReceived(cfg));
+                    }
                 }
                 _ => {
                     // RGI 订阅控制与其他消息
@@ -327,6 +347,71 @@ mod tests {
                 ident_msg_id::IDENTIFICATION_ACCEPTED,
             ]
         );
+    }
+
+    #[test]
+    fn wifi_handover_after_identify() {
+        let mut me = CourierSession::new();
+        let mut car = Link::new();
+        // 车机 SYN
+        me.feed(&car.build_syn(&SYN_PARAMS));
+        // 认证
+        me.feed(&{
+            let mut cert = TlvBuf::new();
+            cert.push_raw(0, &[0xAA; 8]);
+            car.build_msg(1, auth_msg_id::AUTH_CERT, cert.as_bytes())
+        });
+        let evs = me.feed(&{
+            let mut sig = TlvBuf::new();
+            sig.push_raw(0, &[0x55; 20]);
+            car.build_msg(1, auth_msg_id::AUTH_RESPONSE, sig.as_bytes())
+        });
+        // 我方此时应已发出 0xAA05 + 0x1D00
+        // 车机 Identify：声明无线能力（sendmsgs 含 0x5703）
+        let mut ident = TlvBuf::new();
+        ident.push_utf8(crate::identify::pid_ident::NAME, "TestCar-Wireless");
+        ident.push_u16_array(
+            crate::identify::pid_ident::MESSAGES_SENT_BY_ACCESSORY,
+            &[0x5200, 0x5703],
+        );
+        ident.push_u16_array(
+            crate::identify::pid_ident::MESSAGES_RECEIVED_FROM_DEVICE,
+            &[0x5201, 0x5702],
+        );
+        let evs2 = me.feed(&car.build_msg(
+            1,
+            ident_msg_id::IDENTIFICATION_INFORMATION,
+            ident.as_bytes(),
+        ));
+        // 识别后应自动发出 0x1D02 + 0x5702（识别接受 + WiFi 请求）
+        let mut car2 = Link::new();
+        let mut out_ids = Vec::new();
+        for ev in evs.iter().chain(evs2.iter()) {
+            if let Event::Out(b) = ev {
+                if let Some(rx) = car2.parse(b) {
+                    if let Some(mid) = crate::link::parse_msg_id(&rx.payload) {
+                        out_ids.push(mid);
+                    }
+                }
+            }
+        }
+        assert!(out_ids.contains(&ident_msg_id::IDENTIFICATION_ACCEPTED));
+        assert!(out_ids.contains(&crate::wifi::msg_id::REQUEST_WIFI_CONFIG));
+        // 车机交出 WiFi 配置
+        let mut w = TlvBuf::new();
+        w.push_utf8(crate::wifi::pid_wifi::SSID, "BMW-CarPlay-5G");
+        w.push_utf8(crate::wifi::pid_wifi::PASSPHRASE, "test-pass-123");
+        w.push_u8(crate::wifi::pid_wifi::SECURITY_TYPE, 2);
+        w.push_u8(crate::wifi::pid_wifi::CHANNEL, 149);
+        let evs3 = me.feed(&car.build_msg(1, crate::wifi::msg_id::WIFI_CONFIG, w.as_bytes()));
+        match evs3.iter().find(|e| matches!(e, Event::WifiConfigReceived(_))) {
+            Some(Event::WifiConfigReceived(cfg)) => {
+                assert_eq!(cfg.ssid, "BMW-CarPlay-5G");
+                assert_eq!(cfg.passphrase.as_deref(), Some("test-pass-123"));
+                assert_eq!(cfg.channel, Some(149));
+            }
+            _ => panic!("期待 WifiConfigReceived: {evs3:?}"),
+        }
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub struct RunSummary {
     pub identified: bool,
     /// 车机是否声明 RGI 能力。
     pub rgi_supported: bool,
+    /// 无线配对：车机交出的 WiFi 配置（无线能力车机才有）。
+    pub wifi_config: Option<iap2::wifi::WifiConfig>,
     pub subscribed: bool,
     pub letter_sent: usize,
     pub unsubscribed: bool,
@@ -38,6 +40,7 @@ pub fn run_fixed_letter<S: Read + Write>(
         authenticated: false,
         identified: false,
         rgi_supported: false,
+        wifi_config: None,
         subscribed: false,
         letter_sent: 0,
         unsubscribed: false,
@@ -77,6 +80,13 @@ pub fn run_fixed_letter<S: Read + Write>(
                                 info.rgi_component
                                     .as_ref()
                                     .and_then(|c| c.max_lane_guidance_storage_capacity),
+                            );
+                        }
+                        Event::WifiConfigReceived(cfg) => {
+                            summary.wifi_config = Some(cfg.clone());
+                            println!(
+                                "[courier] 无线配对：车机交出 WiFi（{}，安全 {:?}，信道 {:?}）",
+                                cfg.ssid, cfg.security, cfg.channel
                             );
                         }
                         Event::Subscribed(s) => {

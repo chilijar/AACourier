@@ -80,6 +80,8 @@ hook/iap2_ident.cfgfrag（ftojke）  # Identify 声明片段格式
 | 25 | AA App 车内自唤醒：CarPlay-only 车机蓝牙触发"尝试连接 AA"弹窗（= 找车机状态）；接入后弹窗消失可作成功指示 | 实证 | 实车观察（2026-12-03） |
 | 26 | BMW 第二设备纯无线 CarPlay 添加可行（真 iPhone 已配对在先，我方手机为第二设备） | 实证 | 用户确认（2026-12-03） |
 | 27 | WifiNetworkSpecifier 批准行为（模拟器 AOSP 34）：前台弹窗批准一次；批准绑定请求生命周期（进程重启/请求死亡后需重批）；后台发起静默秒拒；存活请求内重发免弹窗 | 实证 | experiments/wifi-probe/ 实测（2026-12-03），详见 RESULTS.md |
+| 28 | 无线 CarPlay 发现/配对信道为**经典蓝牙 RFCOMM**（非 BLE GATT）：EIR UUID 广播 + SDP + channel 19 + CoD 0x020040；iAP2 会话骑 RFCOMM 流（与 USB/TCP 同构） | 实证 | catplay bluetooth/catplay_bt/src/iap2.rs（与真 iPhone 互操作的实现） |
+| 29 | WiFi 凭据交接协议：手机 0x5702（空体）请求 → 车机 0x5703（SSID/密码/安全 0-2/信道）应答；识别声明 param 24 必须与 param 17 成对（否则 iPhone 0x1D03 拒绝） | 实证 | catplay catplay_csm 消息定义 + rx 配件实现 + docs/22 设备实证；本项目 iap2::wifi 已实现并闭环 |
 
 ## 4. 概念备忘
 

@@ -33,6 +33,8 @@ pub struct Verdict {
     pub link_up: bool,
     /// 识别完成（收到手机的 0x1D02）。
     pub identified: bool,
+    /// 无线配对完成（WiFi 凭据已交接）。
+    pub wifi_handover: bool,
     /// 收到的控制消息 ID 序列（信件部分）。
     pub message_ids: Vec<u16>,
     pub checks: Vec<Check>,
@@ -69,6 +71,7 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
     let mut verdict = Verdict {
         link_up: false,
         identified: false,
+        wifi_handover: false,
         message_ids: Vec::new(),
         checks: Vec::new(),
     };
@@ -76,6 +79,7 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
     let mut sig_sent = false;
     let mut ident_sent = false;
     let mut subscribed_sent = false;
+    let mut wifi_sent = false;
     let mut letter_done = false;
     let mut stop_sent = false;
     let mut drain_until: Option<Instant> = None;
@@ -156,6 +160,22 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
                     }
                 }
 
+                // ---------- 无线配对（WiFi 凭据交接） ----------
+                iap2::wifi::msg_id::REQUEST_WIFI_CONFIG if !wifi_sent => {
+                    let mut w = TlvBuf::new();
+                    w.push_utf8(iap2::wifi::pid_wifi::SSID, "BMW-CarPlay-5G");
+                    w.push_utf8(iap2::wifi::pid_wifi::PASSPHRASE, "test-pass-123");
+                    w.push_u8(iap2::wifi::pid_wifi::SECURITY_TYPE, 2);
+                    w.push_u8(iap2::wifi::pid_wifi::CHANNEL, 149);
+                    let _ = stream.write_all(&car.build_msg(
+                        SESS,
+                        iap2::wifi::msg_id::WIFI_CONFIG,
+                        w.as_bytes(),
+                    ));
+                    wifi_sent = true;
+                    verdict.wifi_handover = true;
+                }
+
                 // ---------- 信件 ----------
                 rgi_msg::ROUTE_GUIDANCE_MANEUVER_INFORMATION => {
                     verdict.message_ids.push(mid);
@@ -205,10 +225,10 @@ fn ident_body() -> Vec<u8> {
     t.push_utf8(pid_ident::MANUFACTURER, "BMW");
     t.push_utf8(pid_ident::SERIAL_NUMBER, "2026.12.03.001");
     t.push_utf8(pid_ident::FIRMWARE_VERSION, "1.0.0");
-    t.push_u16_array(pid_ident::MESSAGES_SENT_BY_ACCESSORY, &[0x5000, 0x5200, 0x5203]);
+    t.push_u16_array(pid_ident::MESSAGES_SENT_BY_ACCESSORY, &[0x5000, 0x5200, 0x5203, 0x5703]);
     t.push_u16_array(
         pid_ident::MESSAGES_RECEIVED_FROM_DEVICE,
-        &[0x5001, 0x5201, 0x5202, 0x5204],
+        &[0x5001, 0x5201, 0x5202, 0x5204, 0x5702],
     );
     let mut g = TlvBuf::new();
     g.push_u16(pid_rg_comp::IDENTIFIER, 42);

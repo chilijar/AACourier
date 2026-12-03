@@ -61,6 +61,7 @@
 | 代码来源 | **单一 Rust 公开仓（完整开源，整仓 GPL-3.0）**：catplay crates 为基座（iAP2/AirPlay/FairPlay/USB/BT，无线手机角色与视频/音频流）+ carplayd `carplay-metadata` crate（RGI TLV，公有领域）+ 自研（aa-host、映射层、采集编码、安卓集成）；cargo-ndk 编译 | 许可证核查定论见 references.md；45clouds 系（Apple SDK 泄漏）禁用 |
 | AA 宿主实现 | 自研（OpenAuto 系参照，GPL 兼容）；用户对 GAL 协议消息的 DHU 级熟悉度为最强底牌 | 手机形态必需（AA App 需要一个车机端连入） |
 | 数据源 | **本机 aa-host 的 Trip 通道为正道**；amapilot 旁路推送与高德车机版广播保留为盒子的本机模式/备选 | DHU 实证消息齐全；同机零延迟 |
+| 无线通路 | **经典蓝牙 RFCOMM（2026-12-03 修正，非 BLE）**：EIR 发现 → RFCOMM 19 → iAP2 识别 → 0x5702/0x5703 WiFi 凭据交接 → WiFi → AirPlay RTSP（iAP2 控制会话隧道其内） | catplay 实现（与真 iPhone 互操作）；详见 docs/wireless-protocol.md |
 | 商用许可 | 逐仓核查完成（2026-12-03） | references.md 顶部表格：carplayd 公有领域；mib2q GPL（可吸收，本仓 GPL）；catplay 无 LICENSE（按开源使用）；ftojke 禁商用；45clouds 禁用 |
 
 ## 4. 阶段计划
@@ -130,7 +131,7 @@
 | 1 | 目标车原生 RGI 支持面窄 | ~~高~~ 低 | 已解除（目标车）；量产兼容矩阵广度保留 |
 | 2 | 无线 CarPlay 下 RGI 行为未实证 | ~~中~~ 低 | 已解除：真 iPhone 无线实证 |
 | 3 | 消息时序/窗口语义踩坑（0x5204 先于 0x5201、burst 语义、容量截断） | 中 | mib2q 文档 + carplayd docs/17 记录了行为；mock 断言覆盖 |
-| 4 | 无线手机角色 BLE 配对握手工程量（catplay tx 无线胶水；含 first-pair 与 reconnect 双路径） | 中 | catplay bluetooth crate + carplayd wireless 文档 + mib2q 参照；mock 车先行练手；首配路径已实证可行 |
+| 4 | 无线手机角色工程量（经典蓝牙 RFCOMM 发现/连接 + WiFi 入网 + AirPlay 会话与控制隧道；含 first-pair 与 reconnect 双路径） | 中 | catplay bluetooth/carplay/fairplay/bonjour crates 参照；无线配对面（0x5702/0x5703）已实现并实验室闭环；首配路径已实证可行；W1-W4 分块见 docs/wireless-protocol.md §5 |
 | 5 | AA 无线调试开关的消费者门槛 | 中 | 一次性引导设置 + routine 辅助；真无感属 Phase 3 盒子形态；种子用户阶段可接受 |
 | 5b | 首次连接的杂项摩擦（权限弹窗、specifier 静默性、多设备选择） | 中→低（部分实证） | **specifier 实测（模拟器 AOSP 34，2026-12-03，experiments/wifi-probe/）**：批准绑定请求生命周期——进程重启/网络丢失后重发需再批准；后台发起被秒拒（须前台上下文）；同进程存活请求内免弹窗。缓解梯子：Suggestion 通道（一次性批准跨重启，真机待测）→ 开发期手动连 → 盒子形态彻底解决。真机待测：Suggestion 无互联网网络行为、FGS 前台资格、网络重现静默重匹配、ROM 差异 |
 | 6 | AA App 行为随版本漂移（5277 通道、调试开关位置） | 中 | 用户有 DHU 级协议熟悉度可快速适配；AA App 版本矩阵纳入 CI 关注 |
@@ -153,6 +154,7 @@
 | 文档 | 内容 |
 |---|---|
 | docs/rgi-protocol.md | RGI 协议契约：消息、TLV、状态机、时序、车端容忍边界 |
+| docs/wireless-protocol.md | 无线手机角色协议：经典蓝牙 RFCOMM 发现/配对、0x5702/0x5703 WiFi 交接、AirPlay 隧道、W1-W4 工程分块 |
 | docs/aa-to-rgi-mapping.md | AA Trip → RGI 逐字段映射规格 + 发送器状态机 |
 | docs/mock-car-design.md | mock 车设计：协议栈分层、基座选型、RGI 桩 delta、MFi/无线/TCP 模式 |
 | docs/verification.md | 验证计划：测试金字塔（含 L1.5 实车实验）、盒子三形态、CI |

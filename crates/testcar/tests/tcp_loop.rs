@@ -32,6 +32,14 @@ fn wire_loop_fixed_letter_over_tcp() {
     assert!(summary.authenticated, "认证（宽放）完成: {summary:?}");
     assert!(summary.identified, "识别完成: {summary:?}");
     assert!(summary.rgi_supported, "车机应声明 RGI 能力: {summary:?}");
+    assert!(
+        summary.wifi_config.is_some(),
+        "无线配对应完成 WiFi 交接: {summary:?}"
+    );
+    assert_eq!(
+        summary.wifi_config.as_ref().unwrap().ssid,
+        "BMW-CarPlay-5G"
+    );
     assert!(summary.subscribed);
     assert_eq!(summary.letter_sent, 3, "固定信件应为 3 个链路包: {summary:?}");
     assert!(summary.unsubscribed);

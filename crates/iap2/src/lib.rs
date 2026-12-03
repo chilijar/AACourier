@@ -11,5 +11,6 @@ pub mod identify;
 pub mod link;
 pub mod msg;
 pub mod session;
+pub mod wifi;
 
 pub use session::{CourierSession, Event};
