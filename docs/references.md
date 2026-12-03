@@ -75,6 +75,10 @@ hook/iap2_ident.cfgfrag（ftojke）  # Identify 声明片段格式
 | 20 | carplayd 为公有领域 clean-room，且已设备级验证 RGI 接收（0x5200 订阅/0x5201/0x5202 解析/元数据窗口展示） | 实证 | carplayd README + docs/17（2026-07-06 device-verified） |
 | 21 | 0x5202 机动消息在路线起点为"约 6 条不同机动步骤"的突发流（非单值增量）；接收端用"5 秒窗口内距离最小者胜"汇聚 | 实证 | carplayd docs/17 实测记录；发送端应复刻 burst 语义 |
 | 22 | Apple CarPlay Simulator 真实存在且内嵌于 Xcode 生态；carplayd 从其解码出权威协议规格（`docs/23_APPLE_AUTHORITATIVE_SPEC.md` + 生成的 spec 常量模块） | 实证 | carplayd 2026-07-08 状态记录；回填此前"官方模拟器待核实"项 |
+| 23 | 5277 连接方向：AA App 为 TCP 服务端（监听 localhost:5277），车机端为客户端 | 实证 | 用户既有抓包链路（map_on_android_auto AGENTS.md：DHU→代理:5278→adb forward:5277→手机 AA App） |
+| 24 | AA 无线调试开关常驻：开一次后连 DHU 免配置自动连 | 实证 | 用户 DHU 日常（2026-12-03） |
+| 25 | AA App 车内自唤醒：CarPlay-only 车机蓝牙触发"尝试连接 AA"弹窗（= 找车机状态）；接入后弹窗消失可作成功指示 | 实证 | 实车观察（2026-12-03） |
+| 26 | BMW 第二设备纯无线 CarPlay 添加可行（真 iPhone 已配对在先，我方手机为第二设备） | 实证 | 用户确认（2026-12-03） |
 
 ## 4. 概念备忘
 
