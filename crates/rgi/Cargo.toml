@@ -1,0 +1,8 @@
+[package]
+name = "rgi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Route Guidance Information (iAP2 0x5200-0x5204) 信件编码：发送端语义模型、TLV 构造与固定信件/回放脚本"
+
+[dependencies]

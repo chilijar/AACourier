@@ -29,9 +29,15 @@
 
 - [catplay](https://github.com/catplay-labs/catplay) crates：CarPlay 协议基座（iAP2 / AirPlay / FairPlay / USB / 蓝牙），无线手机角色与视频/音频流
 - [carplayd](https://github.com/lvalen91/carplayd) 的 `carplay-metadata` crate：RGI TLV 类型与订阅（公有领域，反向适配为发送端）
-- 自研：AA Trip → RGI 映射层与数据源适配器
+- 自研：AA 宿主（本机 5277 客户端）+ AA Trip → RGI 映射层
 
-经 cargo-ndk 编译为 aarch64 Android 原生服务，运行于转接盒或开发手机。
+经 cargo-ndk 编译为 aarch64 Android 原生服务。当前形态：**手机 App 优先**（无 root 纯 APK，AA 生态完整上车），盒子为后续部署形态（同一代码库）。
+
+```
+crates/
+└── rgi/     # RGI 信件编码：语义模型（枚举对齐 Apple 规格）、TLV 构造、固定信件（Phase 1a）
+             #   10 项单测：TLV roundtrip / 嵌套组 / 重复组列表语义 / 机动枚举线上值 / 固定信件三消息结构
+```
 
 ## 许可证
 
