@@ -144,10 +144,23 @@
 - [x] 开源策略定案（不签协议、完整开源、整仓 GPL-3.0）
 - [x] 部署形态收敛：手机 App 优先，盒子降为 Phase 3（2026-12-03）
 - [x] 5277 方向/常驻性/自唤醒三项机制确认（2026-12-03）
-- [ ] **Phase 1a：Rust 工作区 + catplay/carplayd 基座拉取 + RGI 发送器最小实现 + 固定信件连 BMW**
-- [ ] L0 对拍工程（编码器 ↔ carplayd metadata 解析器 + mib2q fixture）
-- [ ] mock 车 delta 实施（容量可配置、0x5203/0x5204、断言、HUD 窗口）
-- [ ] 无线手机角色：BLE 配对握手（catplay bluetooth 参照）
+- [x] Phase 1a 工程主体（2026-12-03 完成，仓库 135 项测试全绿）：rgi 信件编码 →
+      iap2 链路/会话/识别握手/无线配对面 → testcar/courier TCP 双进程 wire 级闭环 →
+      refcar（carplayd 参照）对拍通过 → catplay 全树 vendor（W3 基座）
+- [x] WifiNetworkSpecifier 弹窗行为实测（experiments/wifi-probe/RESULTS.md）
+- [x] 无线架构事实修正：经典蓝牙 RFCOMM（非 BLE）+ 0x5702/0x5703 凭据交接
+      （docs/wireless-protocol.md）
+
+**明日续点（按优先序）：**
+- [ ] W3 主体接线：crates/airplay 从骨架到会跑——用 catplay 的 AirPlayTransmitterBootstrap
+      发起会话（对端可用 catplay rx 侧当 AirPlay 车机模拟），走通 /info → SETUP → FairPlay
+      第一段；然后把 CourierSession 挂进控制隧道（W4）
+- [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
+- [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
+- [ ] letter builder 精修：按 Identify 的 recvmsgs 过滤信件类型（0x5204 未声明不发）
+- [ ] 真机清单：specifier 静默性/FGS 前台资格/Suggestion 通道/网络重现重匹配/ROM 差异
+      （experiments/wifi-probe/RESULTS.md 真机段）
+- [ ] mock 车断言模式（时序断言集，mock-car-design.md §2）
 
 ## 7. 文档索引
 
