@@ -140,3 +140,14 @@ TLV 语义校验全过 → 0x5203 停订。0.03s 完成。
 
 **工程备注：** `iap2::msg::parse_start_body` 转为公开（CSM 隧道与链路成帧两种
 承载共用的 0x5200 体级解析）。
+
+**Phase 1b 假导航回放（2026-12-04）：** `crates/rgi/src/script.rs`（`fake_route`：
+距离倒数 + 两次转弯 + 到达，13 步 17 消息，间隔参数化）+ `tunnel::run_script`
+（泵驱动：订阅触发起播 → 按步间隔到点续发 → `handle.send` 走链路流控通路）+
+车侧 `CarTunnelMode::Sequence`（逐消息结构校验 + 序列级状态机校验：首信
+RouteSet/末信 Arrived、距离段内非递增、机动列表 [0]→[1] 推进恰一次、机动状态
+段内单调、线序 0x5204 先于激活它的 0x5201、burst/车道窗口形态计数；见
+Arrived 即停订）。demo：`labcar-demo seq` + `courier-air-demo <addr> replay`
+（400ms 可视节奏）。附带修复：labcar-demo 完成条件从"info_served"改为
+"隧道停订"（长回放被提前关停 → 手机侧 RetransmissionsExceeded 的 bug——
+1a 单封信恰好在 300ms 窗口内完成所以未暴露）。

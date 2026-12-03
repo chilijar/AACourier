@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-研究/设计阶段（docs-first）已完成；发送器原型期进行中（实车"邮递员实验"三级阶梯：固定信件 → 假导航回放 → 真实导航数据）。**无线工程主体（W3+W4）实验室闭环**：iAP2 全栈与 AirPlay 会话段以 catplay 为基座跑通完整发送方引导（TCP → SETUP → /info → 事件通道；预配对 `/pair-verify` + ChaCha 加密会话）；**RGI 信件已走通 AirPlay 会话内的 iAP2 控制隧道**（识别 → 认证 → 订阅 → 信件 → 车侧语义校验 → 停订，`crates/airplay/src/tunnel.rs`）。下一步：1b 假导航回放过隧道、W1 经典蓝牙、W2 WiFi 入网，之后上真车。
+研究/设计阶段（docs-first）已完成。**Phase 1a + 1b 已在 AirPlay 无线形态实验室闭环**：iAP2 全栈 + AirPlay 会话段（catplay 基座）跑通完整发送方引导（TCP → SETUP → /info → 事件通道；`/pair-verify` + ChaCha 加密会话）；**RGI 信件已走通 AirPlay 会话内的 iAP2 控制隧道**——固定信件（1a）与假导航回放（1b：距离倒数 + 两次转弯 + 到达的 13 步脚本，序列级状态机校验）均通过（`crates/airplay/src/tunnel.rs`）。下一步：1c 真数据（本机 aa-host 连 5277 收 amapilot Trip）或 W1/W2 无线前半段，之后上真车。
 
 ## 文档索引
 
@@ -35,7 +35,8 @@
 
 ```
 crates/
-├── rgi/      # RGI 信件编码：语义模型、TLV 构造、固定信件
+├── rgi/      # RGI 信件编码：语义模型、TLV 构造（NUL 终止字符串）、固定信件、
+│             #   假导航回放脚本（fake_route：距离倒数 + 转弯 + 到达）
 ├── iap2/     # 信封：链路层（SOP 成帧/校验/seq-ack/SYN，真机抓包向量对齐）
 │             #   + CourierSession 状态机（流式收包/DETECT 容忍/0x5200-0x5203）
 ├── testcar/  # 假车机：TCP 车机角色驱动（握手→订阅→信件逐项语义校验→停订）
@@ -48,10 +49,10 @@ crates/
 ```
 
 双进程 wire 级闭环 ×2：iAP2 层（`cargo run --bin testcar` +
-`cargo run --bin courier-demo`）与 AirPlay 层（`cargo run --bin labcar-demo` +
-`cargo run --bin courier-air-demo <addr>`，含 RGI 信件隧道全链）。138 项
-单测/集成测试全绿，含字节滴灌（分片 TCP）容错、配对加密会话路径与
-AirPlay 隧道信件语义校验。
+`cargo run --bin courier-demo`）与 AirPlay 层（`cargo run --bin labcar-demo [seq]` +
+`cargo run --bin courier-air-demo <addr> [replay]`——固定信件或 1b 假导航回放）。
+144 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错、配对加密会话路径、
+AirPlay 隧道信件语义校验与序列级状态机校验。
 
 ## 许可证
 

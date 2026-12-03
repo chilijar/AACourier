@@ -36,4 +36,4 @@ pub mod tunnel;
 
 pub use client::{Session, SessionError, SessionSummary, connect, connect_known, summarize};
 pub use labcar::{CarIdentity, CarReport, LabCar, LabCarError, LabMode};
-pub use tunnel::{CarTunnelReport, Check, TunnelError, TunnelReport, run_tunnel};
+pub use tunnel::{CarTunnelMode, CarTunnelReport, Check, TunnelError, TunnelReport, run_script, run_tunnel};

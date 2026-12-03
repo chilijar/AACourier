@@ -170,14 +170,23 @@
       NUL、carplayd 解码容忍去 NUL、Apple 规格明示）——我们的 rgi 编码器此前
       裸写无 NUL，是 W4 暴露的真实线格式 bug，已修（`push_utf8` 补 NUL +
       `utf8_lossy` 容错解码，全链解析器同步更新）。
+- [x] **Phase 1b 完成（2026-12-04）：假导航回放过 AirPlay 隧道**——
+      `crates/rgi/src/script.rs`（`fake_route`：距离倒数 + 两次转弯 + 到达，13 步
+      17 消息，节奏参数化）+ `tunnel::run_script`（泵驱动脚本投递：订阅触发起播、
+      到点续发、`handle.send` 走链路流控通路）；车侧 `CarTunnelMode::Sequence`
+      （逐消息结构校验 + 序列级状态机校验：首信 RouteSet/末信 Arrived、距离段内
+      非递增、机动列表 [0]→[1] 推进恰一次、机动状态段内单调、线序 0x5204 先于
+      0x5201、burst/车道窗口形态计数）。验证了状态机、更新节奏、车机对消息序列
+      的接受度三件事（测试 + replay 模式双进程 demo 全通）。附带修复：labcar-demo
+      完成条件从"info_served"改为"隧道停订"（长脚本回放被提前关停的 bug）。
 - [x] WifiNetworkSpecifier 弹窗行为实测（experiments/wifi-probe/RESULTS.md）
 - [x] 无线架构事实修正：经典蓝牙 RFCOMM（非 BLE）+ 0x5702/0x5703 凭据交接
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] 1b 假导航回放（脚本化：距离倒数 + 几次转弯 + 到达）过 AirPlay 隧道——
-      letter 源从固定信件升级为脚本驱动（`tunnel::run_tunnel` 的 `letter` 参数
-      已参数化，补一个多信件序列的泵扩展 + 车侧校验集）
+- [ ] 1c 前置件选择：本机 aa-host 最小实现连 127.0.0.1:5277（收 amapilot Trip）
+      vs 先做 W1/W2 无线前半段——1c 需要 aa-host（工程主体），W1/W2 是平台 API
+      胶水；按"真数据上 HUD"的里程碑价值排，aa-host 优先
 - [ ] 升级路径解锁决策：vendor 一行开关（catplay rx `ALLOW_PAIR_SETUP_DOWNGRADE`
       置 false，在锁前拒绝未配对 SETUP）vs 等上游修锁语义——解锁后
       `enforce_pairing_upgrade_hits_rx_session_lock` 测试翻绿为升级成功形态

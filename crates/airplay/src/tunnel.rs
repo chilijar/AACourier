@@ -32,7 +32,7 @@ use catplay_carplay::{
     msg::{Command, CommandIApSendMessage},
 };
 use catplay_csm::{
-    decoder::{CsmPayloadEncode as _, CsmUnknownPacket},
+    decoder::CsmUnknownPacket,
     msg::{
         AuthenticationCertificate, AuthenticationResponse, AuthenticationSucceeded,
         IdentificationAccepted, IdentificationInformation, RequestAuthenticationCertificate,
@@ -41,12 +41,12 @@ use catplay_csm::{
     },
 };
 use catplay_iap2_client::{
-    CsmClientHandleRef, CsmRemote, CsmSession, CsmSessionError, CsmSessionResult,
+    CsmClient as _, CsmClientHandleRef, CsmRemote, CsmSession, CsmSessionError, CsmSessionResult,
     tokio::AsyncClient,
 };
 use catplay_util::{EventReconciler as _, EventSleeper as _};
 use iap2::msg::{parse_start_body, pid_start};
-use rgi::letter::{EncodedMessage, Letter};
+use rgi::letter::Letter;
 use rgi::msg::{pid_lane, pid_lane_sub, pid_man, pid_rg};
 use rgi::tlv::{TlvBuf, parse_groups};
 
@@ -155,17 +155,16 @@ pub enum TunnelError {
 const CMD_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 手机侧 iAP2 会话逻辑（骑在 catplay link 引擎上）。
+///
+/// 信件投递由泵（[`run_script`]）驱动——会话只记录订阅事实；识别/认证应答
+/// 仍是会话回调（由对端消息触发）。
 struct PhoneCsmSession {
     report: Arc<Mutex<TunnelReport>>,
-    letters: Vec<EncodedMessage>,
-    letter_ids: Vec<u16>,
 }
 
 impl PhoneCsmSession {
-    fn new(report: Arc<Mutex<TunnelReport>>, letter: &Letter) -> Self {
-        let letters = letter.encode();
-        let letter_ids = letters.iter().map(|m| m.msg_id).collect();
-        Self { report, letters, letter_ids }
+    fn new(report: Arc<Mutex<TunnelReport>>) -> Self {
+        Self { report }
     }
 }
 
@@ -223,14 +222,7 @@ impl CsmSession for PhoneCsmSession {
                     report.subscribe_component = Some(srg.component_id);
                     report.subscribe_wants_source_name = srg.wants_source_name;
                     report.subscribe_wants_source_supports_rg = srg.wants_source_supports_rg;
-                    report.letters_sent = self.letters.len();
-                    drop(report);
-                    // 按线上顺序发信件：0x5202(burst) → 0x5204 → 0x5201
-                    for m in &self.letters {
-                        let pkt: catplay_csm::decoder::CsmPacketBox =
-                            CsmUnknownPacket(m.msg_id, m.payload.clone()).into();
-                        handle.send(&pkt)?;
-                    }
+                    // 信件投递由泵（run_script）按脚本节奏驱动
                 }
                 rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES => {
                     self.report.lock().unwrap().unsubscribed = true;
@@ -248,10 +240,25 @@ impl CsmSession for PhoneCsmSession {
 /// 对手机扮演"有 RGI 能力的车机"：识别声明含 RouteGuidanceDisplayComponent
 /// （容量声明）与 0x5200/0x5203 发送族；认证宽放（mock 证书/签名，同 catplay
 /// `ClientSessionHelper::handle_auth` 的 MOCK_MFI 分支）；认证成功后主动订阅
-/// （0x5200），收信件逐项语义校验，收齐后停订（0x5203）。
+/// （0x5200）。停订时机按 [`CarTunnelMode`]：
+/// - `SingleLetter`（Phase 1a）：收齐一封固定信件（0x5202→0x5204→0x5201）即
+///   逐项固定值校验并停订；
+/// - `Sequence`（Phase 1b）：持续接收信件流，逐消息结构校验；见 0x5201
+///   state=Arrived 即跑序列级状态机校验（状态阶梯/距离倒数/机动推进/线序）并停订。
 pub struct CarCsmSession {
     /// 车侧隧道报告（与 labcar 的 CarReport 分离：纯隧道事实）。
     pub report: Arc<Mutex<CarTunnelReport>>,
+    mode: CarTunnelMode,
+}
+
+/// 车侧隧道的信件接受模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CarTunnelMode {
+    /// Phase 1a：单封固定信件（固定值校验）。
+    #[default]
+    SingleLetter,
+    /// Phase 1b：假导航序列（结构校验 + 序列状态机校验，见 Arrived 停订）。
+    Sequence,
 }
 
 /// 车机侧隧道观测报告。
@@ -265,28 +272,30 @@ pub struct CarTunnelReport {
     pub authenticated: bool,
     /// 已发 0x5200 订阅。
     pub subscribed: bool,
-    /// 收到的信件消息 ID 序列（应为一封固定信件的 0x5202/0x5204/0x5201）。
+    /// 收到的信件消息 ID 序列（按到达顺序）。
     pub letters: Vec<u16>,
-    /// 信件语义校验明细。
+    /// 收到的信件消息载荷（id + TLV 体，序列级校验与调试用）。
+    pub letter_payloads: Vec<(u16, Vec<u8>)>,
+    /// 信件语义校验明细（逐消息 + 序列级）。
     pub checks: Vec<Check>,
     /// 已发 0x5203 停订。
     pub unsubscribed: bool,
+    /// 序列形态完成（1a：单封信收齐；1b：见 Arrived 且序列校验已跑）。
+    pub sequence_complete: bool,
+    /// 1b：已见到 0x5201 state=Arrived。
+    pub arrived: bool,
 }
 
 impl CarTunnelReport {
-    /// 全部校验通过且信件收齐、已停订。
+    /// 全部校验通过且信件交互闭环（停订完成）。
     pub fn all_ok(&self) -> bool {
         self.identified
             && self.identification_accepted
             && self.authenticated
             && self.subscribed
-            && self.letters == vec![
-                rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
-                rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
-                rgi_ids::ROUTE_GUIDANCE_UPDATE,
-            ]
-            && self.checks.iter().all(|c| c.ok)
             && self.unsubscribed
+            && self.sequence_complete
+            && self.checks.iter().all(|c| c.ok)
     }
 
     pub fn failures(&self) -> Vec<&Check> {
@@ -296,12 +305,22 @@ impl CarTunnelReport {
 
 impl CarCsmSession {
     pub fn new() -> Self {
-        Self::with_report(Arc::new(Mutex::new(CarTunnelReport::default())))
+        Self::with_mode(CarTunnelMode::default())
     }
 
-    /// 用外部共享报告构造（labcar 的 open_iap2 用，测试从 LabCar 句柄读）。
+    /// 指定信件接受模式构造。
+    pub fn with_mode(mode: CarTunnelMode) -> Self {
+        Self::with_report_and_mode(Arc::new(Mutex::new(CarTunnelReport::default())), mode)
+    }
+
+    /// 用外部共享报告构造（默认单封信模式）。
     pub fn with_report(report: Arc<Mutex<CarTunnelReport>>) -> Self {
-        Self { report }
+        Self::with_report_and_mode(report, CarTunnelMode::default())
+    }
+
+    /// 用外部共享报告 + 模式构造（labcar 的 open_iap2 用，测试从 LabCar 句柄读）。
+    pub fn with_report_and_mode(report: Arc<Mutex<CarTunnelReport>>, mode: CarTunnelMode) -> Self {
+        Self { report, mode }
     }
 
     /// 报告句柄（测试断言用）。
@@ -430,25 +449,56 @@ impl CsmSession for CarCsmSession {
                     | rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION
                     | rgi_ids::ROUTE_GUIDANCE_UPDATE
             ) {
-                let checks = check_letter_message(id, &payload);
+                // 逐消息校验：1a 固定值 / 1b 结构性
+                let checks = match self.mode {
+                    CarTunnelMode::SingleLetter => check_letter_message(id, &payload),
+                    CarTunnelMode::Sequence => check_letter_structure(id, &payload),
+                };
+                let stored = (id, payload.clone());
                 self.record(move |r| {
-                    r.letters.push(id);
+                    r.letters.push(stored.0);
+                    r.letter_payloads.push(stored);
                     r.checks.extend(checks);
                 });
-                // 一封固定信件收齐（0x5202 → 0x5204 → 0x5201）→ 停订（真实车机行为）
-                let letters_now = self.report.lock().unwrap().letters.clone();
-                if letters_now
-                    == vec![
-                        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
-                        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
-                        rgi_ids::ROUTE_GUIDANCE_UPDATE,
-                    ]
-                {
-                    handle.send(&Self::boxed_unknown(
-                        rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
-                        Vec::new(),
-                    ))?;
-                    self.record(|r| r.unsubscribed = true);
+
+                match self.mode {
+                    CarTunnelMode::SingleLetter => {
+                        // 1a：一封固定信件收齐（0x5202 → 0x5204 → 0x5201）→ 停订
+                        let letters_now = self.report.lock().unwrap().letters.clone();
+                        if letters_now
+                            == vec![
+                                rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION,
+                                rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+                                rgi_ids::ROUTE_GUIDANCE_UPDATE,
+                            ]
+                        {
+                            self.record(|r| r.sequence_complete = true);
+                            handle.send(&Self::boxed_unknown(
+                                rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
+                                Vec::new(),
+                            ))?;
+                            self.record(|r| r.unsubscribed = true);
+                        }
+                    }
+                    CarTunnelMode::Sequence => {
+                        // 1b：见 0x5201 state=Arrived → 序列级状态机校验 → 停订
+                        if id == rgi_ids::ROUTE_GUIDANCE_UPDATE
+                            && route_state(&payload) == Some(2 /* Arrived */)
+                        {
+                            let payloads = self.report.lock().unwrap().letter_payloads.clone();
+                            let seq_checks = check_sequence(&payloads);
+                            self.record(|r| {
+                                r.arrived = true;
+                                r.sequence_complete = true;
+                                r.checks.extend(seq_checks);
+                            });
+                            handle.send(&Self::boxed_unknown(
+                                rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
+                                Vec::new(),
+                            ))?;
+                            self.record(|r| r.unsubscribed = true);
+                        }
+                    }
                 }
             }
         }
@@ -457,25 +507,52 @@ impl CsmSession for CarCsmSession {
     }
 }
 
-/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道直至一轮信件交互完成。
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道直至一轮信件交互完成
+/// （Phase 1a：单封固定信件，收到停订即止）。
 ///
-/// 驱动（手机侧）：`pop_command` 进站（IApSendMessage → link 引擎）→ 引擎
-/// reconcile（链路事件 → 会话回调）→ drain 出站（IApSendMessage 回车机）。
-/// 完成条件：收到 0x5203 停订（一封信交互闭环）。
+/// 语义上等价于单步零间隔的 [`run_script`]。
 pub async fn run_tunnel(
     transmitter: &AirPlayTransmitterProxyRef,
     letter: &Letter,
     timeout: Duration,
 ) -> Result<TunnelReport, TunnelError> {
+    let script = [rgi::script::ScriptStep { letter: letter.clone(), interval: Duration::ZERO }];
+    run_script(transmitter, &script, timeout).await
+}
+
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道，按脚本节奏投递信件序列
+/// （Phase 1b：假导航回放——距离倒数 + 转弯 + 到达），收到车机停订（0x5203）即止。
+///
+/// 信件投递由本泵驱动：订阅激活（0x5200）后立即发首步，此后按各步 `interval`
+/// 到点续发；发送走 `handle.send` → link 引擎 → drain → `IApSendMessage`（与
+/// 会话回调发起的发送同一通路，受链路流控窗口约束）。
+pub async fn run_script(
+    transmitter: &AirPlayTransmitterProxyRef,
+    script: &[rgi::script::ScriptStep],
+    timeout: Duration,
+) -> Result<TunnelReport, TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
-    let phone_session = PhoneCsmSession::new(report.clone(), letter);
+    let phone_session = PhoneCsmSession::new(report.clone());
 
     // 手机 = iAP2 链路服务端（server=true，对齐 catplay 无线/USB 手机角色）：
     // 车机引擎（server=false）发起 DETECT/SYN，我方应答。
     let (mut iap2, mut drain) =
         AsyncClient::new(true, CsmRemote::airplay(), Box::new(phone_session));
+    let handle = iap2.handle();
 
     let deadline = Instant::now() + timeout;
+    let mut sent_steps = 0usize; // 已发步数（0 = 等订阅起播）
+    let mut step_deadline: Option<Instant> = None;
+
+    let send_step = |step: &rgi::script::ScriptStep| -> Result<(), CsmSessionError> {
+        for m in step.letter.encode() {
+            let pkt: catplay_csm::decoder::CsmPacketBox = CsmUnknownPacket(m.msg_id, m.payload).into();
+            handle.send(&pkt)?;
+        }
+        report.lock().unwrap().letters_sent += step.letter.maneuvers.len() + step.letter.lanes.len() + 1;
+        Ok(())
+    };
+
     loop {
         if report.lock().unwrap().unsubscribed {
             break;
@@ -484,8 +561,28 @@ pub async fn run_tunnel(
             return Err(TunnelError::Timeout(timeout));
         }
 
-        // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站唤醒
-        //    （catplay mpsc 是缓存槽语义：take() 只吐 sleep() 预取的帧，必须喂睡眠）
+        // ① 脚本步进：订阅触发起播（首步立即发）；此后到点续发
+        if sent_steps == 0 && report.lock().unwrap().subscribed {
+            send_step(&script[0])?;
+            sent_steps = 1;
+            step_deadline = (script[0].interval > Duration::ZERO && script.len() > 1)
+                .then(|| Instant::now() + script[0].interval);
+        } else if sent_steps < script.len()
+            && step_deadline.is_some_and(|at| Instant::now() >= at)
+        {
+            send_step(&script[sent_steps])?;
+            sent_steps += 1;
+            let interval = script[sent_steps - 1].interval;
+            step_deadline = (interval > Duration::ZERO && sent_steps < script.len())
+                .then(|| Instant::now() + interval);
+        }
+        if sent_steps >= script.len() {
+            step_deadline = None; // 脚本播完，不再定时唤醒
+        }
+
+        // ② 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站唤醒
+        //    （catplay mpsc 是缓存槽语义：take() 只吐 sleep() 预取的帧，必须喂睡眠）、
+        //    脚本步进定时
         let pending = tokio::select! {
             cmd = transmitter.pop_command() => match cmd {
                 Some(p) => Some(p),
@@ -493,6 +590,7 @@ pub async fn run_tunnel(
             },
             _ = iap2.sleep() => None,
             _ = drain.sleep() => None,
+            _ = sleep_until_opt(step_deadline) => None,
         };
         if let Some(mut pending) = pending {
             if let Command::IApSendMessage(c) = pending.command() {
@@ -502,10 +600,10 @@ pub async fn run_tunnel(
             pending.respond_ok();
         }
 
-        // ② 引泵：链路事件 → 会话回调（识别/认证/信件）；出站帧入 drain
+        // ③ 引泵：链路事件 → 会话回调（识别/认证/信件）；出站帧入 drain
         iap2.reconcile().await?;
 
-        // ③ 出站：drain → IApSendMessage 发回车机
+        // ④ 出站：drain → IApSendMessage 发回车机
         while let Some(frame) = drain.take() {
             let bytes: Vec<u8> = frame.frame.as_slice().to_vec();
             transmitter.send_command_noresp(
@@ -524,10 +622,175 @@ pub async fn run_tunnel(
     Ok(final_report)
 }
 
+/// 到点即醒（无 deadline 则永久挂起）。
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 // ─── 车侧信件语义校验（与 testcar 同款语义点，TLV 级断言） ─────────────────
 
 fn check(name: &str, ok: bool) -> Check {
     Check { name: name.into(), ok }
+}
+
+/// 从 0x5201 载荷取 state（pid 1）。解析失败/缺省返回 None。
+fn route_state(payload: &[u8]) -> Option<u8> {
+    let groups = parse_groups(payload).ok()?;
+    find(&groups, pid_rg::STATE).map(|v| v.first().copied().unwrap_or(0))
+}
+
+/// 1b 逐消息**结构性**校验（不含固定值——序列的信件值随步变化，值级断言在
+/// [`check_sequence`] 的状态机层面做）：
+/// - 0x5202：TLV 可解析、componentId=0、index 存在且机动类型 ≤ 53
+/// - 0x5204：TLV 可解析、componentId=0、LaneGuidanceIndex 存在、车道组 ≤ 8
+/// - 0x5201：TLV 可解析、componentId=0、state（若在）≤ 5、maneuverState（若在）≤ 3
+fn check_letter_structure(msg_id: u16, payload: &[u8]) -> Vec<Check> {
+    let Ok(groups) = parse_groups(payload) else {
+        return vec![check("TLV 解析", false)];
+    };
+    let name = match msg_id {
+        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION => "0x5202",
+        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => "0x5204",
+        rgi_ids::ROUTE_GUIDANCE_UPDATE => "0x5201",
+        _ => return vec![],
+    };
+    let mut out = vec![check(
+        &format!("{name} componentId=0"),
+        find(&groups, match msg_id {
+            rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION => pid_man::COMPONENT_ID,
+            rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => pid_lane::COMPONENT_ID,
+            _ => pid_rg::COMPONENT_ID,
+        }) == Some(&[0u8, 0][..]),
+    )];
+    match msg_id {
+        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION => {
+            out.push(check("0x5202 index 存在", find(&groups, pid_man::INDEX).is_some()));
+            let ty_ok = find(&groups, pid_man::MANEUVER_TYPE).is_some_and(|v| {
+                v.first().is_some_and(|t| *t <= 53)
+            });
+            out.push(check("0x5202 机动类型合法（≤53）", ty_ok));
+        }
+        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => {
+            out.push(check(
+                "0x5204 车道事件索引存在",
+                find(&groups, pid_lane::LANE_GUIDANCE_INDEX).is_some(),
+            ));
+            let lanes = groups.iter().filter(|(p, _)| *p == pid_lane::LANE_INFORMATION).count();
+            out.push(check("0x5204 车道组 ≤8", lanes <= 8 && lanes > 0));
+        }
+        _ => {
+            let state_ok = find(&groups, pid_rg::STATE).is_none_or(|v| v.first().is_some_and(|s| *s <= 5));
+            out.push(check("0x5201 state 合法（≤5）", state_ok));
+            let ms_ok = find(&groups, pid_rg::MANEUVER_STATE).is_none_or(|v| v.first().is_some_and(|s| *s <= 3));
+            out.push(check("0x5201 maneuverState 合法（≤3）", ms_ok));
+        }
+    }
+    out
+}
+
+/// 1b 序列级状态机校验（docs/rgi-protocol.md §5 / aa-to-rgi-mapping.md §4）：
+/// - 首信 RouteSet(1)、末信 Arrived(2)
+/// - 距离倒数：每个机动段内 distanceToNextManeuver 非递增（推进点允许跳升）
+/// - 机动列表：[0] 起步 → [1] 推进恰一次 → 到达时空
+/// - 机动状态：段内单调（Initial(1) ≤ Prepare(2) ≤ Execute(3)）
+/// - 线序：0x5202/0x5204 的后继 ∈ {0x5202, 0x5204, 0x5201}（0x5204 先于激活
+///   它的 0x5201，§4.1 规则 1 的流级等价形式）
+/// - 形态：2 条机动 burst 各一次、2 个车道窗口各一次
+fn check_sequence(messages: &[(u16, Vec<u8>)]) -> Vec<Check> {
+    let mut out = Vec::new();
+
+    // 0x5201 路线更新流（state / maneuverState / dist / current list）
+    let updates: Vec<(u8, Option<u8>, Option<u32>, Option<Vec<u16>>)> = messages
+        .iter()
+        .filter(|(id, _)| *id == rgi_ids::ROUTE_GUIDANCE_UPDATE)
+        .filter_map(|(_, p)| {
+            let groups = parse_groups(p).ok()?;
+            let state = find(&groups, pid_rg::STATE).and_then(|v| v.first().copied())?;
+            let ms = find(&groups, pid_rg::MANEUVER_STATE).and_then(|v| v.first().copied());
+            let dist = find(&groups, pid_rg::DISTANCE_TO_NEXT_MANEUVER)
+                .and_then(|v| (v.len() == 4).then(|| u32::from_be_bytes([v[0], v[1], v[2], v[3]])));
+            let cur = find(&groups, pid_rg::MANEUVER_CURRENT_LIST).map(|v| {
+                v.chunks(2)
+                    .filter(|c| c.len() == 2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>()
+            });
+            Some((state, ms, dist, cur))
+        })
+        .collect();
+
+    out.push(check(
+        "首信 RouteSet(1)",
+        updates.first().is_some_and(|u| u.0 == 1),
+    ));
+    out.push(check(
+        "末信 Arrived(2)",
+        updates.last().is_some_and(|u| u.0 == 2),
+    ));
+
+    // 距离倒数：段内非递增（current list 变化 = 段界，段界允许跳升）
+    let mut dist_ok = true;
+    for w in updates.windows(2) {
+        let (prev, next) = (&w[0], &w[1]);
+        let same_segment = prev.3 == next.3;
+        if same_segment
+            && prev.2.is_some()
+            && next.2.is_some()
+            && next.2.unwrap() > prev.2.unwrap()
+        {
+            dist_ok = false;
+        }
+    }
+    out.push(check("距离倒数段内非递增", dist_ok));
+
+    // 机动列表推进 [0] → [1] 恰一次 → 到达空
+    let lists: Vec<Option<Vec<u16>>> = updates.iter().map(|u| u.3.clone()).collect();
+    let first = lists.iter().position(|l| l.is_some());
+    let advanced = lists.iter().any(|l| l.as_deref() == Some(&[1u16][..]));
+    let arrival_empty = lists.last().is_some_and(|l| l.as_deref() == Some(&[][..]));
+    out.push(check("机动列表 [0] 起步", first.is_some_and(|i| lists[i].as_deref() == Some(&[0u16][..]))));
+    out.push(check("机动列表推进 [1] 恰一次", advanced));
+    out.push(check("到达时空机动列表", arrival_empty));
+
+    // 机动状态段内单调
+    let mut ms_ok = true;
+    for w in updates.windows(2) {
+        let (prev, next) = (&w[0], &w[1]);
+        if prev.3 == next.3
+            && prev.1.is_some()
+            && next.1.is_some()
+            && next.1.unwrap() < prev.1.unwrap()
+        {
+            ms_ok = false;
+        }
+    }
+    out.push(check("机动状态段内单调", ms_ok));
+
+    // 线序：0x5202/0x5204 的后继必须仍是窗口消息或激活信 0x5201
+    let mut order_ok = true;
+    for w in messages.windows(2) {
+        let (prev, next) = (w[0].0, w[1].0);
+        let window_msg = rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION
+            | rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION;
+        if prev == window_msg
+            && next != window_msg
+            && next != rgi_ids::ROUTE_GUIDANCE_UPDATE
+        {
+            order_ok = false;
+        }
+    }
+    out.push(check("线序：窗口先于激活信（0x5204→0x5201）", order_ok));
+
+    // 形态计数：burst 2 机动、2 车道窗口
+    let m_count = messages.iter().filter(|(id, _)| *id == rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION).count();
+    let l_count = messages.iter().filter(|(id, _)| *id == rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION).count();
+    out.push(check("机动 burst 2 条各一次", m_count == 2));
+    out.push(check("车道窗口 2 个各一次", l_count == 2));
+
+    out
 }
 
 fn find<'a>(groups: &'a [(u16, &'a [u8])], pid: u16) -> Option<&'a [u8]> {

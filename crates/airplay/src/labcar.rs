@@ -47,7 +47,7 @@ use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 use macaddr::MacAddr6;
 
-use crate::tunnel::{CarCsmSession, CarTunnelReport};
+use crate::tunnel::{CarCsmSession, CarTunnelMode, CarTunnelReport};
 
 /// 车机侧观测报告（LabSink 的阶段回调写入，测试断言用）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,18 +121,28 @@ pub struct LabCar {
 }
 
 impl LabCar {
-    /// 默认模式 + 全新内存 HomeKit 存储。
+    /// 默认模式 + 全新内存 HomeKit 存储（车侧隧道为单封信模式）。
     pub fn spawn(mode: LabMode) -> Result<Self, LabCarError> {
         Self::spawn_with(mode, catplay_hap::HomekitStorageFile::memory(), CarIdentity::default())
     }
 
-    /// 指定模式、HomeKit 存储与身份。
+    /// 指定模式与 HomeKit 存储（车侧隧道为单封信模式）。
     ///
     /// `PrePaired` 模式的存储由调用方提前交叉注册（见测试 `pair_verify_session`）。
     pub fn spawn_with(
         mode: LabMode,
         homekit: HomekitStorageRef,
         identity: CarIdentity,
+    ) -> Result<Self, LabCarError> {
+        Self::spawn_full(mode, homekit, identity, CarTunnelMode::SingleLetter)
+    }
+
+    /// 全参数构造（隧道模式可指定 1b 序列形态）。
+    pub fn spawn_full(
+        mode: LabMode,
+        homekit: HomekitStorageRef,
+        identity: CarIdentity,
+        tunnel_mode: CarTunnelMode,
     ) -> Result<Self, LabCarError> {
         let report = Arc::new(Mutex::new(CarReport::default()));
         let tunnel_report = Arc::new(Mutex::new(CarTunnelReport::default()));
@@ -142,6 +152,7 @@ impl LabCar {
             mode,
             homekit: homekit.clone(),
             tunnel_report: tunnel_report.clone(),
+            tunnel_mode,
         };
         let shared = AirPlayServerShared::new();
         let receiver = AirPlayReceiver::new(
@@ -197,6 +208,8 @@ struct LabSink {
     homekit: HomekitStorageRef,
     /// W4：车侧隧道报告（open_iap2 时接入会话）。
     tunnel_report: Arc<Mutex<CarTunnelReport>>,
+    /// 车侧隧道信件接受模式（1a 单封信 / 1b 序列）。
+    tunnel_mode: CarTunnelMode,
 }
 
 impl LabSink {
@@ -253,11 +266,14 @@ impl AirPlayReceiverSink for LabSink {
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
         // W4（已接线）：返回车侧 iAP2 会话逻辑（识别声明含 RGI 组件、认证宽放、
-        // 0x5200 订阅、信件语义校验）。catplay receiver 拿到它后在 AirPlay 会话内
+        // 0x5200 订阅、信件校验）。catplay receiver 拿到它后在 AirPlay 会话内
         // 建 AsyncClient（server=false 发起链路），iAP2 帧经 IApSendMessage 命令
-        // 通道往返——手机侧对端是 tunnel::run_tunnel。
+        // 通道往返——手机侧对端是 tunnel::run_script。
         self.report.lock().unwrap().iap2_opened = true;
-        Some(Box::new(CarCsmSession::with_report(self.tunnel_report.clone())))
+        Some(Box::new(CarCsmSession::with_report_and_mode(
+            self.tunnel_report.clone(),
+            self.tunnel_mode,
+        )))
     }
 }
 
