@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-研究/设计阶段（docs-first）。已完成：协议调研、目标车判据实测（BMW MGU：原生消费 RGI、无线 CarPlay 承载通过、不挑内容源；现有转接盒因栈未实现 RGI 而无 HUD 箭头——即本仓要补的缺口）。进入发送器原型期（实车"邮递员实验"三级阶梯：固定信件 → 假导航回放 → 真实导航数据）。
+研究/设计阶段（docs-first）已完成；发送器原型期进行中（实车"邮递员实验"三级阶梯：固定信件 → 假导航回放 → 真实导航数据）。**无线工程主体推进中**：iAP2 全栈（链路/会话/识别/无线配对面）与 AirPlay 会话段（W3）已在实验室闭环——`crates/airplay` 以 catplay 为基座跑通完整发送方引导（TCP → SETUP → /info → 事件通道；预配对 `/pair-verify` + ChaCha 加密会话；SRP 配对升级路径实证），下一步把 RGI 信件挂进 AirPlay 控制隧道（W4）。
 
 ## 文档索引
 
@@ -39,11 +39,16 @@ crates/
 ├── iap2/     # 信封：链路层（SOP 成帧/校验/seq-ack/SYN，真机抓包向量对齐）
 │             #   + CourierSession 状态机（流式收包/DETECT 容忍/0x5200-0x5203）
 ├── testcar/  # 假车机：TCP 车机角色驱动（握手→订阅→信件逐项语义校验→停订）
+├── refcar/   # 参照车机：carplayd（公有领域）对拍，接受我们的完整协议栈
+├── airplay/  # W3 集成层：AirPlay 手机角色（catplay 基座）——client（发送方会话）
+│             #   + labcar（实验室车机，阶段可观测）+ 双进程 demo
 └── courier/  # Courier 客户端：TCP 实验室模式 demo（固定信件），后续生长为无线 iPhone 角色
 ```
 
-双进程 wire 级闭环（`cargo run --bin testcar` + `cargo run --bin courier-demo`）与
-130 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错。
+双进程 wire 级闭环 ×2：iAP2 层（`cargo run --bin testcar` +
+`cargo run --bin courier-demo`）与 AirPlay 层（`cargo run --bin labcar-demo` +
+`cargo run --bin courier-air-demo <addr>`）。137 项单测/集成测试全绿，
+含字节滴灌（分片 TCP）容错与配对加密会话路径。
 
 ## 许可证
 

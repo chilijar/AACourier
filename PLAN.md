@@ -144,17 +144,30 @@
 - [x] 开源策略定案（不签协议、完整开源、整仓 GPL-3.0）
 - [x] 部署形态收敛：手机 App 优先，盒子降为 Phase 3（2026-12-03）
 - [x] 5277 方向/常驻性/自唤醒三项机制确认（2026-12-03）
-- [x] Phase 1a 工程主体（2026-12-03 完成，仓库 135 项测试全绿）：rgi 信件编码 →
+- [x] Phase 1a 工程主体（2026-12-03 完成，仓库 137 项测试全绿）：rgi 信件编码 →
       iap2 链路/会话/识别握手/无线配对面 → testcar/courier TCP 双进程 wire 级闭环 →
-      refcar（carplayd 参照）对拍通过 → catplay 全树 vendor（W3 基座）
+      refcar（carplayd 参照）对拍通过 → catplay 全树 vendor（W3 基座）→
+      **W3 主体接线（2026-12-03 完成）**：crates/airplay 从骨架到会跑——
+      AirPlayTransmitterBootstrap 全引导在回环实验室闭环（TCP → 初始 SETUP →
+      /info → 事件/keep-alive 通道，双进程 demo `labcar-demo` + `courier-air-demo`）；
+      预配对快路径 `/pair-verify` + ChaCha 加密会话实测通过；强制配对升级路径
+      （403 → SRP `/pair-setup` 双侧落库）真实执行、卡 catplay rx 会话锁（453），
+      已固化为回归测试。附带协议事实修正：`/auth-setup`（MFiSAP）从未被车机强制
+      （catplay tx 注释实证），现代车机（v280+）的真实门槛是 `/pair-setup`——
+      "FairPlay 首段"本仓语境 = 配对段。发现 catplay `Proxy::shutdown` 的
+      abort→unwrap 恐慌 bug（demo/测试用 drop 收尾绕开，零 vendor 改动原则）。
 - [x] WifiNetworkSpecifier 弹窗行为实测（experiments/wifi-probe/RESULTS.md）
 - [x] 无线架构事实修正：经典蓝牙 RFCOMM（非 BLE）+ 0x5702/0x5703 凭据交接
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] W3 主体接线：crates/airplay 从骨架到会跑——用 catplay 的 AirPlayTransmitterBootstrap
-      发起会话（对端可用 catplay rx 侧当 AirPlay 车机模拟），走通 /info → SETUP → FairPlay
-      第一段；然后把 CourierSession 挂进控制隧道（W4）
+- [ ] W4 主体：`CourierSession` 挂进 AirPlay 控制隧道——labcar 的 `open_iap2`
+      挂钩已被实测触发（catplay rx `wireless=true` 硬编码 + CarPlay profile，每次
+      初始 SETUP 都探测），返回 `CsmSessionBox` 即通；RGI 信件走 AirPlay 会话内
+      iAP2 隧道，参考 catplay `init_iap2`（CsmRemote::airplay + IApSendMessage 转发）
+- [ ] 升级路径解锁决策：vendor 一行开关（catplay rx `ALLOW_PAIR_SETUP_DOWNGRADE`
+      置 false，在锁前拒绝未配对 SETUP）vs 等上游修锁语义——解锁后
+      `enforce_pairing_upgrade_hits_rx_session_lock` 测试翻绿为升级成功形态
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
 - [ ] letter builder 精修：按 Identify 的 recvmsgs 过滤信件类型（0x5204 未声明不发）

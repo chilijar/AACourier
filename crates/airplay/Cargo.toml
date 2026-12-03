@@ -3,16 +3,30 @@ name = "airplay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "W3 集成层：以 catplay_carplay 为基座的 AirPlay 客户端（手机角色）——mDNS 发现、RTSP 会话、FairPlay、控制隧道（RGI 信件的无线承载）"
+description = "W3 集成层：以 catplay_carplay 为基座的 AirPlay 手机角色（发送方）——RTSP 会话、配对加密段、/info；附实验室车机（labcar）与双进程 demo"
 
 [dependencies]
-catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay" }
-catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
+catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
+catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 catplay_iap2_client = { path = "../../vendor/catplay/async/catplay_iap2_client" }
-catplay_csm = { path = "../../vendor/catplay/core/catplay_csm" }
-iap2 = { path = "../iap2" }
-rgi = { path = "../rgi" }
+catplay_tokio = { path = "../../vendor/catplay/async/catplay_tokio" }
+catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
+
+async-trait = "0.1"
+macaddr = "1"
+ring = { version = "0.17", default-features = false }
+thiserror = "2"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "time"] }
+uuid = { version = "1", default-features = false, features = ["v4", "rng-rand"] }
 
 [lib]
 name = "airplay"
 path = "src/lib.rs"
+
+[[bin]]
+name = "labcar-demo"
+path = "src/bin/labcar_demo.rs"
+
+[[bin]]
+name = "courier-air-demo"
+path = "src/bin/courier_air_demo.rs"

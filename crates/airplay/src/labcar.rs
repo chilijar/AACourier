@@ -1,0 +1,252 @@
+//! # labcar —— 实验室 AirPlay 车机（rx 侧 / 配件角色模拟）
+//!
+//! 以 catplay 的 `AirPlayReceiver` + `RtspReceiver` + `TcpHelper` 在回环 TCP 上起一个
+//! 全真实现的“车机”：接受手机角色的 RTSP 连接，走完初始 SETUP → `/info` → 事件/
+//! keep-alive 通道建立。与 testcar（iAP2 层假车机）分工不同：testcar 骑在裸 TCP 上
+//! 模拟链路协议；labcar 是 AirPlay/RTSP 层的同类物，基座是 catplay 的 rx 全真栈。
+//!
+//! **观测**：`LabSink` 把各阶段回调写入共享的 [`CarReport`]，测试/ demo 据此断言
+//! 握手真正走到了哪一步。
+//!
+//! **身份**：[`CarIdentity`] 注入 `/info` 应答，客户端读到它即证明内容端到端流动。
+//!
+//! **W4 挂钩**：`AirPlayReceiverSink::open_iap2`（catplay rx 的 `wireless` 标志硬编码
+//! 为 true，CarPlay profile 下每次初始 SETUP 都会触发）。W3 先记录探测；W4 在这里
+//! 返回挂了 `CourierSession` 的 `CsmSessionBox`，RGI 信件即上 AirPlay 隧道。
+//!
+//! **协议事实（读码实证）**：catplay rx 的 `ALLOW_PAIR_SETUP_DOWNGRADE = true`——
+//! 接收端默认接受明文 SETUP（`et=NONE`，告警“媒体流加密已禁用”）。真实现代车机
+//! （v280+ 世代，即无线 CarPlay）在 SETUP 前拒绝未配对请求（catplay 里是那个 const
+//! 开关的位置）。因此 labcar 提供三种模式：
+//! - [`LabMode::Lenient`]：接受明文（catplay 自测试同款），验证会话管道；
+//! - [`LabMode::EnforcePairing`]：sink 级拒绝未配对（模拟 category-3 车机的可观测
+//!   行为；注意 catplay rx 在 initial-setup 失败后不释放会话锁，同连接重试可能撞
+//!   “session already active”——真实车机在锁前拒绝，无此问题）；
+//! - [`LabMode::PrePaired`]：预置双侧 HomeKit 配对记录，走 `/pair-verify` 快路径
+//!   （Ed25519 挑战 + 共享密钥），验证加密会话段。
+
+use std::{
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use catplay_carplay::{
+    carplay_rx::{
+        AirPlayReceiverProfile, AirPlayReceiverSink,
+        sink::{AirPlayReceiver, AirPlayServerShared},
+    },
+    msg::{ControllerFeature, Display, InfoMessageResponse},
+    rtsp_frame::{HttpStatus, RtspError, RtspResult},
+    rtsp_session::RtspReceiver,
+};
+use catplay_hap::HomekitStorageRef;
+use catplay_iap2_client::CsmSessionBox;
+use catplay_tokio::TcpHelper;
+use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+use macaddr::MacAddr6;
+
+/// 车机侧观测报告（LabSink 的阶段回调写入，测试断言用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarReport {
+    /// sink.init 已被调用（会话拿到 handle）。
+    pub inited: bool,
+    /// 初始 SETUP 阶段到达（on_initial_setup 回调）。
+    pub initial_setup: usize,
+    /// 初始 SETUP 被本 labcar 拒绝的次数（EnforcePairing 模式）。
+    pub setup_rejected: usize,
+    /// 手机在初始 SETUP 里提供的控制器特征（negotiate_features 的 offered）。
+    pub offered_features: Vec<String>,
+    /// 已收到手机 `/info` 查询并组装应答（on_info 回调）。
+    pub info_served: bool,
+    /// RECORD 已到达（会话正式开始）。
+    pub recorded: bool,
+    /// 手机请求建立屏幕流的次数（W3 不建流，仅记录探测）。
+    pub screen_opened: usize,
+    /// 手机请求建立 iAP2 隧道（W4 挂钩点；rx 的 wireless=true 下每次初始 SETUP 触发）。
+    pub iap2_opened: bool,
+}
+
+/// 车机身份（注入 `/info` 应答，用于端到端内容断言）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarIdentity {
+    pub manufacturer: String,
+    pub model: String,
+}
+
+impl Default for CarIdentity {
+    fn default() -> Self {
+        Self { manufacturer: "AACourier".into(), model: "labcar-1".into() }
+    }
+}
+
+/// labcar 行为模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LabMode {
+    /// 接受明文 SETUP（catplay 自测试同款）。
+    #[default]
+    Lenient,
+    /// 拒绝未配对的初始 SETUP（sink 级模拟 category-3 车机）。
+    ///
+    /// 判据是共享 HomeKit 存储的 `paired_ids()`——只有 `/pair-setup` 真正落库后才
+    /// 放行，比“拒绝第一次”更诚实：没配对成就是进不来。
+    EnforcePairing,
+    /// 预置配对记录（由调用方提前交叉注册双方身份）。
+    PrePaired,
+}
+
+/// labcar 启动错误。
+#[derive(Debug, thiserror::Error)]
+pub enum LabCarError {
+    #[error("bind/accept: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("session: {0}")]
+    Session(#[from] RtspError),
+}
+
+/// 实验室 AirPlay 车机句柄。
+///
+/// 须在 tokio 运行时上下文内创建（内部 spawn accept 任务）；持有它即持有监听任务，
+/// drop 即清理。[`AsyncShutdown`] 提供显式收尾。
+pub struct LabCar {
+    helper: TcpHelper<RtspReceiver<AirPlayReceiver>>,
+    report: Arc<Mutex<CarReport>>,
+    homekit: HomekitStorageRef,
+    addr: SocketAddr,
+}
+
+impl LabCar {
+    /// 默认模式 + 全新内存 HomeKit 存储。
+    pub fn spawn(mode: LabMode) -> Result<Self, LabCarError> {
+        Self::spawn_with(mode, catplay_hap::HomekitStorageFile::memory(), CarIdentity::default())
+    }
+
+    /// 指定模式、HomeKit 存储与身份。
+    ///
+    /// `PrePaired` 模式的存储由调用方提前交叉注册（见测试 `pair_verify_session`）。
+    pub fn spawn_with(
+        mode: LabMode,
+        homekit: HomekitStorageRef,
+        identity: CarIdentity,
+    ) -> Result<Self, LabCarError> {
+        let report = Arc::new(Mutex::new(CarReport::default()));
+        let sink = LabSink {
+            report: report.clone(),
+            identity,
+            mode,
+            homekit: homekit.clone(),
+        };
+        let shared = AirPlayServerShared::new();
+        let receiver = AirPlayReceiver::new(
+            "lo",
+            MacAddr6::default(),
+            homekit.clone(),
+            None,
+            shared,
+            Box::new(sink),
+            AirPlayReceiverProfile::CarPlay,
+        );
+        let session = RtspReceiver::new(receiver);
+        let (helper, addr) = TcpHelper::accept_timeout(
+            SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0),
+            Duration::ZERO, // ZERO = 永久等待，后台异步 accept
+            session,
+        )?;
+        Ok(Self { helper, report, homekit, addr })
+    }
+
+    /// 监听地址（传给客户端 connect）。
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 车机侧观测报告快照。
+    pub fn report(&self) -> CarReport {
+        self.report.lock().unwrap().clone()
+    }
+
+    /// 车机 HomeKit 存储（配对断言/预配对用）。
+    pub fn homekit(&self) -> &HomekitStorageRef {
+        &self.homekit
+    }
+}
+
+impl AsyncShutdown for LabCar {
+    async fn shutdown(&mut self) {
+        self.helper.shutdown().await;
+    }
+}
+
+/// LabSink：catplay `AirPlayReceiverSink` 的观测实现。
+struct LabSink {
+    report: Arc<Mutex<CarReport>>,
+    identity: CarIdentity,
+    mode: LabMode,
+    homekit: HomekitStorageRef,
+}
+
+impl LabSink {
+    fn paired(&self) -> bool {
+        !self.homekit.paired_ids().is_empty()
+    }
+}
+
+#[async_trait]
+impl AirPlayReceiverSink for LabSink {
+    fn init(&mut self, _session: catplay_carplay::carplay_rx::AirPlayReceiverHandleRef) -> RtspResult<()> {
+        self.report.lock().unwrap().inited = true;
+        Ok(())
+    }
+
+    async fn on_initial_setup(&mut self) -> RtspResult<()> {
+        {
+            let mut r = self.report.lock().unwrap();
+            r.initial_setup += 1;
+        }
+        if self.mode == LabMode::EnforcePairing && !self.paired() {
+            self.report.lock().unwrap().setup_rejected += 1;
+            // 403：与真实 category-3 车机对未配对 SETUP 的应答一致
+            // （catplay tx 侧据此触发 /pair-setup 升级路径）。
+            return Err(RtspError::Code(HttpStatus::Forbidden));
+        }
+        Ok(())
+    }
+
+    async fn negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
+        self.report.lock().unwrap().offered_features =
+            offered.iter().map(|f| format!("{f:?}")).collect();
+        // W3 最小会话：不勾选任何现代特征（屏幕/音频流是 Phase 2 的事）。
+        vec![]
+    }
+
+    async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+        info.manufacturer = self.identity.manufacturer.clone();
+        info.model = self.identity.model.clone();
+        // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
+        info.displays.push(Display::default());
+        self.report.lock().unwrap().info_served = true;
+    }
+
+    async fn on_record(&mut self) -> RtspResult<()> {
+        self.report.lock().unwrap().recorded = true;
+        Ok(())
+    }
+
+    async fn open_screen(&mut self, _latency: Duration) -> RtspResult<catplay_carplay::screen::rx::ScreenReceiverSinkBox> {
+        self.report.lock().unwrap().screen_opened += 1;
+        Err(RtspError::NotSupported)
+    }
+
+    async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
+        // W4：在这里返回 CourierSession 适配的 CsmSessionBox，RGI 信件上 AirPlay 隧道。
+        self.report.lock().unwrap().iap2_opened = true;
+        None
+    }
+}
+
+impl AsyncShutdown for LabSink {}
+impl EventSleeper for LabSink {}
+impl EventReconciler for LabSink {
+    type Error = RtspError;
+}

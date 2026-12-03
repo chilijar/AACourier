@@ -15,7 +15,8 @@
 ④ 识别     Identify 握手（车机声明无线能力：sendmsgs 含 0x5703）
 ⑤ 凭据     手机发 0x5702（空体）→ 车机回 0x5703（SSID/密码/安全/信道）
 ⑥ 入网     手机加入车机 WiFi（凭据来自 ⑤）
-⑦ 会话     AirPlay RTSP over WiFi：/info → SETUP → 流协商（FairPlay 加密）
+⑦ 会话     AirPlay RTSP over WiFi：初始 SETUP → /info → 配对段
+           （category-3 车机强制 /pair-setup+pair-verify → ChaCha；见 §6）
 ⑧ RGI      iAP2 控制会话隧道于 AirPlay RTSP 连接内 —— 信件走这里
 ```
 
@@ -61,8 +62,43 @@ param 17 成对出现。真假车机的识别声明需按此核对。
 |---|---|---|---|
 | W1 经典蓝牙传输 | 安卓 `BluetoothAdapter` 扫描（EIR UUID 匹配）→ `createRfcommSocketToServiceRecord` → 流接进现有 CourierSession | catplay `catplay_bt`（Linux/BlueZ 侧）；安卓为平台 API | 待做（轻） |
 | W2 WiFi 入网 | `WifiNetworkSpecifier`（用 0x5703 凭据）；弹窗行为已实测（experiments/wifi-probe） | 本项目实验 | 待做（轻） |
-| W3 AirPlay 会话 | mDNS/Bonjour 发现车机 → `/info` → SETUP 协商 → FairPlay 握手 → 流建立 | catplay `catplay_carplay`/`catplay_fairplay`/`catplay_bonjour`（引入级工作，工程主体） | **基座已引入**（vendor/catplay 全树 33 crates 编译通过；crates/airplay 集成层骨架就位，API 地图见其 lib.rs） |
-| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） | 依赖 W3 |
+| W3 AirPlay 会话 | mDNS/Bonjour 发现车机 → `/info` → SETUP 协商 → 配对加密段 → 流建立 | catplay `catplay_carplay`/`catplay_fairplay`/`catplay_bonjour` | **实验室闭环 ✅（2026-12-03）**：`crates/airplay` 三条路径全绿（明文管道 / 预配对 `/pair-verify` + ChaCha / 强制配对升级实证），双进程 demo 跑通，实测记录见 §6 |
+| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） | **挂钩已实测触发**（labcar `open_iap2` 每次 SETUP 探测；catplay `init_iap2` → `CsmRemote::airplay()` + `IApSendMessage` 转发为参照），接线待做 |
 
 W3/W4 是无线角色的工程主体（catplay 对应 crate 的引入与适配）；W1/W2 相对轻
 （平台 API + 已有会话层）。
+
+## 6. AirPlay 会话段实测记录（W3，2026-12-03）
+
+载体：`crates/airplay`（labcar = catplay rx 全真车机模拟 + client = 手机角色），
+回环 TCP，测试 `tests/lab_handshake.rs` 三项全绿。
+
+**协议事实修正（读 catplay 源码 + 实验室实证）：**
+
+| 项 | 结论 |
+|---|---|
+| `/auth-setup`（MFiSAP） | **从未被接收端强制、对拿到可用会话无用**（catplay tx 注释原文）；tx 引导也不调用它（`Connected` 事件里已注释） |
+| 真实配对门槛 | `/pair-setup`（HomeKit SRP + Ed25519，CarPlay 魔法 PIN，无需用户输码）：车机分三类——1) 前代无配对、2) 声明 HK_PAIRING_AND_ENCRYPT 但可跳过、3) 强制（未配对 SETUP 必 403） |
+| 明文形态 | tx 先尝试 `et=NONE` 明文 SETUP（省 CPU 的降级试探）；rx 默认接受（`ALLOW_PAIR_SETUP_DOWNGRADE=true`，告警"媒体流加密已禁用"） |
+| 配对后加密 | `/pair-verify` 产出共享密钥 → 控制信道与 events/timing 通道全部 ChaCha；配对后 SETUP 不再带 `et`，rx 见带 `et` 的请求即协议违规拒绝 |
+| W4 挂钩 | rx 的 `AirPlayReceiverSink::open_iap2`（`wireless=true` 硬编码 + CarPlay profile）在每次初始 SETUP 触发——实验室已观测到，返回 `CsmSessionBox` 即通 |
+
+**三条实测路径：**
+
+1. **明文会话管道**（`plain_handshake_completes`）：TCP → 初始 SETUP → `/info` →
+   事件（rx 反连端口，tx 主动连）/keep-alive/timing 通道建立；`/info` 应答身份
+   端到端往返（labcar 注入 `AACourier`/`labcar-1`，客户端读到）。
+2. **预配对快路径**（`pair_verify_session`）：双侧存储预注册对方 uuid+LTPK →
+   tx 带 `remote_homekit_id` 直走 `/pair-verify`（跳过 SRP）→ ChaCha 加密会话
+   建立。这也是真实无线重连形态（配对身份持久化后每次上车走快路径）。
+3. **强制配对升级**（`enforce_pairing_upgrade_hits_rx_session_lock`）：labcar 以
+   403 拒绝未配对 SETUP（sink 级模拟 category-3 车机）→ tx 自动走 SRP
+   `/pair-setup`（**双侧存储真实落库**，升级机制工作）→ 第二次 SETUP 被 catplay
+   rx 会话锁拒绝（**453 Not Enough Bandwidth**）。锁语义：rx 在 initial-setup
+   失败后不释放 `shared.lock`（持续到 receiver drop）；真实 category-3 车机在锁
+   之前拒绝（`ALLOW_PAIR_SETUP_DOWNGRADE` 开关位置），无此问题。解锁候选：
+   vendor 一行开关 vs 等上游修锁；已固化为回归测试，解锁即翻绿。
+
+**catplay 潜在 bug（绕开，未改 vendor）：** `AirPlayTransmitterProxy::shutdown()`
+里 `handle.abort(); handle.await.unwrap()` 会因 `JoinError::Cancelled` 恐慌——
+demo/测试用 drop 收尾（维护任务随 `AbortOnDropHandle` 中止，连接正常关闭）。
