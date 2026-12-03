@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "iap2"
+version = "0.1.0"
+dependencies = [
+ "rgi",
+]
+
+[[package]]
 name = "rgi"
 version = "0.1.0"

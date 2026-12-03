@@ -1,0 +1,9 @@
+[package]
+name = "iap2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iAP2 链路与会话层（信封）：SOP 成帧/校验和/seq-ack、控制消息封装、RGI 订阅（0x5200/0x5203）解析、发送会话状态机"
+
+[dependencies]
+rgi = { path = "../rgi" }
