@@ -1,0 +1,38 @@
+# AACourier
+
+安卓世界往 CarPlay 世界送信的信使（Android Auto → CarPlay courier）。
+
+让 AA→CarPlay 转接盒（或任意 Android 设备）获得 CarPlay 的**导航元数据通路**：设备扮演 iPhone 角色，向车机的 iAP2 会话发送 Route Guidance（RGI，0x5200–0x5204）消息，使车机 HUD / 仪表渲染转向指引——与真 iPhone 相同的效果，数据源却来自 Android 侧（Android Auto Trip、自有导航 App 或车机版高德的导航广播）。
+
+命名约定：项目 = AACourier；核心组件（tx 栈 + RGI 发送器）= Courier；RGI 消息族昵称 = 信件（letter）。
+
+## 当前状态
+
+研究/设计阶段（docs-first）。已完成：协议调研、目标车判据实测（BMW MGU：原生消费 RGI、无线 CarPlay 承载通过、不挑内容源；现有转接盒因栈未实现 RGI 而无 HUD 箭头——即本仓要补的缺口）。进入发送器原型期（实车"邮递员实验"三级阶梯：固定信件 → 假导航回放 → 真实导航数据）。
+
+## 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [PLAN.md](PLAN.md) | 总体计划：结论、决策记录、阶段、风险登记 |
+| [docs/rgi-protocol.md](docs/rgi-protocol.md) | RGI 协议契约：消息族、TLV、状态机、时序规则、车端容忍边界 |
+| [docs/aa-to-rgi-mapping.md](docs/aa-to-rgi-mapping.md) | AA Trip → RGI 逐字段映射规格 + 发送器状态机 |
+| [docs/mock-car-design.md](docs/mock-car-design.md) | mock 车机（CarPlay 配件角色模拟器）设计 |
+| [docs/verification.md](docs/verification.md) | 验证计划：测试金字塔、盒子三形态、CI |
+| [docs/hardware.md](docs/hardware.md) | 硬件要求 |
+| [docs/box-recon.md](docs/box-recon.md) | 既有转接盒的侦察清单 |
+| [docs/references.md](docs/references.md) | 参考仓库、证据日志、许可证与来源核查 |
+
+## 技术路线
+
+单一 Rust 工作区，三源合成：
+
+- [catplay](https://github.com/catplay-labs/catplay) crates：CarPlay 协议基座（iAP2 / AirPlay / FairPlay / USB / 蓝牙），无线手机角色与视频/音频流
+- [carplayd](https://github.com/lvalen91/carplayd) 的 `carplay-metadata` crate：RGI TLV 类型与订阅（公有领域，反向适配为发送端）
+- 自研：AA Trip → RGI 映射层与数据源适配器
+
+经 cargo-ndk 编译为 aarch64 Android 原生服务，运行于转接盒或开发手机。
+
+## 许可证
+
+[GPL-3.0](LICENSE)（整仓）。第三方代码来源与逐仓许可证核查见 [docs/references.md](docs/references.md)。
