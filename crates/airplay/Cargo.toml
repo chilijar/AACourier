@@ -1,0 +1,18 @@
+[package]
+name = "airplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "W3 集成层：以 catplay_carplay 为基座的 AirPlay 客户端（手机角色）——mDNS 发现、RTSP 会话、FairPlay、控制隧道（RGI 信件的无线承载）"
+
+[dependencies]
+catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay" }
+catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
+catplay_iap2_client = { path = "../../vendor/catplay/async/catplay_iap2_client" }
+catplay_csm = { path = "../../vendor/catplay/core/catplay_csm" }
+iap2 = { path = "../iap2" }
+rgi = { path = "../rgi" }
+
+[lib]
+name = "airplay"
+path = "src/lib.rs"

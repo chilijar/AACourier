@@ -57,12 +57,12 @@ param 17 成对出现。真假车机的识别声明需按此核对。
 
 ## 5. 剩余工程（按依赖顺序）
 
-| 块 | 内容 | 参照 |
-|---|---|---|
-| W1 经典蓝牙传输 | 安卓 `BluetoothAdapter` 扫描（EIR UUID 匹配）→ `createRfcommSocketToServiceRecord` → 流接进现有 CourierSession | catplay `catplay_bt`（Linux/BlueZ 侧）；安卓为平台 API |
-| W2 WiFi 入网 | `WifiNetworkSpecifier`（用 0x5703 凭据）；弹窗行为已实测（experiments/wifi-probe） | 本项目实验 |
-| W3 AirPlay 会话 | mDNS/Bonjour 发现车机 → `/info` → SETUP 协商 → FairPlay 握手 → 流建立 | catplay `catplay_carplay`/`catplay_fairplay`/`catplay_bonjour`（引入级工作，工程主体） |
-| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） |
+| 块 | 内容 | 参照 | 状态 |
+|---|---|---|---|
+| W1 经典蓝牙传输 | 安卓 `BluetoothAdapter` 扫描（EIR UUID 匹配）→ `createRfcommSocketToServiceRecord` → 流接进现有 CourierSession | catplay `catplay_bt`（Linux/BlueZ 侧）；安卓为平台 API | 待做（轻） |
+| W2 WiFi 入网 | `WifiNetworkSpecifier`（用 0x5703 凭据）；弹窗行为已实测（experiments/wifi-probe） | 本项目实验 | 待做（轻） |
+| W3 AirPlay 会话 | mDNS/Bonjour 发现车机 → `/info` → SETUP 协商 → FairPlay 握手 → 流建立 | catplay `catplay_carplay`/`catplay_fairplay`/`catplay_bonjour`（引入级工作，工程主体） | **基座已引入**（vendor/catplay 全树 33 crates 编译通过；crates/airplay 集成层骨架就位，API 地图见其 lib.rs） |
+| W4 控制隧道 | iAP2 控制会话在 AirPlay RTSP 连接内的隧道承载（RGI 信件的无线通路） | catplay iap2_session（"AirPlay RTSP transports" 注释） | 依赖 W3 |
 
 W3/W4 是无线角色的工程主体（catplay 对应 crate 的引入与适配）；W1/W2 相对轻
 （平台 API + 已有会话层）。

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/rgi", "crates/iap2", "crates/testcar", "crates/courier", "crates/refcar", "vendor/carplayd-metadata", "vendor/carplayd-iap2-core"]
+members = ["crates/rgi", "crates/iap2", "crates/testcar", "crates/courier", "crates/refcar", "crates/airplay", "vendor/carplayd-metadata", "vendor/carplayd-iap2-core"]
+# catplay 树按路径依赖使用（构建参与），但其自带测试需要其 Dongle 环境（真实网卡/mDNS），
+# 不纳入本仓测试面
+exclude = ["vendor/catplay"]
 
 [workspace.package]
 version = "0.1.0"
