@@ -132,7 +132,7 @@
 | 3 | 消息时序/窗口语义踩坑（0x5204 先于 0x5201、burst 语义、容量截断） | 中 | mib2q 文档 + carplayd docs/17 记录了行为；mock 断言覆盖 |
 | 4 | 无线手机角色 BLE 配对握手工程量（catplay tx 无线胶水；含 first-pair 与 reconnect 双路径） | 中 | catplay bluetooth crate + carplayd wireless 文档 + mib2q 参照；mock 车先行练手；首配路径已实证可行 |
 | 5 | AA 无线调试开关的消费者门槛 | 中 | 一次性引导设置 + routine 辅助；真无感属 Phase 3 盒子形态；种子用户阶段可接受 |
-| 5b | 首次连接的杂项摩擦（权限弹窗、specifier 静默性、多设备选择） | 低 | 设置向导打包；specifier 静默性列 1a 实测项；车机端忽略 iPhone 引导 |
+| 5b | 首次连接的杂项摩擦（权限弹窗、specifier 静默性、多设备选择） | 中→低（部分实证） | **specifier 实测（模拟器 AOSP 34，2026-12-03，experiments/wifi-probe/）**：批准绑定请求生命周期——进程重启/网络丢失后重发需再批准；后台发起被秒拒（须前台上下文）；同进程存活请求内免弹窗。缓解梯子：Suggestion 通道（一次性批准跨重启，真机待测）→ 开发期手动连 → 盒子形态彻底解决。真机待测：Suggestion 无互联网网络行为、FGS 前台资格、网络重现静默重匹配、ROM 差异 |
 | 6 | AA App 行为随版本漂移（5277 通道、调试开关位置） | 中 | 用户有 DHU 级协议熟悉度可快速适配；AA App 版本矩阵纳入 CI 关注 |
 | 7 | ~~盒子换栈红线~~ | ~~中~~ 挂起 | 盒子形态已旁路；Phase 3 回归时重新启用（对等门槛/双栈/灰度） |
 | 8 | catplay 无 LICENSE | 低 | 决策已定：完整开源按开源使用；残余模糊已知悉（references.md） |
