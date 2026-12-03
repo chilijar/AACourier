@@ -1,7 +1,9 @@
 //! # testcar — 假车机
 //!
 //! TCP 上的最小车机角色驱动，用于 AACourier 的 wire 级闭环验证：
-//! DETECT/SYN 握手 → 0x5200 订阅 → 接收信件（0x5202/0x5204/0x5201）逐项语义校验 → 0x5203 停订。
+//! DETECT/SYN 握手 → 认证（0xAA00~0xAA05，宽放）→ 识别（0x1D00~0x1D02，
+//! 车机能力声明含 RGI 组件与容量）→ 0x5200 订阅（真机实证形态）→
+//! 接收信件（0x5202/0x5204/0x5201）逐项语义校验 → 0x5203 停订。
 //!
 //! 这是"看得见的对端"：courier-demo 与它对接跑通，等于把 1a 的全链字节流在两个进程间
 //! 真实地走了一遍。将来对拍真实 mock 车（carplayd 基座）时，本 crate 的校验逻辑复用。
@@ -11,8 +13,8 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use iap2::link::{Link, RxPump, SYN_PARAMS, parse_msg_id};
-use iap2::msg::pid_start;
-use rgi::msg::msg_id;
+use iap2::identify;
+use rgi::msg::msg_id as rgi_msg;
 use rgi::msg::{pid_lane, pid_lane_sub, pid_man, pid_rg};
 use rgi::tlv::{parse_groups, TlvBuf};
 
@@ -29,14 +31,16 @@ pub struct Check {
 pub struct Verdict {
     /// SYN-ACK 收到，链路建立。
     pub link_up: bool,
-    /// 收到的控制消息 ID 序列（不含订阅/停订）。
+    /// 识别完成（收到手机的 0x1D02）。
+    pub identified: bool,
+    /// 收到的控制消息 ID 序列（信件部分）。
     pub message_ids: Vec<u16>,
     pub checks: Vec<Check>,
 }
 
 impl Verdict {
     pub fn all_ok(&self) -> bool {
-        self.link_up && self.checks.iter().all(|c| c.ok)
+        self.link_up && self.identified && self.checks.iter().all(|c| c.ok)
     }
 
     pub fn failures(&self) -> Vec<&Check> {
@@ -48,20 +52,33 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
     Check { name: name.into(), ok, detail: detail.into() }
 }
 
+/// 控制会话字节（与真机一致）。
+const SESS: u8 = 1;
+
 /// 驱动假车机跑完整流程并返回判定。
 ///
-/// 脚本：DETECT+SYN → （等 SYN-ACK）→ 0x5200 订阅 → 收信（逐包 ACK、逐消息校验）
-/// → 收到 0x5201 后发 0x5203 停订 → 返回。
+/// 脚本：DETECT+SYN →（等 SYN-ACK）→ 被动应答认证（0xAA01/0xAA03）→
+/// 被动应答识别（0x1D01）→ 收到 0x1D02 后发 0x5200 订阅（真机实证形态）→
+/// 收信（逐包 ACK、逐消息校验）→ 收到 0x5201 后发 0x5203 停订 → 排空退出。
 pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let deadline = Instant::now() + timeout;
     let mut car = Link::new();
     let mut pump = RxPump::new();
 
-    let mut verdict = Verdict { link_up: false, message_ids: Vec::new(), checks: Vec::new() };
+    let mut verdict = Verdict {
+        link_up: false,
+        identified: false,
+        message_ids: Vec::new(),
+        checks: Vec::new(),
+    };
+    let mut cert_sent = false;
+    let mut sig_sent = false;
+    let mut ident_sent = false;
     let mut subscribed_sent = false;
     let mut letter_done = false;
     let mut stop_sent = false;
+    let mut drain_until: Option<Instant> = None;
 
     // 1) 链路建立：DETECT 前导 + SYN
     let mut opening = iap2::link::DETECT.to_vec();
@@ -69,7 +86,6 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
     let _ = stream.write_all(&opening);
 
     let mut buf = [0u8; 4096];
-    let mut drain_until: Option<Instant> = None;
     loop {
         if Instant::now() > deadline {
             break;
@@ -96,31 +112,71 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
             // 数据帧：逐包 ACK（车机义务）
             let _ = stream.write_all(&car.build_ack());
             let Some(mid) = parse_msg_id(&rx.payload) else { continue };
-            let body = &rx.payload[6..];
+            let body = rx.payload[6..].to_vec();
             match mid {
-                msg_id::ROUTE_GUIDANCE_MANEUVER_INFORMATION => {
-                    verdict.message_ids.push(mid);
-                    if letter_done {
-                        continue;
-                    }
-                    verdict.checks.extend(check_maneuver(body));
+                // ---------- 认证（被动应答） ----------
+                identify::msg_id::REQUEST_AUTH_CERT if !cert_sent => {
+                    let mut b = TlvBuf::new();
+                    b.push_raw(0, &[0xAA; 8]); // 假证书（手机侧不验证）
+                    let _ = stream.write_all(&car.build_msg(SESS, identify::msg_id::AUTH_CERT, b.as_bytes()));
+                    cert_sent = true;
                 }
-                msg_id::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => {
-                    verdict.message_ids.push(mid);
-                    if letter_done {
-                        continue;
-                    }
-                    verdict.checks.extend(check_lanes(body));
+                identify::msg_id::REQUEST_AUTH_CHALLENGE_RESPONSE if !sig_sent => {
+                    let mut b = TlvBuf::new();
+                    b.push_raw(0, &[0x55; 20]); // 假签名（手机侧不验证）
+                    let _ = stream.write_all(&car.build_msg(SESS, identify::msg_id::AUTH_RESPONSE, b.as_bytes()));
+                    sig_sent = true;
                 }
-                msg_id::ROUTE_GUIDANCE_UPDATE => {
+                identify::msg_id::AUTH_SUCCEEDED => { /* 里程碑，无应答 */ }
+
+                // ---------- 识别（被动应答） ----------
+                identify::ident_msg_id::START_IDENTIFICATION if !ident_sent => {
+                    let _ = stream.write_all(&car.build_msg(
+                        SESS,
+                        identify::ident_msg_id::IDENTIFICATION_INFORMATION,
+                        &ident_body(),
+                    ));
+                    ident_sent = true;
+                }
+                identify::ident_msg_id::IDENTIFICATION_ACCEPTED => {
+                    verdict.identified = true;
+                    // 识别完成 → 发 0x5200 订阅（真机实证形态：
+                    // component=42 + presence 勾选 SourceName/SourceSupportsRG）
+                    if !subscribed_sent {
+                        const SUBSCRIBE_BODY: [u8; 14] = [
+                            0x00, 0x06, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x04, 0x00, 0x01, 0x00,
+                            0x04, 0x00, 0x02,
+                        ];
+                        let _ = stream.write_all(&car.build_msg(
+                            SESS,
+                            rgi_msg::START_ROUTE_GUIDANCE_UPDATES,
+                            &SUBSCRIBE_BODY,
+                        ));
+                        subscribed_sent = true;
+                    }
+                }
+
+                // ---------- 信件 ----------
+                rgi_msg::ROUTE_GUIDANCE_MANEUVER_INFORMATION => {
                     verdict.message_ids.push(mid);
                     if !letter_done {
-                        verdict.checks.extend(check_route(body));
+                        verdict.checks.extend(check_maneuver(&body));
+                    }
+                }
+                rgi_msg::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => {
+                    verdict.message_ids.push(mid);
+                    if !letter_done {
+                        verdict.checks.extend(check_lanes(&body));
+                    }
+                }
+                rgi_msg::ROUTE_GUIDANCE_UPDATE => {
+                    verdict.message_ids.push(mid);
+                    if !letter_done {
+                        verdict.checks.extend(check_route(&body));
                         letter_done = true;
                     }
-                    // 激活信件已到：发停订，进入排空窗口
                     if !stop_sent {
-                        let pkt = car.build_msg(0, msg_id::STOP_ROUTE_GUIDANCE_UPDATES, &[]);
+                        let pkt = car.build_msg(SESS, rgi_msg::STOP_ROUTE_GUIDANCE_UPDATES, &[]);
                         let _ = stream.write_all(&pkt);
                         stop_sent = true;
                         drain_until = Some(Instant::now() + Duration::from_millis(800));
@@ -131,16 +187,6 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
                 }
             }
         }
-        // 链路建立后立即订阅
-        if verdict.link_up && !subscribed_sent {
-            let mut body = TlvBuf::new();
-            body.push_u16(pid_start::COMPONENT_ID, 42);
-            body.push_utf8(pid_start::SOURCE_NAME, "TestCar");
-            body.push_bool(pid_start::SOURCE_SUPPORTS_RG, true);
-            let pkt = car.build_msg(0, msg_id::START_ROUTE_GUIDANCE_UPDATES, body.as_bytes());
-            let _ = stream.write_all(&pkt);
-            subscribed_sent = true;
-        }
     }
     verdict.checks.push(check(
         "消息顺序 0x5202→0x5204→0x5201",
@@ -148,6 +194,34 @@ pub fn drive_car(stream: &mut TcpStream, timeout: Duration) -> Verdict {
         format!("{:04X?}", verdict.message_ids),
     ));
     verdict
+}
+
+/// 车机 Identify 声明（0x1D01 体）：字符串身份 + 消息收发表 + RGI 组件与容量。
+fn ident_body() -> Vec<u8> {
+    use identify::{pid_ident, pid_rg_comp};
+    let mut t = TlvBuf::new();
+    t.push_utf8(pid_ident::NAME, "TestCar");
+    t.push_utf8(pid_ident::MODEL_IDENTIFIER, "MGU-42");
+    t.push_utf8(pid_ident::MANUFACTURER, "BMW");
+    t.push_utf8(pid_ident::SERIAL_NUMBER, "2026.12.03.001");
+    t.push_utf8(pid_ident::FIRMWARE_VERSION, "1.0.0");
+    t.push_u16_array(pid_ident::MESSAGES_SENT_BY_ACCESSORY, &[0x5000, 0x5200, 0x5203]);
+    t.push_u16_array(
+        pid_ident::MESSAGES_RECEIVED_FROM_DEVICE,
+        &[0x5001, 0x5201, 0x5202, 0x5204],
+    );
+    let mut g = TlvBuf::new();
+    g.push_u16(pid_rg_comp::IDENTIFIER, 42);
+    g.push_utf8(pid_rg_comp::NAME, "RouteGuidance");
+    g.push_u16(pid_rg_comp::MAX_CURRENT_ROAD_NAME_LENGTH, 48);
+    g.push_u16(pid_rg_comp::MAX_DESTINATION_NAME_LENGTH, 48);
+    g.push_u16(pid_rg_comp::MAX_AFTER_MANEUVER_ROAD_NAME_LENGTH, 48);
+    g.push_u16(pid_rg_comp::MAX_MANEUVER_DESCRIPTION_LENGTH, 64);
+    g.push_u16(pid_rg_comp::MAX_GUIDANCE_MANEUVER_STORAGE_CAPACITY, 32);
+    g.push_u16(pid_rg_comp::MAX_LANE_GUIDANCE_DESCRIPTION_LENGTH, 32);
+    g.push_u16(pid_rg_comp::MAX_LANE_GUIDANCE_STORAGE_CAPACITY, 6);
+    t.push_group(pid_ident::ROUTE_GUIDANCE_DISPLAY_COMPONENT, &g);
+    t.into_bytes()
 }
 
 // ---------- 信件语义校验（对固定信件的期望值；回放/真数据阶段改参数化） ----------
@@ -237,11 +311,7 @@ fn check_lanes(body: &[u8]) -> Vec<Check> {
     let groups = parse_groups(body).unwrap_or_default();
     let lanes: Vec<&(u16, &[u8])> =
         groups.iter().filter(|(p, _)| *p == pid_lane::LANE_INFORMATION).collect();
-    let mut out = vec![check(
-        "lane 数=2",
-        lanes.len() == 2,
-        format!("{}", lanes.len()),
-    )];
+    let mut out = vec![check("lane 数=2", lanes.len() == 2, format!("{}", lanes.len()))];
     if lanes.len() == 2 {
         let sub = parse_groups(lanes[1].1).unwrap_or_default();
         let get = |pid: u16| sub.iter().find(|(p, _)| *p == pid).map(|(_, v)| v.to_vec());

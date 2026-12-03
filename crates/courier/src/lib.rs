@@ -13,6 +13,11 @@ use rgi::letter::fixed_letter;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSummary {
     pub link_established: bool,
+    pub authenticated: bool,
+    /// 车机 Identify 声明已收到并解析（含 RGI 能力判定）。
+    pub identified: bool,
+    /// 车机是否声明 RGI 能力。
+    pub rgi_supported: bool,
     pub subscribed: bool,
     pub letter_sent: usize,
     pub unsubscribed: bool,
@@ -27,9 +32,12 @@ pub fn run_fixed_letter<S: Read + Write>(
     timeout: Duration,
 ) -> std::io::Result<RunSummary> {
     let deadline = Instant::now() + timeout;
-    let mut sess = CourierSession::new(0);
+    let mut sess = CourierSession::new();
     let mut summary = RunSummary {
         link_established: false,
+        authenticated: false,
+        identified: false,
+        rgi_supported: false,
         subscribed: false,
         letter_sent: 0,
         unsubscribed: false,
@@ -49,11 +57,34 @@ pub fn run_fixed_letter<S: Read + Write>(
                         Event::Out(bytes) => stream.write_all(&bytes)?,
                         Event::LinkEstablished => {
                             summary.link_established = true;
-                            println!("[courier] 链路建立（SYN-ACK 已回）");
+                            println!("[courier] 链路建立（SYN-ACK 已回，认证已发起）");
+                        }
+                        Event::Authenticated => {
+                            summary.authenticated = true;
+                            println!("[courier] 认证完成（宽放：未验证车机签名），识别已发起");
+                        }
+                        Event::Identified(info) => {
+                            summary.identified = true;
+                            summary.rgi_supported = info.rgi_supported();
+                            println!(
+                                "[courier] 车机识别完成：{} {:?}（RGI 能力：{}，机动容量 {:?}，车道窗口 {:?}）",
+                                info.manufacturer.as_deref().unwrap_or("?"),
+                                info.model.as_deref(),
+                                if info.rgi_supported() { "✓" } else { "✗" },
+                                info.rgi_component
+                                    .as_ref()
+                                    .and_then(|c| c.max_guidance_maneuver_storage_capacity),
+                                info.rgi_component
+                                    .as_ref()
+                                    .and_then(|c| c.max_lane_guidance_storage_capacity),
+                            );
                         }
                         Event::Subscribed(s) => {
                             summary.subscribed = true;
-                            println!("[courier] 车机订阅（component={} source={:?}）", s.component_id, s.source_name);
+                            println!(
+                                "[courier] 车机订阅（component={} 勾选 source_name={} source_supports_rg={}）",
+                                s.component_id, s.wants_source_name, s.wants_source_supports_rg
+                            );
                             if !letter_sent {
                                 let packets = sess.pack_letter(&fixed_letter());
                                 for p in &packets {
@@ -67,6 +98,9 @@ pub fn run_fixed_letter<S: Read + Write>(
                         Event::Unsubscribed => {
                             summary.unsubscribed = true;
                             println!("[courier] 车机停订");
+                        }
+                        Event::Cancelled => {
+                            println!("[courier] 车机取消识别（0x1D05）");
                         }
                         Event::Received { id, .. } => {
                             println!("[courier] 其他消息 0x{id:04X}");

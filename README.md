@@ -43,7 +43,7 @@ crates/
 ```
 
 双进程 wire 级闭环（`cargo run --bin testcar` + `cargo run --bin courier-demo`）与
-28 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错。
+33 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错。
 
 ## 许可证
 

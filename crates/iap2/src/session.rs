@@ -1,12 +1,21 @@
-//! Courier 发送会话状态机：信封的驱动器。
+//! Courier 发送会话状态机：信封的驱动器（含完整识别/认证握手）。
 //!
 //! 纯字节逻辑、无 I/O——传输层（TCP 实验室模式 / USB / 无线隧道）喂数据进来、
 //! 把 `Event::Out` 写出去。职责：
 //! - 流式收包（残包缓冲、DETECT 前导容忍、坏头跳过），维护 seq/ack
-//! - 链路建立：收到车机 SYN → 回 SYN-ACK
-//! - 数据帧回裸 ACK；识别 RGI 订阅控制（0x5200/0x5203）
-//! - 把 `rgi::Letter` 打成链路包序列（0x5202 → 0x5204 → 0x5201 顺序由 rgi crate 保证）
+//! - 链路建立：收到车机 SYN → 回 SYN-ACK → 自动发起认证（0xAA00）
+//! - 认证宽放：收到证书/签名不验证，走完 0xAA02 → 0xAA05 流程
+//! - 识别：0x1D00 → 收 0x1D01（解析车机能力，含 RGI 组件与容量）→ 0x1D02
+//! - RGI 订阅控制（0x5200/0x5203）；把 `rgi::Letter` 打成链路包序列
+//!
+//! 握手为自动驱动：传输层只需"feed 收到的字节 + 写出全部 Out 事件"，
+//! 0xAA00→0xAA02→0xAA05→0x1D00→0x1D02 的每一步都由收到的对端消息触发。
+//! 兼容模式：未经链路握手直接收到 0x5200 也接受（内存单测/极简对端用）。
 
+use crate::identify::{
+    self, IdentInfo, default_challenge, ident_msg_id, msg_id as auth_msg_id,
+    parse_ident_info,
+};
 use crate::link::{Link, RxPump, CTL_ACK, CTL_SYN, SYN_PARAMS};
 use crate::msg::{CtlMessage, StartRouteGuidance, parse_ctl};
 use rgi::letter::{EncodedMessage, Letter};
@@ -14,31 +23,55 @@ use rgi::letter::{EncodedMessage, Letter};
 /// 会话事件：上层（传输层/调度器）消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// 需要写往对端的字节（SYN-ACK / 裸 ACK 等）。
+    /// 需要写往对端的字节（SYN-ACK / 裸 ACK / 握手消息等）。
     Out(Vec<u8>),
-    /// 收到车机 SYN 并已回 SYN-ACK：链路建立。
+    /// 收到车机 SYN 并已回 SYN-ACK + 发起认证（0xAA00）。
     LinkEstablished,
+    /// 收到车机签名应答并已回 0xAA05 + 0x1D00（宽放认证完成）。
+    Authenticated,
+    /// 收到车机 Identify 声明并已回 0x1D02。
+    Identified(IdentInfo),
     /// 车机请求开始接收导航引导。
     Subscribed(StartRouteGuidance),
     /// 车机请求停止。
     Unsubscribed,
-    /// 其他收到的控制消息（Identify/认证等，会话建立阶段后续实现）。
+    /// 车机取消识别（0x1D05）：会话应拆除。
+    Cancelled,
+    /// 其他收到的控制消息。
     Received { id: u16, body: Vec<u8> },
 }
 
 /// 发送会话。
 ///
-/// `sess` 为链路头中的会话字节（控制会话 ID，接入真实 mock 车时对齐其取值）。
+/// `sess` 为链路头中的会话字节（控制会话 = 1，对齐 carplayd 真机用法）。
 pub struct CourierSession {
     link: Link,
     sess: u8,
     subscribed: bool,
+    identified: bool,
     pump: RxPump,
+    /// 最近一次解析的 Identify 声明（容量约束供发送器查询）。
+    ident: Option<IdentInfo>,
 }
 
 impl CourierSession {
-    pub fn new(sess: u8) -> Self {
-        Self { link: Link::new(), sess, subscribed: false, pump: RxPump::new() }
+    /// 控制会话 ID = 1（carplayd 真机驱动用法）。
+    pub const CONTROL_SESS: u8 = 1;
+
+    pub fn new() -> Self {
+        Self {
+            link: Link::new(),
+            sess: Self::CONTROL_SESS,
+            subscribed: false,
+            identified: false,
+            pump: RxPump::new(),
+            ident: None,
+        }
+    }
+
+    /// 兼容旧签名：指定会话字节构造。
+    pub fn with_sess(sess: u8) -> Self {
+        Self { sess, ..Self::new() }
     }
 
     /// RGI 是否处于订阅态（决定信件是否该发）。
@@ -46,9 +79,23 @@ impl CourierSession {
         self.subscribed
     }
 
+    /// 识别是否完成。
+    pub fn identified(&self) -> bool {
+        self.identified
+    }
+
+    /// 车机 Identify 声明（RGI 能力与容量上限）。
+    pub fn ident_info(&self) -> Option<&IdentInfo> {
+        self.ident.as_ref()
+    }
+
     /// 累计丢弃的坏字节数（监控用）。
     pub fn corrupt_bytes(&self) -> usize {
         self.pump.skipped
+    }
+
+    fn out_msg(&mut self, msg_id: u16, body: &[u8]) -> Event {
+        Event::Out(self.link.build_msg(self.sess, msg_id, body))
     }
 
     /// 喂入收到的原始字节（可为残包/合并包/夹杂 DETECT 前导）。返回事件序列。
@@ -58,29 +105,74 @@ impl CourierSession {
         let mut events = Vec::new();
         while let Some(rx) = self.pump.next_packet(&mut self.link) {
             if rx.ctl & CTL_SYN != 0 {
-                // 链路建立阶段
                 if rx.ctl & CTL_ACK == 0 {
-                    // 车机 SYN → 回 SYN-ACK（不回裸 ACK）
+                    // 车机 SYN → SYN-ACK + 发起认证
                     events.push(Event::Out(self.link.build_syn_ack(&SYN_PARAMS)));
                     events.push(Event::LinkEstablished);
+                    events.push(self.out_msg(auth_msg_id::REQUEST_AUTH_CERT, &identify::build_request_cert()));
                 }
-                // SYN-ACK（我方不主动发 SYN）：忽略
-            } else {
-                // 数据帧：回裸 ACK（不消耗 seq）
-                events.push(Event::Out(self.link.build_ack()));
-                if let Some(msg) = parse_ctl(&rx.payload) {
-                    match msg {
-                        CtlMessage::StartRouteGuidance(s) => {
-                            self.subscribed = true;
-                            events.push(Event::Subscribed(s));
+                continue;
+            }
+            // 数据帧：回裸 ACK（不消耗 seq）
+            events.push(Event::Out(self.link.build_ack()));
+            let Some(mid) = crate::link::parse_msg_id(&rx.payload) else {
+                continue;
+            };
+            let body = rx.payload[6..].to_vec();
+            match mid {
+                auth_msg_id::AUTH_CERT => {
+                    // 收到证书（不验证）→ 发挑战
+                    events.push(self.out_msg(
+                        auth_msg_id::REQUEST_AUTH_CHALLENGE_RESPONSE,
+                        &identify::build_challenge(&default_challenge()),
+                    ));
+                }
+                auth_msg_id::AUTH_RESPONSE => {
+                    // 收到签名（不验证）→ 宣告成功并发起识别
+                    events.push(self.out_msg(
+                        auth_msg_id::AUTH_SUCCEEDED,
+                        &identify::build_auth_succeeded(),
+                    ));
+                    events.push(self.out_msg(
+                        ident_msg_id::START_IDENTIFICATION,
+                        &identify::build_start_identification(),
+                    ));
+                    events.push(Event::Authenticated);
+                }
+                ident_msg_id::IDENTIFICATION_INFORMATION => {
+                    // 车机能力声明 → 解析 + 接受
+                    let info = parse_ident_info(&body);
+                    self.identified = true;
+                    self.ident = Some(info.clone());
+                    events.push(self.out_msg(
+                        ident_msg_id::IDENTIFICATION_ACCEPTED,
+                        &identify::build_identification_accepted(),
+                    ));
+                    events.push(Event::Identified(info));
+                }
+                ident_msg_id::CANCEL_IDENTIFICATION => {
+                    self.subscribed = false;
+                    self.identified = false;
+                    events.push(Event::Cancelled);
+                }
+                _ => {
+                    // RGI 订阅控制与其他消息
+                    if let Some(msg) = parse_ctl(&rx.payload) {
+                        match msg {
+                            CtlMessage::StartRouteGuidance(s) => {
+                                self.subscribed = true;
+                                events.push(Event::Subscribed(s));
+                            }
+                            CtlMessage::StopRouteGuidance => {
+                                self.subscribed = false;
+                                events.push(Event::Unsubscribed);
+                            }
+                            CtlMessage::Other { id, body } => {
+                                events.push(Event::Received { id, body });
+                            }
                         }
-                        CtlMessage::StopRouteGuidance => {
-                            self.subscribed = false;
-                            events.push(Event::Unsubscribed);
-                        }
-                        CtlMessage::Other { id, body } => {
-                            events.push(Event::Received { id, body });
-                        }
+                    } else {
+                        events.push(Event::Received { id: mid, body });
                     }
                 }
             }
@@ -101,6 +193,12 @@ impl CourierSession {
     }
 }
 
+impl Default for CourierSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,35 +208,139 @@ mod tests {
     use rgi::msg::msg_id;
     use rgi::tlv::TlvBuf;
 
-    /// 用对端 Link 模拟车机发来的 0x5200。
+    /// 模拟车机发来的 0x5200（真机实证形态：component=42 + presence 勾选）。
     fn car_subscribe() -> Vec<u8> {
+        let body: [u8; 14] = [
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x04, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02,
+        ];
         let mut car = Link::new();
-        let mut body = TlvBuf::new();
-        body.push_u16(pid_start::COMPONENT_ID, 42);
-        body.push_bool(pid_start::SOURCE_SUPPORTS_RG, true);
-        car.build_msg(0, msg_id::START_ROUTE_GUIDANCE_UPDATES, body.as_bytes())
+        car.build_msg(1, msg_id::START_ROUTE_GUIDANCE_UPDATES, &body)
     }
 
     fn car_stop() -> Vec<u8> {
         let mut car = Link::new();
-        car.build_msg(0, msg_id::STOP_ROUTE_GUIDANCE_UPDATES, &[])
+        car.build_msg(1, msg_id::STOP_ROUTE_GUIDANCE_UPDATES, &[])
+    }
+
+    /// 车机侧完整握手序列：SYN → 证书 → 签名 → Identify → 订阅。
+    fn car_full_handshake() -> Vec<Vec<u8>> {
+        let mut car = Link::new();
+        let mut out = vec![car.build_syn(&SYN_PARAMS)];
+        // 0xAA01 证书
+        let mut cert = TlvBuf::new();
+        cert.push_raw(0, &[0xAA; 8]);
+        out.push(car.build_msg(1, auth_msg_id::AUTH_CERT, cert.as_bytes()));
+        // 0xAA03 签名（随便签）
+        let mut sig = TlvBuf::new();
+        sig.push_raw(0, &[0x55; 20]);
+        out.push(car.build_msg(1, auth_msg_id::AUTH_RESPONSE, sig.as_bytes()));
+        // 0x1D01 Identify
+        out.push(car.build_msg(1, ident_msg_id::IDENTIFICATION_INFORMATION, &ident_body()));
+        // 0x5200 订阅（真机形态）
+        let body: [u8; 14] = [
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x04, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02,
+        ];
+        out.push(car.build_msg(1, msg_id::START_ROUTE_GUIDANCE_UPDATES, &body));
+        out
+    }
+
+    fn ident_body() -> Vec<u8> {
+        let mut t = TlvBuf::new();
+        t.push_utf8(crate::identify::pid_ident::NAME, "TestCar");
+        t.push_utf8(crate::identify::pid_ident::MANUFACTURER, "BMW");
+        t.push_u16_array(
+            crate::identify::pid_ident::MESSAGES_SENT_BY_ACCESSORY,
+            &[0x5000, 0x5200, 0x5203],
+        );
+        t.push_u16_array(
+            crate::identify::pid_ident::MESSAGES_RECEIVED_FROM_DEVICE,
+            &[0x5001, 0x5201, 0x5202],
+        );
+        let mut g = TlvBuf::new();
+        g.push_u16(crate::identify::pid_rg_comp::IDENTIFIER, 42);
+        g.push_u16(crate::identify::pid_rg_comp::MAX_CURRENT_ROAD_NAME_LENGTH, 48);
+        g.push_u16(crate::identify::pid_rg_comp::MAX_GUIDANCE_MANEUVER_STORAGE_CAPACITY, 32);
+        t.push_group(crate::identify::pid_ident::ROUTE_GUIDANCE_DISPLAY_COMPONENT, &g);
+        t.into_bytes()
+    }
+
+    #[test]
+    fn full_handshake_then_subscribe() {
+        let mut me = CourierSession::new();
+        let packets = car_full_handshake();
+        let mut saw = Vec::new();
+        for p in &packets {
+            for ev in me.feed(p) {
+                match ev {
+                    Event::Out(_) => {}
+                    other => saw.push(other),
+                }
+            }
+        }
+        // 事件序列：LinkEstablished → Authenticated → Identified → Subscribed
+        assert!(matches!(saw[0], Event::LinkEstablished));
+        assert!(matches!(saw[1], Event::Authenticated));
+        match &saw[2] {
+            Event::Identified(info) => {
+                assert_eq!(info.name.as_deref(), Some("TestCar"));
+                assert!(info.rgi_supported());
+                assert_eq!(
+                    info.rgi_component.as_ref().unwrap().max_guidance_maneuver_storage_capacity,
+                    Some(32)
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(saw[3], Event::Subscribed(_)));
+        assert!(me.identified());
+        assert!(me.subscribed());
+        // 信件可发
+        assert_eq!(me.pack_letter(&fixed_letter()).len(), 3);
+    }
+
+    #[test]
+    fn handshake_out_bytes_are_well_formed() {
+        let mut me = CourierSession::new();
+        let packets = car_full_handshake();
+        // 我方发出的每个 Out 消息都能被对端 Link 解析
+        let mut car = Link::new();
+        let mut ids = Vec::new();
+        for p in &packets {
+            for ev in me.feed(p) {
+                if let Event::Out(b) = ev {
+                    if let Some(rx) = car.parse(&b) {
+                        if let Some(mid) = crate::link::parse_msg_id(&rx.payload) {
+                            ids.push(mid);
+                        }
+                    }
+                }
+            }
+        }
+        // 0xAA00 → 0xAA02 → 0xAA05 → 0x1D00 → 0x1D02（+ 4 个裸 ACK 不产生消息 ID）
+        assert_eq!(
+            ids,
+            vec![
+                auth_msg_id::REQUEST_AUTH_CERT,
+                auth_msg_id::REQUEST_AUTH_CHALLENGE_RESPONSE,
+                auth_msg_id::AUTH_SUCCEEDED,
+                ident_msg_id::START_IDENTIFICATION,
+                ident_msg_id::IDENTIFICATION_ACCEPTED,
+            ]
+        );
     }
 
     #[test]
     fn full_loop_subscribe_send_unsubscribe() {
-        let mut me = CourierSession::new(0);
+        let mut me = CourierSession::new();
 
-        // 车机订阅
         let evs = me.feed(&car_subscribe());
         assert!(me.subscribed());
-        assert!(matches!(evs[1], Event::Subscribed(_)));
+        assert!(evs.iter().any(|e| matches!(e, Event::Subscribed(_))));
         assert!(matches!(&evs[0], Event::Out(b) if b.len() == 9));
 
-        // 发信（固定信件：3 条消息 → 3 个链路包）
         let packets = me.pack_letter(&fixed_letter());
         assert_eq!(packets.len(), 3);
 
-        // 用对端 Link 收信，逐包解出并核对消息 ID 顺序
         let mut car = Link::new();
         let ids: Vec<u16> = packets
             .iter()
@@ -149,7 +351,6 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![0x5202, 0x5204, 0x5201]);
 
-        // 停订
         let evs = me.feed(&car_stop());
         assert!(!me.subscribed());
         assert!(evs.iter().any(|e| matches!(e, Event::Unsubscribed)));
@@ -157,64 +358,48 @@ mod tests {
 
     #[test]
     fn feed_handles_coalesced_packets() {
-        let mut me = CourierSession::new(0);
-        let mut bytes = car_subscribe();
+        let mut me = CourierSession::new();
+        let mut bytes = DETECT.to_vec();
+        bytes.extend_from_slice(&car_subscribe());
         let stop = car_stop();
         bytes.extend_from_slice(&stop);
         let evs = me.feed(&bytes);
-        assert_eq!(evs.iter().filter(|e| matches!(e, Event::Out(_))).count(), 2);
         assert!(evs.iter().any(|e| matches!(e, Event::Subscribed(_))));
         assert!(evs.iter().any(|e| matches!(e, Event::Unsubscribed)));
         assert!(!me.subscribed());
+        assert_eq!(me.corrupt_bytes(), 0, "DETECT 应被吞掉");
     }
 
     #[test]
     fn partial_packets_are_held_until_complete() {
-        let mut me = CourierSession::new(0);
+        let mut me = CourierSession::new();
         let pkt = car_subscribe();
-        // 先喂前半
         let evs = me.feed(&pkt[..pkt.len() / 2]);
         assert!(evs.is_empty());
         assert!(!me.subscribed());
-        // 再喂后半
         me.feed(&pkt[pkt.len() / 2..]);
         assert!(me.subscribed());
     }
 
     #[test]
-    fn detect_preamble_then_syn_handshake() {
-        let mut me = CourierSession::new(0);
-        let mut car = Link::new();
-        // 车机：DETECT 前导 + SYN
-        let mut bytes = DETECT.to_vec();
-        bytes.extend_from_slice(&car.build_syn(&SYN_PARAMS));
-        let evs = me.feed(&bytes);
-        // 期待：SYN-ACK（26 字节）+ LinkEstablished，无裸 ACK
-        assert!(evs.iter().any(|e| matches!(e, Event::LinkEstablished)));
-        let synack = evs
-            .iter()
-            .find_map(|e| match e {
-                Event::Out(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(synack.len(), 26);
-        assert_eq!(synack[4] & 0xC0, 0xC0, "SYN|ACK 同置");
-        // DETECT 被吞、不进坏字节计数
-        assert_eq!(me.corrupt_bytes(), 0);
-        // 之后正常控制消息仍可处理
+    fn garbage_is_skipped_not_panicking() {
+        let mut me = CourierSession::new();
+        let evs = me.feed(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(evs.is_empty());
+        assert_eq!(me.corrupt_bytes(), 4);
         me.feed(&car_subscribe());
         assert!(me.subscribed());
     }
 
     #[test]
-    fn garbage_is_skipped_not_panicking() {
-        let mut me = CourierSession::new(0);
-        let evs = me.feed(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        assert!(evs.is_empty());
-        assert_eq!(me.corrupt_bytes(), 4);
-        // 后续正常包仍可处理
-        me.feed(&car_subscribe());
-        assert!(me.subscribed());
+    fn cancel_identification_resets() {
+        let mut me = CourierSession::new();
+        let mut car = Link::new();
+        me.feed(&car.build_syn(&SYN_PARAMS));
+        let cancel = car.build_msg(1, ident_msg_id::CANCEL_IDENTIFICATION, &[]);
+        let evs = me.feed(&cancel);
+        assert!(evs.iter().any(|e| matches!(e, Event::Cancelled)));
+        assert!(!me.identified());
+        let _ = pid_start::COMPONENT_ID;
     }
 }

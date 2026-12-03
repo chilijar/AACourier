@@ -29,6 +29,9 @@ fn wire_loop_fixed_letter_over_tcp() {
 
     // courier 侧摘要
     assert!(summary.link_established, "SYN-ACK 握手: {summary:?}");
+    assert!(summary.authenticated, "认证（宽放）完成: {summary:?}");
+    assert!(summary.identified, "识别完成: {summary:?}");
+    assert!(summary.rgi_supported, "车机应声明 RGI 能力: {summary:?}");
     assert!(summary.subscribed);
     assert_eq!(summary.letter_sent, 3, "固定信件应为 3 个链路包: {summary:?}");
     assert!(summary.unsubscribed);
