@@ -22,6 +22,7 @@
 | [docs/hardware.md](docs/hardware.md) | 硬件要求 |
 | [docs/box-recon.md](docs/box-recon.md) | 既有转接盒的侦察清单 |
 | [docs/references.md](docs/references.md) | 参考仓库、证据日志、许可证与来源核查 |
+| [docs/real-car.md](docs/real-car.md) | 真车实验 runbook（1c 实车交付形态：流程/判据/风险） |
 
 ## 技术路线
 

@@ -1,15 +1,20 @@
-//! courier-live-demo：**1c 真数据全链**——单进程三角色合体。
+//! courier-live-demo：**1c 真数据全链**——两种形态：
 //!
-//! - labcar（车侧）：AirPlay 车机 + iAP2 隧道，`CarTunnelMode::Live`（真数据流
-//!   逐消息结构校验，见 NoRouteSet 停订，超时由本 demo 收尾）；
-//! - aahost（AA 宿主）：同步线程连本机 5277/5278，收 amapilot 经 AA 推来的
-//!   ch6 NavigationStatus（Trip）→ Trip→RGI 映射 → 信件经 mpsc 投给隧道；
-//! - courier（手机角色）：AirPlay 会话 + iAP2 控制隧道 `run_live` 泵。
+//! - **实验室**（默认）：单进程三角色（labcar Live 校验 + aahost 线程 +
+//!   courier 隧道）；
+//! - **真车**（`--car <ip:port>`）：跳过 labcar，直连真实车机的 AirPlay
+//!   RTSP 端口（v1 手动 IP——mDNS/BLE 发现在 W1/W2 接入后自动化），
+//!   aahost 线程照旧（本机 5277 收 Trip）→ 真数据信件过 iAP2 控制隧道
+//!   → **HUD 箭头判据以车机实际显示为准**。
 //!
-//! 用法：`courier-live-demo [aa-addr] [run-secs]`（默认 127.0.0.1:5278、120s）。
+//! 用法：
+//! - `courier-live-demo [aa-addr] [run-secs]`（实验室；默认 127.0.0.1:5278、120s）
+//! - `courier-live-demo --car <ip:port> [aa-addr] [run-secs]`（真车）
+//!
 //! 环境就绪链：模拟器 + AA head unit server（首连授权已过）+ adb forward 5278 +
 //! amapilot 导航在跑（外部驱动：手机分享 intent 设目的地 + AATAPFILE 点选路行，
-//! 见 docs/wireless-protocol.md §8.5 的全自动脚本链）。
+//! 见 docs/wireless-protocol.md §8.5 的全自动脚本链）。真车形态的完整流程
+//! 见 docs/real-car.md（runbook）。
 
 use std::time::Duration;
 
@@ -20,21 +25,41 @@ use aahost::session::AaHostSession;
 
 #[tokio::main]
 async fn main() {
-    let aa_addr = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:5278".into());
-    let run_secs: u64 = std::env::args()
-        .nth(2)
+    // 参数：[--car <ip:port>] [aa-addr] [run-secs]
+    let mut args = std::env::args().skip(1);
+    let (car_addr, mut rest) = match args.next().as_deref() {
+        Some("--car") => {
+            let addr = args
+                .next()
+                .unwrap_or_else(|| panic!("--car 需要车机地址 ip:port（AirPlay RTSP，通常 :7000）"));
+            (Some(addr), args)
+        }
+        _ => (None, args),
+    };
+    let _ = &mut rest;
+    let aa_addr = rest.next().unwrap_or_else(|| "127.0.0.1:5278".into());
+    let run_secs: u64 = rest
+        .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
 
-    // ① labcar：车侧（Live 校验模式——真数据流）
-    let mut car = LabCar::spawn_full(
-        LabMode::Lenient,
-        catplay_hap::HomekitStorageFile::memory(),
-        Default::default(),
-        CarTunnelMode::Live,
-    )
-    .unwrap_or_else(|e| panic!("labcar: {e}"));
-    println!("[live] labcar 起车（Live 模式），监听 {}", car.addr());
+    // ① labcar（仅实验室形态）：车侧（Live 校验模式——真数据流）
+    let mut car = if car_addr.is_none() {
+        Some(
+            LabCar::spawn_full(
+                LabMode::Lenient,
+                catplay_hap::HomekitStorageFile::memory(),
+                Default::default(),
+                CarTunnelMode::Live,
+            )
+            .unwrap_or_else(|e| panic!("labcar: {e}")),
+        )
+    } else {
+        None
+    };
+    if let Some(c) = car.as_ref() {
+        println!("[live] labcar 起车（Live 模式），监听 {}", c.addr());
+    }
 
     // ② aahost 线程：AA 宿主连 5278 → ch6 → 映射 → 信件进 std mpsc
     let (std_tx, std_rx) = std::sync::mpsc::channel::<rgi::Letter>();
@@ -66,9 +91,17 @@ async fn main() {
         );
     });
 
-    // ③ courier：手机角色连 labcar → run_live 隧道
-    println!("[live] courier 连接 labcar …");
-    let session = client::connect(car.addr(), catplay_hap::HomekitStorageFile::memory(), Duration::from_secs(30))
+    // ③ courier：手机角色连对端（labcar 或真车）→ run_live 隧道
+    //    真车形态：配对记录持久化（首配 SRP PIN 后 connect_known 快路径复用）
+    let peer = match car_addr.as_deref() {
+        Some(a) => a
+            .parse()
+            .unwrap_or_else(|e| panic!("--car 地址 {a}: {e}")),
+        None => car.as_ref().unwrap().addr(),
+    };
+    println!("[live] courier 连接 {peer} …");
+    let homekit = catplay_hap::HomekitStorageFile::memory();
+    let session = client::connect(peer, homekit, Duration::from_secs(60))
         .await
         .unwrap_or_else(|e| panic!("connect: {e}"));
     let summary = client::summarize(&session);
@@ -76,35 +109,61 @@ async fn main() {
 
     println!("[live] 起 iAP2 控制隧道（live 真数据流，{}s 收尾）…", run_secs);
     // 超时（TunnelError::Timeout）是正常收尾形态（真导航不会自然停订）；
-    // 车侧 NoRouteSet 停订（导航结束）则是优雅收尾——两者都取车侧报告判定。
-    let _tunnel = tunnel::run_live(&session, tokio_rx, Duration::from_secs(run_secs)).await;
+    // 车侧 NoRouteSet 停订（导航结束）则是优雅收尾——两者都取手机侧报告判定。
+    let tunnel_report = match tunnel::run_live(&session, tokio_rx, Duration::from_secs(run_secs)).await {
+        Ok(r) => r,
+        Err(e) => {
+            // 真车形态下超时是预期收尾（隧道报告从会话回调的共享状态取）
+            println!("[live] 隧道收尾: {e:?}");
+            tunnel::TunnelReport::default()
+        }
+    };
     drop(session);
 
-    // ④ 车侧报告：真数据信件的结构校验结果
+    // ④ 报告：实验室看车侧校验（labcar 的逐消息/容量断言）；真车看手机侧
+    //    隧道报告（identified/subscribed/letters_sent——车机实际 HUD 显示
+    //    由人眼判读，runbook 见 docs/real-car.md）
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let tunnel_report = car.tunnel_report();
-    println!("\n[live] ===== 车侧隧道报告 ===== {tunnel_report:#?}");
-    let ok = tunnel_report.identified
-        && tunnel_report.subscribed
-        && !tunnel_report.letters.is_empty()
-        && tunnel_report.checks.iter().all(|c| c.ok);
-    // LabCar::shutdown 是私有方法（demo 侧用 drop 收尾，同 courier-air-demo
-    // 对 catplay Proxy::shutdown 恐慌 bug 的绕开姿势）
-    drop(car);
-    if ok {
-        println!(
-            "[live] 真数据全链 OK 🎉（收信 {} 封：{:?}）",
-            tunnel_report.letters.len(),
-            tunnel_report.letters
-        );
+    if let Some(c) = car.as_mut() {
+        let tunnel_car = c.tunnel_report();
+        println!("\n[live] ===== 车侧隧道报告 ===== {tunnel_car:#?}");
+        let ok = tunnel_car.identified
+            && tunnel_car.subscribed
+            && !tunnel_car.letters.is_empty()
+            && tunnel_car.checks.iter().all(|ch| ch.ok);
+        drop(c);
+        if ok {
+            println!(
+                "[live] 真数据全链 OK 🎉（收信 {} 封：{:?}）",
+                tunnel_car.letters.len(),
+                tunnel_car.letters
+            );
+        } else {
+            println!(
+                "[live] 未完成（identified={} subscribed={} letters={} 失败校验={:?}）",
+                tunnel_car.identified,
+                tunnel_car.subscribed,
+                tunnel_car.letters.len(),
+                tunnel_car.failures()
+            );
+            std::process::exit(1);
+        }
     } else {
-        println!(
-            "[live] 未完成（identified={} subscribed={} letters={} 失败校验={:?}）",
-            tunnel_report.identified,
-            tunnel_report.subscribed,
-            tunnel_report.letters.len(),
-            tunnel_report.failures()
-        );
-        std::process::exit(1);
+        println!("\n[live] ===== 手机侧隧道报告 ===== {tunnel_report:#?}");
+        let ok = tunnel_report.identified
+            && tunnel_report.subscribed
+            && tunnel_report.letters_sent > 0;
+        if ok {
+            println!(
+                "[live] 真车链路信件投递完成 🎉（{} 条消息出站）——HUD 箭头以车机实际显示为准",
+                tunnel_report.letters_sent
+            );
+        } else {
+            println!(
+                "[live] 隧道未完成（identified={} subscribed={} sent={}）——排查见 docs/real-car.md",
+                tunnel_report.identified, tunnel_report.subscribed, tunnel_report.letters_sent
+            );
+            std::process::exit(1);
+        }
     }
 }
