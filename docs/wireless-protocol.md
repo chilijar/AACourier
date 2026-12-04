@@ -317,3 +317,23 @@ amapilot 导航（GPS 真实路线：新业路掉头/飞虹路右转/1300m→370
 - 4 项单测：1b 实测文案 31B≤32B 通过、33B 超长拒、30B 路名拒、7 车道 > 6 拒
 - 待办收窄：宽容度拨杆的"严格档"增量断言（真车兜底形态的 strict 档：
   距离 -1 不允许/junctionType 必须 0/线序严格）——宽松档即现状校验形态
+
+### 8.9 L2 真数据回放 + Phase 2 视频转发侦察（2026-12-04）
+
+**L2 回放**（`airplay/tests/live_replay.rs`，零模拟器依赖）：
+- 真机 ch6 序列固化 `aahost/fixtures/nav-replay.bin`（10 条：ACTIVE →
+  机动窗口 → 位置拍 → REROUTING ×2 → 机动推进 → 距离倒数）
+- `aahost::nav_pipeline`：ch6 → 信件的**纯管道**（session 与回放/测试
+  共用同一实现——session 重构为委托调用，消双份逻辑）
+- 集成测试：fixture → NavPipeline → 信件脚本 → AirPlay 隧道 → labcar
+  Live 校验（逐消息结构 + 容量）——CI 可跑的真数据全链回归
+
+**Phase 2 视频转发侦察**（中控屏点亮 AA 生态——AACourier 另一半主张）：
+- API 链路已通读：`AirPlayTransmitter::setup_screen(latency)` →
+  `ScreenTransmitProxy::push_frame(EncodedVideoFrame{pts, w, h, data,
+  config})`——**data 直接是 Annex-B H264**（aahost ch2 DATA 消息的原生
+  格态，`[4B 帧头][Annex-B]` 每消息一帧）
+- 转发形态：AA 帧 → 剥 4B 头 → EncodedVideoFrame（800x480）→ push_frame；
+  加密/打包由 catplay screen_tx 内部处理
+- 待解项：pts 对齐（AA 帧号 → media_clock）、VideoConfig 声明时机、
+  车机 /info 的 displays 分辨率协商（AA 800x480 vs 车机显示声明）

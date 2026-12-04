@@ -622,15 +622,15 @@ pub async fn run_script(
         if sent_steps == 0 && report.lock().unwrap().subscribed {
             send_step(&script[0])?;
             sent_steps = 1;
-            step_deadline = (script[0].interval > Duration::ZERO && script.len() > 1)
-                .then(|| Instant::now() + script[0].interval);
+            // interval=0 表示紧接着发下一步（每轮循环一步）；>0 按节奏
+            step_deadline = (script.len() > 1).then(|| Instant::now() + script[0].interval);
         } else if sent_steps < script.len()
             && step_deadline.is_some_and(|at| Instant::now() >= at)
         {
             send_step(&script[sent_steps])?;
             sent_steps += 1;
             let interval = script[sent_steps - 1].interval;
-            step_deadline = (interval > Duration::ZERO && sent_steps < script.len())
+            step_deadline = (sent_steps < script.len())
                 .then(|| Instant::now() + interval);
         }
         if sent_steps >= script.len() {
@@ -639,7 +639,8 @@ pub async fn run_script(
 
         // ② 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站唤醒
         //    （catplay mpsc 是缓存槽语义：take() 只吐 sleep() 预取的帧，必须喂睡眠）、
-        //    脚本步进定时
+        //    脚本步进定时 + 绝对 deadline 兜底（脚本播完/无步进定时也定期醒——
+        //    超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
             cmd = transmitter.pop_command() => match cmd {
                 Some(p) => Some(p),
@@ -647,7 +648,7 @@ pub async fn run_script(
             },
             _ = iap2.sleep() => None,
             _ = drain.sleep() => None,
-            _ = sleep_until_opt(step_deadline) => None,
+            _ = sleep_until_opt(step_deadline.map_or(Some(deadline), |at| Some(at.min(deadline)))) => None,
         };
         if let Some(mut pending) = pending {
             if let Command::IApSendMessage(c) = pending.command() {
@@ -736,7 +737,8 @@ pub async fn run_live(
 
         // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站
         //    唤醒（catplay mpsc 缓存槽语义：take() 只吐 sleep() 预取的帧）、
-        //    订阅生效后的信件到达
+        //    订阅生效后的信件到达、绝对 deadline 兜底（无命令/无信件时也醒——
+        //    超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
             cmd = transmitter.pop_command() => match cmd {
                 Some(p) => Some(p),
@@ -744,6 +746,7 @@ pub async fn run_live(
             },
             _ = iap2.sleep() => None,
             _ = drain.sleep() => None,
+            _ = sleep_until_opt(Some(deadline)) => None,
             r = letters.recv(), if subscribed && letters_open => match r {
                 Some(letter) => {
                     send_letter(&letter)?;

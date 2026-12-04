@@ -397,10 +397,11 @@ pub struct AaHostSession {
     /// （open-android-auto AVMediaAck / aa-proxy display.rs 同款语义），
     /// 缺 ACK → "Waiting for ack timeout, video frame dropped" → 会话拆。
     av_sessions: std::collections::HashMap<ChannelId, (i32, u32)>,
-    /// ch6 解码结果累积的导航快照（0x8003/0x8006/0x8007 三族合流）。
-    nav_snap: rgi::NavSnapshot,
-    /// Trip→RGI 映射器（全局机动索引记账 + GUIDING 状态机）。
-    trip_mapper: rgi::AaTripToRgi,
+    /// ch6 → RGI 信件管道（快照合流 + 映射，nav_pipeline 模块——会话与
+    /// 回放/测试共用同一实现）。
+    nav_pipeline: crate::nav_pipeline::NavPipeline,
+    /// 管道产出待发信件（on_message 的产出，flush 后清）。
+    nav_flush_letter: Option<rgi::Letter>,
     /// 信件出口（Live 模式：AirPlay 隧道投递方注入；None 时仅打印 hex）。
     letter_sink: Option<std::sync::mpsc::Sender<rgi::Letter>>,
 }
@@ -522,8 +523,8 @@ impl AaHostSession {
             ssl: ssl_stream,
             report,
             av_sessions: Default::default(),
-            nav_snap: Default::default(),
-            trip_mapper: rgi::AaTripToRgi::new(0),
+            nav_pipeline: Default::default(),
+            nav_flush_letter: None,
             letter_sink: None,
         })
     }
@@ -539,7 +540,10 @@ impl AaHostSession {
     /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
     /// 注入 letter_sink 时同时投递——AirPlay 隧道的 live 投喂通路）。
     fn flush_nav_snapshot(&mut self) {
-        let letter = self.trip_mapper.letters_for(&self.nav_snap);
+        let letter = match self.nav_flush_letter.take() {
+            Some(l) => l,
+            None => return,
+        };
         let encoded = letter.encode();
         if !encoded.is_empty() {
             self.report.nav_letters += encoded.len();
@@ -1008,47 +1012,48 @@ impl AaHostSession {
             //   0x8003 NAVIGATION_STATUS{status: 0=UNAVAILABLE/1=ACTIVE/2=INACTIVE/3=REROUTING}
             //   0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}, destinations}
             //   0x8007 NAVIGATION_CURRENT_POSITION{step_distance{distance{meters,display_value,display_units}, time_to_step_seconds}}
-            (6, 0x8003) => {
-                use proto::aap_protobuf::service::navigationstatus::message::NavigationStatus;
-                if let Ok(m) = NavigationStatus::decode(body) {
-                    let s = match m.status {
-                        1 => "ACTIVE", 2 => "INACTIVE", 3 => "REROUTING", _ => "UNAVAILABLE",
-                    };
-                    self.report.nav_status = m.status;
-                    self.nav_snap.status = Some(rgi::NavStatus::from_proto(m.status));
-                    eprintln!("[aahost] NAV 状态: {s}");
-                }
-            }
-            (6, 0x8006) => {
-                use proto::aap_protobuf::service::navigationstatus::message::NavigationState;
-                if let Ok(m) = NavigationState::decode(body) {
-                    let mut steps = Vec::with_capacity(m.steps.len());
-                    for step in &m.steps {
-                        let mtype = step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0);
-                        let road = step.road.as_ref().and_then(|r| r.name.clone());
-                        let cue = step.cue.as_ref().and_then(|c| c.alternate_text.first().cloned());
-                        eprintln!(
-                            "[aahost] NAV step 机动=type:{mtype} 道路={road:?} 提示={cue:?}"
-                        );
-                        steps.push(rgi::NavStep { maneuver_type: mtype, road, cue });
+            (6, 0x8003..=0x8007) => {
+                // ch6 NavigationStatus 族 → NavPipeline（与回放/测试共用实现）。
+                // 观测日志与 report 计数保留在会话层（协议侧职责）
+                match msg_type {
+                    0x8003 => {
+                        use proto::aap_protobuf::service::navigationstatus::message::NavigationStatus;
+                        if let Ok(m) = NavigationStatus::decode(body) {
+                            let s = match m.status {
+                                1 => "ACTIVE", 2 => "INACTIVE", 3 => "REROUTING", _ => "UNAVAILABLE",
+                            };
+                            self.report.nav_status = m.status;
+                            eprintln!("[aahost] NAV 状态: {s}");
+                        }
                     }
-                    self.nav_snap.steps = steps;
-                    self.report.nav_maneuvers += 1;
+                    0x8006 => {
+                        use proto::aap_protobuf::service::navigationstatus::message::NavigationState;
+                        if let Ok(m) = NavigationState::decode(body) {
+                            for step in &m.steps {
+                                let mtype = step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0);
+                                let road = step.road.as_ref().and_then(|r| r.name.clone());
+                                let cue = step.cue.as_ref().and_then(|c| c.alternate_text.first().cloned());
+                                eprintln!("[aahost] NAV step 机动=type:{mtype} 道路={road:?} 提示={cue:?}");
+                            }
+                            self.report.nav_maneuvers += 1;
+                        }
+                    }
+                    0x8007 => {
+                        use proto::aap_protobuf::service::navigationstatus::message::NavigationCurrentPosition;
+                        if let Ok(m) = NavigationCurrentPosition::decode(body) {
+                            if let Some(sd) = m.step_distance.as_ref() {
+                                let meters = sd.distance.as_ref().and_then(|d| d.meters).unwrap_or(0);
+                                let secs = sd.time_to_step_seconds.unwrap_or(0);
+                                eprintln!("[aahost] NAV 位置: 剩余 {meters}m ETA {secs}s");
+                            }
+                            self.report.nav_positions += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(letter) = self.nav_pipeline.on_message(msg_type, body) {
+                    self.nav_flush_letter = Some(letter);
                     self.flush_nav_snapshot();
-                }
-            }
-            (6, 0x8007) => {
-                use proto::aap_protobuf::service::navigationstatus::message::NavigationCurrentPosition;
-                if let Ok(m) = NavigationCurrentPosition::decode(body) {
-                    if let Some(sd) = m.step_distance.as_ref() {
-                        let meters = sd.distance.as_ref().and_then(|d| d.meters).unwrap_or(0);
-                        let secs = sd.time_to_step_seconds.unwrap_or(0);
-                        eprintln!("[aahost] NAV 位置: 剩余 {meters}m ETA {secs}s");
-                        self.nav_snap.distance_to_next_m = Some(meters as u32);
-                        self.nav_snap.time_to_step_s = Some(secs as u64);
-                        self.report.nav_positions += 1;
-                        self.flush_nav_snapshot();
-                    }
                 }
             }
             _ => {
