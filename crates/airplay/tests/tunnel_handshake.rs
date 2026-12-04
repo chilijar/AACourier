@@ -98,6 +98,16 @@ async fn fake_navigation_replay_over_tunnel() {
         .await
         .expect("script tunnel");
 
+    // letter builder 精修：车机 Identify 的 recvmsgs 与容量被完整提取
+    // （enforce_letter 的过滤/截断依据；labcar 声明全收 + 32 槽/6 车道）
+    assert!(
+        report.recv_msgs.contains(&rgi::msg::msg_id::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION),
+        "labcar 声明收 0x5204: {:?}",
+        report.recv_msgs
+    );
+    assert_eq!(report.identify_caps.maneuver_slots, Some(32));
+    assert_eq!(report.identify_caps.lane_slots, Some(6));
+
     // 手机侧：序列完整投递 + 车机停订
     assert!(report.subscribed, "订阅应到达: {report:?}");
     assert_eq!(

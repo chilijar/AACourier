@@ -10,12 +10,14 @@
 
 pub mod aa_trip;
 pub mod letter;
+pub mod letter_caps;
 pub mod msg;
 pub mod script;
 pub mod tlv;
 pub mod types;
 
 pub use aa_trip::{AaTripToRgi, NavSnapshot, NavStep, NavStatus, maneuver_type_aa_to_rgi};
+pub use letter_caps::{IdentifyCaps, enforce_letter};
 pub use letter::{EncodedMessage, Letter, fixed_letter};
 pub use msg::msg_id;
 pub use script::{ScriptStep, fake_route, message_count};

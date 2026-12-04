@@ -119,6 +119,10 @@ pub struct TunnelReport {
     pub identified: bool,
     /// 车机自报的 RGI 能力（RouteGuidanceDisplayComponent + 消息族声明）。
     pub car_rgi_supported: bool,
+    /// 车机声明**接收**的消息 ID（`recvmsgs`）——发送侧过滤依据。
+    pub recv_msgs: Vec<u16>,
+    /// 车机 Identify 的完整发送侧硬约束（消息族/字符串长度/窗口容量）。
+    pub identify_caps: rgi::IdentifyCaps,
     /// 机动存储容量声明（车机 Identify）。
     pub maneuver_capacity: Option<u16>,
     /// 车道存储容量声明。
@@ -178,7 +182,8 @@ impl CsmSession for PhoneCsmSession {
     }
 
     async fn respond(&mut self, packet: catplay_csm::decoder::CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        // 0x1D01：车机识别声明 → 记录 RGI 能力 → 0x1D02 + 发起认证
+        // 0x1D01：车机识别声明 → 记录 RGI 能力（recvmsgs + 容量全量）→
+        // 0x1D02 + 发起认证
         if let Some(info) = packet.cast::<IdentificationInformation>() {
             let sent = IdentificationInformation::unpack_ids(&info.messages_sent_by_accessory);
             let rgi = sent.contains(&rgi_ids::START_ROUTE_GUIDANCE_UPDATES)
@@ -186,10 +191,24 @@ impl CsmSession for PhoneCsmSession {
             let mut report = self.report.lock().unwrap();
             report.identified = true;
             report.car_rgi_supported = rgi;
+            report.recv_msgs =
+                IdentificationInformation::unpack_ids(&info.messages_received_from_device);
             report.maneuver_capacity =
                 info.route_guidance_display_component.first().and_then(|c| c.max_guidance_maneuver_storage_capacity);
             report.lane_capacity =
                 info.route_guidance_display_component.first().and_then(|c| c.max_lane_guidance_storage_capacity);
+            if let Some(c) = info.route_guidance_display_component.first() {
+                report.identify_caps = rgi::IdentifyCaps {
+                    recvmsgs: report.recv_msgs.clone(),
+                    max_current_road_name: c.max_current_road_name_length.map(|v| v as usize),
+                    max_destination_name: c.max_destination_name_length.map(|v| v as usize),
+                    max_after_maneuver_road_name: c.max_after_maneuver_road_name_length.map(|v| v as usize),
+                    max_maneuver_description: c.max_maneuver_description_length.map(|v| v as usize),
+                    maneuver_slots: c.max_guidance_maneuver_storage_capacity,
+                    max_lane_description: c.max_lane_guidance_description_length.map(|v| v as usize),
+                    lane_slots: c.max_lane_guidance_storage_capacity,
+                };
+            }
             drop(report);
 
             handle.send(&IdentificationAccepted::default())?;
@@ -566,11 +585,15 @@ pub async fn run_script(
     let mut step_deadline: Option<Instant> = None;
 
     let send_step = |step: &rgi::script::ScriptStep| -> Result<(), CsmSessionError> {
-        for m in step.letter.encode() {
+        // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
+        // （未声明的消息类型剔除——如 0x5204 未声明不发；字符串截断；窗口裁剪）
+        let caps = report.lock().unwrap().identify_caps.clone();
+        let letter = rgi::enforce_letter(step.letter.clone(), &caps);
+        for m in letter.encode() {
             let pkt: catplay_csm::decoder::CsmPacketBox = CsmUnknownPacket(m.msg_id, m.payload).into();
             handle.send(&pkt)?;
         }
-        report.lock().unwrap().letters_sent += step.letter.maneuvers.len() + step.letter.lanes.len() + 1;
+        report.lock().unwrap().letters_sent += letter.maneuvers.len() + letter.lanes.len() + 1;
         Ok(())
     };
 
@@ -676,6 +699,9 @@ pub async fn run_live(
     let mut letters_open = true; // 通道未关闭（aahost 线程在投喂）
 
     let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
+        // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
+        let caps = report.lock().unwrap().identify_caps.clone();
+        let letter = rgi::enforce_letter(letter.clone(), &caps);
         for m in letter.encode() {
             let pkt: catplay_csm::decoder::CsmPacketBox =
                 CsmUnknownPacket(m.msg_id, m.payload).into();
