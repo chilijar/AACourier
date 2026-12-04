@@ -190,6 +190,12 @@ pub struct SessionReport {
     /// 已开启通道的 GAL 服务类型（ChannelOpenRequest 携带）。
     pub channel_services: Vec<(u8, i32)>,
     pub nav_data_messages: usize,
+    /// 导航状态（0x8003 NavigationStatus.status：1=ACTIVE/3=REROUTING…）。
+    pub nav_status: i32,
+    /// 收到的机动步数（0x8006 NavigationState.steps）。
+    pub nav_maneuvers: usize,
+    /// 收到的位置/剩余距离拍数（0x8007 CurrentPosition）。
+    pub nav_positions: usize,
     pub pings: usize,
     pub log: Vec<LogEntry>,
     pub errors: Vec<String>,
@@ -511,6 +517,21 @@ impl AaHostSession {
         })
     }
 
+    /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
+    ///
+    /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
+    fn send_sensor_batch(&mut self) -> Result<(), SessionError> {
+        let mut night = Vec::new();
+        push_varint_field(&mut night, 1, 0); // night_mode = false（白天）
+        let mut driving = Vec::new();
+        push_varint_field(&mut driving, 1, 0); // DRIVE_STATUS_UNRESTRICTED
+        let mut batch = Vec::new();
+        push_bytes_field(&mut batch, 10, &night);
+        push_bytes_field(&mut batch, 13, &driving);
+        self.send_encrypted(1, sensor_msg::BATCH, &batch)?;
+        Ok(())
+    }
+
     /// 发一次触摸点击（DOWN + UP 两条 InputReport，ch3）。
     ///
     /// 坐标系 = 视频流分辨率（SDR 声明的 VideoConfiguration，本配置 800x480）。
@@ -543,10 +564,19 @@ impl AaHostSession {
     /// （Annex-B 原样追加），供离线解码判读 launcher 画面。
     pub fn run(&mut self, duration: Duration) -> SessionReport {
         let deadline = Instant::now() + duration;
+        let mut last_sensor = Instant::now() - Duration::from_secs(8);
         self.ssl.get_ref().stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
         loop {
             if Instant::now() > deadline {
                 break;
+            }
+            // ⓪ 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
+            // 停发会让 AA 回落保守态（launcher 不渲染）
+            if last_sensor.elapsed() >= Duration::from_secs(10) {
+                last_sensor = Instant::now();
+                if let Err(e) = self.send_sensor_batch() {
+                    self.report.errors.push(format!("SENSOR_BATCH: {e}"));
+                }
             }
             // ① 侧队列里的 PLAIN 控制帧
             while let Some(frame) = self.ssl.get_mut().plain_queue.pop_front() {
@@ -839,6 +869,14 @@ impl AaHostSession {
                 // 帧类型 = SPECIFIC（aasdk VideoMediaSinkService::sendChannelSetupResponse）
                 let config = vec![0x08, 0x02, 0x10, 0x02, 0x18, 0x00];
                 self.send_encrypted(channel, av_msg::CONFIG, &config)?;
+                // 视频通道：DHU 实测在 CONFIG 后**主动**宣告焦点
+                // （VideoFocusNotification{PROJECTED, unsolicited=true}，gdb dump
+                // tx-15 `8008 0801 1001`）——授权后的正式流程手机不发 REQUEST
+                // 等宿主宣告（焦点是宿主权威）；无授权的降级流程手机才发 REQUEST
+                if channel == 2 {
+                    let focus = vec![0x08, 0x01, 0x10, 0x01];
+                    self.send_encrypted(2, av_msg::VIDEO_FOCUS_NOTIFICATION, &focus)?;
+                }
             }
             // ch1 传感器请求：手机请求 HU 提供传感器数据
             // （实测 type=13 DRIVING_STATUS / type=10 NIGHT_MODE，period=0 尽快）
@@ -848,6 +886,9 @@ impl AaHostSession {
                 // 帧类型 = SPECIFIC（服务消息，非通道控制）
                 let resp = vec![0x08, 0x00];
                 self.send_encrypted(1, sensor_msg::RESPONSE, &resp)?;
+                // 立即跟一拍 SENSOR_BATCH（DRIVING_STATUS=UNRESTRICTED(0) + 白天）：
+                // 无驾驶状态数据 AA 卡保守加载画面（launcher 不渲染 app 列表，实测）
+                self.send_sensor_batch()?;
             }
             // AV 流开始（手机→HU）：Start{session_id, configuration_index}
             (2..=5, av_msg::START_INDICATION) => {
@@ -902,16 +943,52 @@ impl AaHostSession {
                 let resp = vec![0x08, 0x00];
                 self.send_encrypted(3, input_msg::KEY_BINDING_RESPONSE, &resp)?;
             }
+            // ch6 导航状态（Trip 数据，NavigationStatusMessageId 族）——结构化解码
+            // 消息 ID 权威语义（aasdk NavigationStatusMessageId + 实测）：
+            //   0x8003 NAVIGATION_STATUS{status: 0=UNAVAILABLE/1=ACTIVE/2=INACTIVE/3=REROUTING}
+            //   0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}, destinations}
+            //   0x8007 NAVIGATION_CURRENT_POSITION{step_distance{distance{meters,display_value,display_units}, time_to_step_seconds}}
+            (6, 0x8003) => {
+                use proto::aap_protobuf::service::navigationstatus::message::NavigationStatus;
+                if let Ok(m) = NavigationStatus::decode(body) {
+                    let s = match m.status {
+                        1 => "ACTIVE", 2 => "INACTIVE", 3 => "REROUTING", _ => "UNAVAILABLE",
+                    };
+                    self.report.nav_status = m.status;
+                    eprintln!("[aahost] NAV 状态: {s}");
+                }
+            }
+            (6, 0x8006) => {
+                use proto::aap_protobuf::service::navigationstatus::message::NavigationState;
+                if let Ok(m) = NavigationState::decode(body) {
+                    for (i, step) in m.steps.iter().enumerate() {
+                        let mtype = step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0);
+                        let road = step.road.as_ref().and_then(|r| r.name.clone()).unwrap_or_default();
+                        let cue = step.cue.as_ref()
+                            .and_then(|c| c.alternate_text.first().cloned())
+                            .unwrap_or_default();
+                        eprintln!("[aahost] NAV step[{i}] 机动=type:{mtype} 道路={road:?} 提示={cue:?}");
+                        self.report.nav_maneuvers += 1;
+                    }
+                }
+            }
+            (6, 0x8007) => {
+                use proto::aap_protobuf::service::navigationstatus::message::NavigationCurrentPosition;
+                if let Ok(m) = NavigationCurrentPosition::decode(body) {
+                    if let Some(sd) = m.step_distance.as_ref() {
+                        let (meters, disp) = sd.distance.as_ref()
+                            .map(|d| (d.meters.unwrap_or(0), d.display_value.clone().unwrap_or_default()))
+                            .unwrap_or((0, String::new()));
+                        let secs = sd.time_to_step_seconds.unwrap_or(0);
+                        eprintln!("[aahost] NAV 位置: 剩余 {meters}m ({disp:?}) ETA {secs}s");
+                        self.report.nav_positions += 1;
+                    }
+                }
+            }
             _ => {
-                // 导航通道数据（InstrumentCluster* / 未知新消息）：v1 记录
+                // 其余未知消息：v1 记录
                 if self.report.channels_opened.contains(&channel) {
                     self.report.nav_data_messages += 1;
-                    // 通道 6 = NavigationStatus（Trip 数据）——详细记录
-                    if channel == 6 {
-                        eprintln!("[aahost] NAV ch6 type=0x{:04X} {}B: {}",
-                            msg_type, body.len(),
-                            body.iter().map(|b| format!("{b:02x}")).collect::<String>().chars().take(80).collect::<String>());
-                    }
                 }
             }
         }

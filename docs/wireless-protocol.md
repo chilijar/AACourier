@@ -202,3 +202,59 @@ H264 数据帧。三条应答缺一或帧类型错，管线停在 SETUP 后不�
 
 `STATUS_SUCCESS=0`，`STATUS_UNSOLICITED_MESSAGE=1`，负值为各错误码
 （-8 MEDIA_CONFIG_MISMATCH、-18 KEYCODE_NOT_BOUND 等）。
+
+### 8.4 传感器数据流与 launcher 渲染（实测，2026-12-04）
+
+手机对 ch1 的 SENSOR_REQUEST 应答后，**HU 必须持续发 SENSOR_BATCH（0x8003）**：
+
+- SensorBatch：field10 `night_mode_data{night_mode}`、field13
+  `driving_status_data{status}`（DRIVE_STATUS_UNRESTRICTED=0）
+- 实证：仅回 SensorResponse 不发数据 → 手机 `CAR.WM: Updating video
+  configuration. isNightMode: false` 不出现、**视频流停在黑屏 + 中央 AA
+  logo 的保守加载态**（launcher 不渲染 app 列表）；补发一拍后 isNightMode
+  即被消费
+- 周期：REQUEST 应答后立即一拍 + 10s 周期维持（停车/昼夜是手机持续消费的
+  状态，停发会回落保守态）
+
+**视觉判读通路**：aahost `AADUMP=<file>` 把 ch2 视频流按 Annex-B 落盘
+（CODEC_CONFIG 原样、DATA 跳过 4B 帧头）→ ffmpeg 解帧 → vision subagent
+识图。模拟器上 AA VirtualDisplay 为 `Display Id=9`（800x480，FLAG_PRIVATE
+不可 screencap，root 也不行——视频流解码是唯一视觉通路）。
+
+### 8.5 CarApp 会话激活链（授权 + 主动焦点，2026-12-04 实测收官）
+
+**ch6 NavigationStatus（Trip）数据流全通的决定性链路**：
+
+1. **首次连接授权**：AA 17.8 首连新"车机"在手机上弹
+   `PreflightPhoneWelcomeActivity`（TOS + 权限授权，Continue 按钮）——**不点
+   同意 projection 不进 lifetime**，launcher 恒卡 loading、DefaultAppManager
+   枚举恒 "not within lifetime"（DHU 同样卡，role holder 无关）。授权后
+   `TemplateNavigationService lifetime-aware: true`、`onProjectionStart`。
+   授权态持久（force-stop 不丢，重装才丢）。
+2. **主动视频焦点宣告**：ch2 SETUP→CONFIG 应答后**宿主立即主动发**
+   `VideoFocusNotification{focus=PROJECTED, unsolicited=true}`（DHU gdb dump
+   tx-15 形态 `8008 0801 1001`）——授权后的正式流程手机**不发** REQUEST
+   等宿主宣告（焦点是宿主权威）；无授权的降级流程手机才发 REQUEST。
+   缺主动宣告 → 无 START → 无视频流。
+3. **app 启动不走 launcher**（侧载枚举被 validator 恒拒）：手机 intent
+   `ShareReceiveActivity`「设为目的地」→ 车机连接态自动走 CarRouteStarter
+   （车机端先算路再 start）→ 预导航选路屏 push 到车机 → 宿主 input 点击
+   选路行（`send_tap`，ch3 InputReport；AA 17.8 的 AA VirtualDisplay 为
+   FLAG_PRIVATE，`input -d <display> tap` 打不中、display id 每会话漂移，
+   协议注入是唯一稳定通路）→ `commitPreNav` → `startNavi` →
+   `NavigationManager.navigationStarted()` → **TripPusher.updateTrip 生效**。
+4. **ch6 消息族实测语义**（NavigationStatusMessageId，deprecated 项仍活跃）：
+   - `0x8003 NAVIGATION_STATUS{status}`：1=ACTIVE、3=REROUTING（GPS 跳变）
+   - `0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}}`：
+     maneuver type 8=TURN_NORMAL_RIGHT、11=U_TURN_LEFT（完整枚举见
+     NavigationManeuver.proto）
+   - `0x8007 NAVIGATION_CURRENT_POSITION{step_distance{distance{meters,
+     display_value}, time_to_step_seconds}}`：125m→1300m 随推进演化
+   - 实测样例：`NAV 状态: ACTIVE / step[0] 机动=type:11 道路="新业路"
+     提示="掉头" / 位置: 剩余 1300m ("1.3") ETA 339s`
+
+**验证脚本链**（全自动）：head unit server 开启（UI 解锁）→ aahost 会话
+（AADUMP 视频落盘 + AATAPFILE 实时点击文件）→ 手机分享 intent → 车机
+选路行点击（视频流 ffmpeg 解码 + vision 识图定坐标，或 CarUiGeometry 数学
+推定：routePanel(8,84)+header 44+row 52dp，行 0 中心 ≈(128,154)）→
+GPS 推进 → ch6 结构化 NAV 日志。

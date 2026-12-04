@@ -34,11 +34,13 @@ fn main() {
         .unwrap_or_else(|e| panic!("connect {addr}: {e:?}"));
 
     println!("[aahost] 已连接，版本交换 + TLS + AUTH_COMPLETE 完成");
+    // AATAPFILE：会话期间轮询该文件（每行 "x,y" 触发一次 send_tap）——
+    // 车机屏实时点击通道（宿主输入注入，坐标 = 视频流 800x480 像素系）
+    let tapfile = std::env::var("AATAPFILE").ok();
     let start = std::time::Instant::now();
     let mut pending: Vec<(u32, u32, u64)> = taps;
     let mut report = None;
     while report.is_none() {
-        // 到点的点击发出去
         let now = start.elapsed().as_secs();
         pending.retain(|(x, y, at)| {
             if now >= *at {
@@ -49,6 +51,22 @@ fn main() {
                 true
             }
         });
+        if let Some(tf) = tapfile.as_ref() {
+            if let Ok(content) = std::fs::read_to_string(tf) {
+                let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+                if !lines.is_empty() {
+                    let _ = std::fs::write(tf, "");
+                    for line in lines {
+                        if let Some((x, y)) = line.trim().split_once(',') {
+                            if let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse()) {
+                                let _ = session.send_tap(x, y);
+                                println!("[aahost] TAPFILE ({x},{y}) 已发送");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let max_wait = pending.iter().map(|(_, _, at)| *at).min();
         // 每轮泵 2s，留出点击时机
         let r = session.run(Duration::from_secs(2));
