@@ -183,11 +183,17 @@
 - [x] 无线架构事实修正：经典蓝牙 RFCOMM（非 BLE）+ 0x5702/0x5703 凭据交接
       （docs/wireless-protocol.md）
 
+- [x] **Phase 1c 完成（2026-12-04）：真数据上"车"全链闭环**——amapilot 导航
+      （AA Trip）→ aahost（ch6 解码 + Trip→RGI 映射）→ AirPlay 隧道
+      （run_live 泵）→ labcar 车侧 Live 校验：8 封真数据信件全过
+      （courier-live-demo 三角色合体）。验收路径上的三项协议突破：
+      帧类型路由（CONTROL 仅限 ChannelOpenResponse）、首连授权链、
+      主动视频焦点宣告（docs/wireless-protocol.md §8.2-8.6）。
+
 **明日续点（按优先序）：**
-- [ ] 1c 最后一段（隧道接线）：aahost 的 flush_nav_snapshot 出的信件字节 →
-      AirPlay 隧道投递（tunnel.rs 的 run_script 同构通路）——数据面已收官
-      （真导航数据已流出 RGI 0x5202/0x5201 信件字节，与 1b 回放同构），
-      剩双进程/单进程集成形态 + labcar 车侧语义校验真数据
+- [ ] 1c 真车收尾（把 labcar 换真 BMW MGU 车机）：真数据信件过真实
+      AirPlay/iAP2 会话 → HUD 箭头点亮——预期距实车仅剩无线链路段
+      （W1/W2 BLE+WiFi）与 app 化封装
 - [ ] aahost 收尾：SDR 换回我方构造（当前 DHU 重放模式）；DHU 实测差异
       清单已固化 wireless-protocol.md §8.2-8.5（音频 CONFIG 变体
       max_unacked=130/[0,1]、主动 PING 保活、0x0013=AudioFocusNotification）
