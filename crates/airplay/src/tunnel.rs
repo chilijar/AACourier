@@ -244,7 +244,10 @@ impl CsmSession for PhoneCsmSession {
 /// - `SingleLetter`（Phase 1a）：收齐一封固定信件（0x5202→0x5204→0x5201）即
 ///   逐项固定值校验并停订；
 /// - `Sequence`（Phase 1b）：持续接收信件流，逐消息结构校验；见 0x5201
-///   state=Arrived 即跑序列级状态机校验（状态阶梯/距离倒数/机动推进/线序）并停订。
+///   state=Arrived 即跑序列级状态机校验（状态阶梯/距离倒数/机动推进/线序）并停订；
+/// - `Live`（Phase 1c）：真数据流——逐消息结构校验（同 Sequence 的单条逻辑，
+///   不做序列级断言：真导航的距离可因重算跳升、无 Arrived 终态），仅在
+///   0x5201 state=NoRouteSet(0)（导航结束）时停订；超时收尾由外部控制。
 pub struct CarCsmSession {
     /// 车侧隧道报告（与 labcar 的 CarReport 分离：纯隧道事实）。
     pub report: Arc<Mutex<CarTunnelReport>>,
@@ -259,6 +262,8 @@ pub enum CarTunnelMode {
     SingleLetter,
     /// Phase 1b：假导航序列（结构校验 + 序列状态机校验，见 Arrived 停订）。
     Sequence,
+    /// Phase 1c：真数据流（结构校验，见 NoRouteSet 停订，超时由外部收尾）。
+    Live,
 }
 
 /// 车机侧隧道观测报告。
@@ -449,10 +454,12 @@ impl CsmSession for CarCsmSession {
                     | rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION
                     | rgi_ids::ROUTE_GUIDANCE_UPDATE
             ) {
-                // 逐消息校验：1a 固定值 / 1b 结构性
+                // 逐消息校验：1a 固定值 / 1b·1c 结构性
                 let checks = match self.mode {
                     CarTunnelMode::SingleLetter => check_letter_message(id, &payload),
-                    CarTunnelMode::Sequence => check_letter_structure(id, &payload),
+                    CarTunnelMode::Sequence | CarTunnelMode::Live => {
+                        check_letter_structure(id, &payload)
+                    }
                 };
                 let stored = (id, payload.clone());
                 self.record(move |r| {
@@ -492,6 +499,20 @@ impl CsmSession for CarCsmSession {
                                 r.sequence_complete = true;
                                 r.checks.extend(seq_checks);
                             });
+                            handle.send(&Self::boxed_unknown(
+                                rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
+                                Vec::new(),
+                            ))?;
+                            self.record(|r| r.unsubscribed = true);
+                        }
+                    }
+                    CarTunnelMode::Live => {
+                        // 1c：真数据流。见 0x5201 state=NoRouteSet(0)（导航结束）
+                        // 才停订——真实车机语义；流的其他时刻持续收信。
+                        if id == rgi_ids::ROUTE_GUIDANCE_UPDATE
+                            && route_state(&payload) == Some(0 /* NoRouteSet */)
+                        {
+                            self.record(|r| r.sequence_complete = true);
                             handle.send(&Self::boxed_unknown(
                                 rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES,
                                 Vec::new(),
@@ -628,6 +649,102 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => std::future::pending::<()>().await,
     }
+}
+
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道，投递**真数据信件流**
+/// （Phase 1c：aahost 从 ch6 收 NavigationStatus → Trip→RGI 映射 → 信件）。
+///
+/// 与 [`run_script`] 的差异：信件来源是 mpsc 通道（aahost 同步线程经
+/// `blocking_send` 投喂）而非脚本数组——订阅前到达的信件缓存在通道里，
+/// 车机订阅（0x5200）生效后逐封投出（通道关闭后停止等待）。收到停订
+/// （0x5203，车侧 Live 模式在导航结束 state=NoRouteSet 时发出）或超时收尾。
+pub async fn run_live(
+    transmitter: &AirPlayTransmitterProxyRef,
+    mut letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
+    timeout: Duration,
+) -> Result<TunnelReport, TunnelError> {
+    let report = Arc::new(Mutex::new(TunnelReport::default()));
+    let phone_session = PhoneCsmSession::new(report.clone());
+
+    // 手机 = iAP2 链路服务端（server=true，对齐 catplay 无线/USB 手机角色）：
+    // 车机引擎（server=false）发起 DETECT/SYN，我方应答。
+    let (mut iap2, mut drain) =
+        AsyncClient::new(true, CsmRemote::airplay(), Box::new(phone_session));
+    let handle = iap2.handle();
+
+    let deadline = Instant::now() + timeout;
+    let mut letters_open = true; // 通道未关闭（aahost 线程在投喂）
+
+    let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
+        for m in letter.encode() {
+            let pkt: catplay_csm::decoder::CsmPacketBox =
+                CsmUnknownPacket(m.msg_id, m.payload).into();
+            handle.send(&pkt)?;
+        }
+        report.lock().unwrap().letters_sent += letter.maneuvers.len() + letter.lanes.len() + 1;
+        Ok(())
+    };
+
+    loop {
+        if report.lock().unwrap().unsubscribed {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(TunnelError::Timeout(timeout));
+        }
+        let subscribed = report.lock().unwrap().subscribed;
+        // 订阅前信件留在通道里（recv 分支禁用 = 天然缓存）
+
+        // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站
+        //    唤醒（catplay mpsc 缓存槽语义：take() 只吐 sleep() 预取的帧）、
+        //    订阅生效后的信件到达
+        let pending = tokio::select! {
+            cmd = transmitter.pop_command() => match cmd {
+                Some(p) => Some(p),
+                None => return Err(TunnelError::Closed),
+            },
+            _ = iap2.sleep() => None,
+            _ = drain.sleep() => None,
+            r = letters.recv(), if subscribed && letters_open => match r {
+                Some(letter) => {
+                    send_letter(&letter)?;
+                    None // 信件已处理，回到循环头继续 select
+                }
+                None => {
+                    // aahost 线程结束（通道关闭）：停止等信件，其余事件照常
+                    letters_open = false;
+                    None
+                }
+            },
+        };
+        if let Some(mut pending) = pending {
+            if let Command::IApSendMessage(c) = pending.command() {
+                iap2.read_frame_buf(c.data.as_ref());
+            }
+            // 对称于车机侧处理（catplay receiver 同款：恒 Ok）
+            pending.respond_ok();
+        }
+
+        // ② 引泵：链路事件 → 会话回调（识别/认证/信件）；出站帧入 drain
+        iap2.reconcile().await?;
+
+        // ③ 出站：drain → IApSendMessage 发回车机
+        while let Some(frame) = drain.take() {
+            let bytes: Vec<u8> = frame.frame.as_slice().to_vec();
+            transmitter.send_command_noresp(
+                &Command::IApSendMessage(CommandIApSendMessage {
+                    data: bytes.into(),
+                }),
+                CMD_SEND_TIMEOUT,
+            )?;
+        }
+    }
+
+    // 收尾：先放掉引擎（会话回调持有报告的共享引用），再读终态。
+    drop(iap2);
+    drop(drain);
+    let final_report = report.lock().unwrap().clone();
+    Ok(final_report)
 }
 
 // ─── 车侧信件语义校验（与 testcar 同款语义点，TLV 级断言） ─────────────────

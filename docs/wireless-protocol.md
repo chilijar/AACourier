@@ -258,3 +258,29 @@ H264 数据帧。三条应答缺一或帧类型错，管线停在 SETUP 后不�
 选路行点击（视频流 ffmpeg 解码 + vision 识图定坐标，或 CarUiGeometry 数学
 推定：routePanel(8,84)+header 44+row 52dp，行 0 中心 ≈(128,154)）→
 GPS 推进 → ch6 结构化 NAV 日志。
+
+### 8.6 1c 全链闭环（真数据上"车"，2026-12-04 收官）
+
+**courier-live-demo**（`crates/airplay/src/bin/courier_live_demo.rs`）：单进程
+三角色——labcar（车侧，Live 校验模式）+ aahost（AA 宿主，同步线程）+
+courier（AirPlay 手机角色）。全链：
+
+```
+amapilot 导航（GPS 真实路线：新业路掉头/飞虹路右转/1300m→370m/ETA）
+→ AA Trip（ch6 NavigationStatus 族）
+→ aahost 解码 → AaTripToRgi 映射（信件经 std→tokio mpsc 桥）
+→ AirPlay 会话 + iAP2 控制隧道（tunnel::run_live 泵）
+→ labcar 车侧 Live 校验（逐消息结构校验）
+```
+
+- **run_live 泵**：信件来源 = mpsc 通道（aahost 线程 blocking_send 投喂），
+  订阅前信件在通道缓存、订阅生效后逐封投出（select 的 recv 分支带
+  `if subscribed` 条件）；通道关闭后停止等信件防忙转
+- **CarTunnelMode::Live**：逐消息结构校验（同 Sequence 单条逻辑，无序列级
+  断言——真数据距离可因重算跳升）、见 0x5201 state=NoRouteSet 才停订
+  （真实车机语义）、超时由 demo 收尾
+- **AATAPFILE 收进 session.run**（实时点击轮询成为 session 的环境变量能力）
+- **componentId 对齐**：信件 component_id=0（对齐 1a/1b 形态与车侧校验器；
+  0x001E 是 Identify 组件 ID 的候选值，真车实证再定）
+- 实测结果：**收信 8 封全过校验**（`[0x5202, 0x5201×2, 0x5202, 0x5201×4]`，
+  机动推进右转→掉头、距离倒数 1300→370m、索引递增）

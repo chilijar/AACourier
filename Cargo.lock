@@ -37,6 +37,7 @@ dependencies = [
 name = "airplay"
 version = "0.1.0"
 dependencies = [
+ "aahost",
  "async-trait",
  "catplay_carplay",
  "catplay_csm",

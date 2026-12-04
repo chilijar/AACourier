@@ -16,6 +16,7 @@ catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
 
 iap2 = { path = "../iap2" }
 rgi = { path = "../rgi" }
+aahost = { path = "../aahost" }
 
 async-trait = "0.1"
 macaddr = "1"
@@ -38,3 +39,7 @@ path = "src/bin/labcar_demo.rs"
 [[bin]]
 name = "courier-air-demo"
 path = "src/bin/courier_air_demo.rs"
+
+[[bin]]
+name = "courier-live-demo"
+path = "src/bin/courier_live_demo.rs"

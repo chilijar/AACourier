@@ -401,6 +401,8 @@ pub struct AaHostSession {
     nav_snap: rgi::NavSnapshot,
     /// Trip→RGI 映射器（全局机动索引记账 + GUIDING 状态机）。
     trip_mapper: rgi::AaTripToRgi,
+    /// 信件出口（Live 模式：AirPlay 隧道投递方注入；None 时仅打印 hex）。
+    letter_sink: Option<std::sync::mpsc::Sender<rgi::Letter>>,
 }
 
 impl AaHostSession {
@@ -521,15 +523,21 @@ impl AaHostSession {
             report,
             av_sessions: Default::default(),
             nav_snap: Default::default(),
-            trip_mapper: rgi::AaTripToRgi::new(0x001E),
+            trip_mapper: rgi::AaTripToRgi::new(0),
+            letter_sink: None,
         })
     }
 
     /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
     ///
     /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
+    /// 注入信件出口（Live 模式：每封映射产出的信件经此送 AirPlay 隧道投递方）。
+    pub fn set_letter_sink(&mut self, sink: std::sync::mpsc::Sender<rgi::Letter>) {
+        self.letter_sink = Some(sink);
+    }
+
     /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
-    /// AirPlay 隧道投递接线为下一步——信件字节形态与 1b 假导航回放完全同构）。
+    /// 注入 letter_sink 时同时投递——AirPlay 隧道的 live 投喂通路）。
     fn flush_nav_snapshot(&mut self) {
         let letter = self.trip_mapper.letters_for(&self.nav_snap);
         let encoded = letter.encode();
@@ -542,6 +550,10 @@ impl AaHostSession {
                     e.payload.len(),
                     e.payload.iter().map(|b| format!("{b:02x}")).collect::<String>()
                 );
+            }
+            if let Some(sink) = &self.letter_sink {
+                // 接收端关闭（隧道收尾）时忽略——会话照常收数据
+                let _ = sink.send(letter);
             }
         }
     }
@@ -591,10 +603,31 @@ impl AaHostSession {
     pub fn run(&mut self, duration: Duration) -> SessionReport {
         let deadline = Instant::now() + duration;
         let mut last_sensor = Instant::now() - Duration::from_secs(8);
+        // AATAPFILE：会话期间轮询该文件（每行 "x,y" 触发一次 send_tap）——
+        // 宿主输入注入的实时通道（车机屏点击，视频流 800x480 坐标系）
+        let tapfile = std::env::var("AATAPFILE").ok();
+        let mut tap_content = String::new();
         self.ssl.get_ref().stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
         loop {
             if Instant::now() > deadline {
                 break;
+            }
+            // ⓪ 实时点击：AATAPFILE 有新行即注入
+            if let Some(tf) = tapfile.as_ref() {
+                if let Ok(content) = std::fs::read_to_string(tf) {
+                    if content != tap_content {
+                        tap_content = content.clone();
+                        let _ = std::fs::write(tf, "");
+                        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                            if let Some((x, y)) = line.trim().split_once(',') {
+                                if let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse()) {
+                                    let _ = self.send_tap(x, y);
+                                    eprintln!("[aahost] TAPFILE ({x},{y}) 已注入");
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // ⓪ 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
             // 停发会让 AA 回落保守态（launcher 不渲染）
