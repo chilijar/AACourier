@@ -42,6 +42,15 @@ pub mod control_msg {
     pub const BYEBYE_RESPONSE: u16 = 16;
 }
 
+/// AV 通道消息 ID（0x8000 族，aasdk MediaMessageId）。
+pub mod av_msg {
+    pub const SETUP_REQUEST: u16 = 0x8000;
+    pub const START_INDICATION: u16 = 0x8001;
+    pub const STOP_INDICATION: u16 = 0x8002;
+    pub const CONFIG: u16 = 0x8003;
+    pub const ACK: u16 = 0x8004;
+}
+
 /// 会话错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -121,6 +130,10 @@ enum OutMode {
     Handshake,
     /// 应用期：ENCRYPTED 帧（无前缀）。
     AppEncrypted(ChannelId),
+    /// 应用期 + CONTROL 位（0x0f = ENCRYPTED|CONTROL|BULK）——
+    /// 非零通道上的控制帧（ChannelOpenResponse 等）需要此标志，
+    /// 否则 Android 不识别为通道控制帧（aa-proxy-rs 实证注释）
+    AppEncryptedControl(ChannelId),
 }
 
 impl TunnelIo {
@@ -212,6 +225,9 @@ impl TunnelIo {
                 (CHANNEL_CONTROL, 0, p)
             }
             OutMode::AppEncrypted(ch) => (ch, wire::flags::ENCRYPTED, data),
+            OutMode::AppEncryptedControl(ch) => {
+                (ch, wire::flags::ENCRYPTED | wire::flags::CONTROL, data)
+            }
         };
         if payload.len() > MAX_FRAME_PAYLOAD {
             return Err(SessionError::Protocol("TLS 产出超单帧上限（v1 未分片）"));
@@ -477,6 +493,24 @@ impl AaHostSession {
         Ok(())
     }
 
+    /// 发一条加密控制帧（非零通道需 CONTROL 位 0x0f）。
+    fn send_encrypted_control(&mut self, channel: ChannelId, msg_type: u16, body: &[u8]) -> Result<(), SessionError> {
+        let mut msg = Vec::with_capacity(2 + body.len());
+        msg.extend_from_slice(&msg_type.to_be_bytes());
+        msg.extend_from_slice(body);
+        self.ssl.get_mut().out_mode = OutMode::AppEncryptedControl(channel);
+        self.ssl.write_all(&msg)?;
+        self.ssl.get_mut().flush_tls_out()?;
+        self.report.log.push(LogEntry {
+            dir: Direction::Tx,
+            channel,
+            msg_type,
+            size: body.len(),
+            encrypted: true,
+        });
+        Ok(())
+    }
+
     /// 发一条 PLAIN 控制消息。
     fn send_plain_control(&mut self, msg_type: u16, body: &[u8]) -> Result<(), SessionError> {
         let msg = wire::build_control_message(msg_type, body);
@@ -544,8 +578,12 @@ impl AaHostSession {
                     status: proto::MessageStatus::Success as i32,
                     ..Default::default()
                 };
-                self.send_encrypted(
-                    CHANNEL_CONTROL,
+                // 应答发在目标通道上 + CONTROL 标志（0x0f）——
+                // 非零通道的控制帧需要 CONTROL 位，否则 Android 不识别
+                // （aa-proxy-rs 实证："Without CONTROL, Android may not treat
+                //   our CHANNEL_OPEN_RESPONSE as a channel-control frame"）
+                self.send_encrypted_control(
+                    channel,
                     control_msg::CHANNEL_OPEN_RESPONSE,
                     &proto::channel_open_response_bytes(&resp)?,
                 )?;
@@ -593,10 +631,27 @@ impl AaHostSession {
                     &proto::nav_focus_notification_bytes(&resp)?,
                 )?;
             }
+            // AV 通道 setup 请求（ch2 视频 / ch4 媒体音频 / ch5 导航语音）
+            (2..=5, av_msg::SETUP_REQUEST) => {
+                // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`
+                // field1(session_type)=2, field2(max_unacked)=2, field3=0
+                let config = vec![0x08, 0x02, 0x10, 0x02, 0x18, 0x00];
+                self.send_encrypted_control(channel, av_msg::CONFIG, &config)?;
+            }
+            // 传感器通道 Start indication（ch1）
+            (1, av_msg::START_INDICATION) => {
+                // 回 SensorStartResponse（DHU 不显式回——v1 先记不发）
+            }
             _ => {
                 // 导航通道数据（InstrumentCluster* / 未知新消息）：v1 记录
                 if self.report.channels_opened.contains(&channel) {
                     self.report.nav_data_messages += 1;
+                    // 通道 6 = NavigationStatus（Trip 数据）——详细记录
+                    if channel == 6 {
+                        eprintln!("[aahost] NAV ch6 type=0x{:04X} {}B: {}",
+                            msg_type, body.len(),
+                            body.iter().map(|b| format!("{b:02x}")).collect::<String>().chars().take(80).collect::<String>());
+                    }
                 }
             }
         }
