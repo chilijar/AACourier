@@ -14,6 +14,7 @@ airplay = { path = "../airplay" }
 aahost = { path = "../aahost" }
 rgi = { path = "../rgi" }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
+catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
 
 jni = "0.21"
 log = "0.4"

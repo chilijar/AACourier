@@ -41,8 +41,11 @@ public class MainActivity extends Activity {
     private native String startBridge(String aaAddr, String carAddr, String storagePath, int runSecs);
     private native String bridgeStatus();
     private native void stopBridge();
+    /// mDNS 扫描（须工作线程调用）——返回 名字@ip:port 分号列表 / 空串 / ERR:…
+    private native String scanCars(String iface, int timeoutMs);
 
     private TextView statusView;
+    private EditText carAddrField;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean running = false;
     private final Runnable poller = new Runnable() {
@@ -81,10 +84,34 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         final EditText carAddr = new EditText(this);
+        carAddrField = carAddr;
         carAddr.setHint("车机 AirPlay 地址（如 192.168.1.20:7000）");
         carAddr.setInputType(InputType.TYPE_CLASS_TEXT);
         carAddr.setSingleLine();
         root.addView(carAddr);
+
+        // W2-lite：车机 WiFi 自动入网（SSID/PSK 配一次——真车凭据通常固定；
+        // BLE 协商 0x5703 全自动形态见 docs/wireless-protocol.md W1 待办）
+        final EditText ssid = new EditText(this);
+        ssid.setHint("车机 WiFi SSID（可选——配置后进范围自动连）");
+        ssid.setSingleLine();
+        root.addView(ssid);
+        final EditText psk = new EditText(this);
+        psk.setHint("车机 WiFi 密码");
+        psk.setSingleLine();
+        psk.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        root.addView(psk);
+        Button suggestWifi = new Button(this);
+        suggestWifi.setText("申请自动入网（一次授权后进范围自动连）");
+        suggestWifi.setOnClickListener(v -> suggestWifi(ssid.getText().toString().trim(),
+                psk.getText().toString()));
+        root.addView(suggestWifi);
+
+        Button scan = new Button(this);
+        scan.setText("扫描车机（mDNS 自动发现——连上车 WiFi 后用）");
+        scan.setOnClickListener(v -> scanCars());
+        root.addView(scan);
 
         Button openAa = new Button(this);
         openAa.setText("① 一键启动 AA head unit server（自动点菜单）");
@@ -105,6 +132,12 @@ public class MainActivity extends Activity {
             }
             if (!probeAaServer()) {
                 statusView.setText("AA server 未启动——先点「①」（一次性开通无障碍授权后全自动）");
+                return;
+            }
+            // 地址为空 → 先自动扫一轮 mDNS（发现即填入再启动）
+            if (car.isEmpty() || !car.contains(":")) {
+                statusView.setText("车机地址为空——自动 mDNS 扫描…");
+                scanCars();
                 return;
             }
             String storage = getFilesDir().getAbsolutePath() + "/homekit.bin";
@@ -198,6 +231,84 @@ public class MainActivity extends Activity {
         ComponentName cn = new ComponentName(ctx, AaAutoService.class);
         return enabled != null && (enabled.contains(cn.flattenToString())
                 || enabled.contains(cn.flattenToShortString()));
+    }
+
+    /// mDNS 扫描：持组播锁 → 工作线程调 Rust scanCars（wlan0，5s）→
+    /// 单结果直填地址；多结果列状态（暂手选）；ERR 回退手填。
+    private void scanCars() {
+        statusView.setText("mDNS 扫描中（wlan0，5 秒）…");
+        new Thread(() -> {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                    getApplicationContext().getSystemService(WIFI_SERVICE);
+            android.net.wifi.WifiManager.MulticastLock lock = null;
+            try {
+                if (wm != null) {
+                    lock = wm.createMulticastLock("aacourier-mdns");
+                    lock.acquire();
+                }
+                final String out = scanCars("wlan0", 5000);
+                runOnUiThread(() -> {
+                    if (out == null || out.isEmpty()) {
+                        statusView.setText("未发现车机（确认已连上车 WiFi；或手填 ip:7000）");
+                    } else if (out.startsWith("ERR:")) {
+                        statusView.setText("扫描失败 " + out + "（回退手填 ip:7000）");
+                    } else {
+                        String[] cars = out.split(";");
+                        if (cars.length == 1) {
+                            String addr = cars[0].substring(cars[0].indexOf('@') + 1);
+                            carAddrField.setText(addr);
+                            statusView.setText("发现车机: " + cars[0] + "（已填入）");
+                        } else {
+                            statusView.setText("发现多台: " + out.replace(";", "\n  ")
+                                    + "（填入第一台，其余手选）");
+                            String addr = cars[0].substring(cars[0].indexOf('@') + 1);
+                            carAddrField.setText(addr);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> statusView.setText("扫描异常: " + t));
+            } finally {
+                if (lock != null) {
+                    lock.release();
+                }
+            }
+        }).start();
+    }
+
+    /// WifiNetworkSuggestion（API 29+）：SSID/PSK 建议给系统——用户一次
+    /// 授权后，进车机 WiFi 范围系统自动连（无需每次手动入网设置）。
+    private void suggestWifi(String ssid, String psk) {
+        if (ssid.isEmpty()) {
+            statusView.setText("先填车机 WiFi SSID（不知道就看车机 WiFi 设置页）");
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            statusView.setText("系统版本低于 Android 10——不支持建议式入网，请手动连车 WiFi");
+            return;
+        }
+        try {
+            android.net.wifi.WifiNetworkSuggestion.Builder b =
+                    new android.net.wifi.WifiNetworkSuggestion.Builder()
+                            .setSsid(ssid);
+            if (!psk.isEmpty()) {
+                b.setWpa2Passphrase(psk);
+            }
+            java.util.List<android.net.wifi.WifiNetworkSuggestion> list =
+                    java.util.Collections.singletonList(b.build());
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                    getApplicationContext().getSystemService(WIFI_SERVICE);
+            int res = wm.addNetworkSuggestions(list);
+            if (res == android.net.wifi.WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+                statusView.setText("已提交入网建议 ✓——留意系统通知/弹窗点一次允许（此后进范围自动连，"
+                        + "车机 WiFi 通常 SSID/PSK 固定）");
+            } else {
+                statusView.setText("入网建议提交失败: " + res
+                        + "（重试或手动连车 WiFi——系统设置里本 App 的建议可管理）");
+            }
+        } catch (Throwable t) {
+            statusView.setText("入网建议异常: " + t + "（回退手动连车 WiFi）");
+        }
     }
 
     @Override

@@ -143,6 +143,39 @@ pub extern "C" fn Java_com_aacourier_app_MainActivity_bridgeStatus(
     to_jstring(&mut env, &s)
 }
 
+/// mDNS 扫描车机（`_airplay._tcp`——`airplay::discover`；Kotlin 须从
+/// 工作线程调用：本调用内起一次性 runtime 阻塞等待）。
+///
+/// 返回 `名字@ip:port` 分号分隔列表（仅可投屏端点）；空串 = 无发现；
+/// `ERR:` 前缀 = 扫描失败（组播受限等——回退手填 IP）。
+#[no_mangle]
+pub extern "C" fn Java_com_aacourier_app_MainActivity_scanCars(
+    mut env: JNIEnv,
+    _class: JClass,
+    jiface: JString,
+    timeout_ms: jint,
+) -> jstring {
+    let iface: String = env.get_string(&jiface).map(|s| s.into()).unwrap_or_else(|_| "wlan0".into());
+    let timeout = Duration::from_millis(timeout_ms.clamp(500, 15000) as u64);
+    alog(&format!("mDNS 扫描 _airplay._tcp（iface {iface}，{timeout:?}）"));
+    let out = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => match rt.block_on(airplay::discover::scan_airplay(&iface, timeout)) {
+            Ok(cars) => cars
+                .iter()
+                .filter(|c| c.features.contains(catplay_carplay::common::AirPlayFeature::SCREEN))
+                .map(|c| format!("{}@{}", c.instance, c.addr))
+                .collect::<Vec<_>>()
+                .join(";"),
+            Err(e) => format!("ERR: {e:?}"),
+        },
+        Err(e) => format!("ERR: runtime: {e:?}"),
+    };
+    to_jstring(&mut env, &out)
+}
+
 /// 停止桥（置旗——AA 会话按 run_secs 自然收尾后桥退出；提前终止走
 /// Activity 退出杀进程）。
 #[no_mangle]

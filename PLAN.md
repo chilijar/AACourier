@@ -130,6 +130,11 @@
 - CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）+ **L2 视频回放**
   （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）+ L2 音频回放
   （`audio_replay`）+ L2 输入回放（`input_replay`）
+- [x] **W2-lite 自动入网 + mDNS 发现（2026-12-05）**：SSID/PSK 配一次
+        （WifiNetworkSuggestion 一次授权——进范围自动连）+ scanCars JNI
+        （mDNS 发现直填地址、空地址自动扫）。W1 BLE 协商（0x5703 全零
+        配置）仍待——iAP2/BLE 传输层是主要缺口（协议侧 0x5702/0x5703
+        已在 iap2::wifi）
 - [x] **APK 交付（2026-12-05）**：`android/`（JNI cdylib + 单 Activity，
   `build-apk.sh` 一键）——手机直装连真车（v2 手动 IP 形态）。aahost 连
   本机 AA App，AirPlay 连车机，配对落盘。模拟器冒烟到 UDP 回程被
