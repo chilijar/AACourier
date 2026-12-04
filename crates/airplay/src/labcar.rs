@@ -64,10 +64,31 @@ pub struct CarReport {
     pub info_served: bool,
     /// RECORD 已到达（会话正式开始）。
     pub recorded: bool,
-    /// 手机请求建立屏幕流的次数（W3 不建流，仅记录探测）。
+    /// 手机请求建立屏幕流的次数（W3 记录探测；Phase 2 起真实收流）。
     pub screen_opened: usize,
+    /// 屏幕流统计（Phase 2：LabScreenSink 写入，测试断言用）。
+    pub screen: ScreenStats,
     /// 手机请求建立 iAP2 隧道（W4 挂钩点；rx 的 wireless=true 下每次初始 SETUP 触发）。
     pub iap2_opened: bool,
+}
+
+/// 车机侧屏幕流观测（LabScreenSink 逐帧写入，测试断言用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenStats {
+    /// 收到的编码器配置次数（push_avcc_config）。
+    pub configs: usize,
+    /// SPS/PPS 字节数（最近一次配置）。
+    pub config_size: Option<usize>,
+    /// 配置声明的宽高（最近一次）。
+    pub config_wh: Option<(u32, u32)>,
+    /// 收到的帧数。
+    pub frames: usize,
+    /// 其中关键帧数。
+    pub keyframes: usize,
+    /// 帧数据总字节数。
+    pub bytes: usize,
+    /// 结构违规数（配置/帧不以 Annex-B 起始码开头）。
+    pub annexb_errors: usize,
 }
 
 /// 车机身份（注入 `/info` 应答，用于端到端内容断言）。
@@ -261,7 +282,8 @@ impl AirPlayReceiverSink for LabSink {
 
     async fn open_screen(&mut self, _latency: Duration) -> RtspResult<catplay_carplay::screen::rx::ScreenReceiverSinkBox> {
         self.report.lock().unwrap().screen_opened += 1;
-        Err(RtspError::NotSupported)
+        // Phase 2：真实收流——观测 sink（配置/帧统计 + Annex-B 结构校验）
+        Ok(Box::new(LabScreenSink { report: self.report.clone() }))
     }
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
@@ -282,3 +304,44 @@ impl EventSleeper for LabSink {}
 impl EventReconciler for LabSink {
     type Error = RtspError;
 }
+
+/// 车机侧屏幕流观测 sink（Phase 2：LabSink::open_screen 返回）。
+///
+/// catplay ScreenReceiverSession 解密/解包后逐帧回调本 sink——统计 + Annex-B
+/// 结构校验（配置与帧都应以起始码开头）。真车对应物是车机的屏幕渲染管线。
+struct LabScreenSink {
+    report: Arc<Mutex<CarReport>>,
+}
+
+#[async_trait]
+impl catplay_carplay::screen::rx::ScreenReceiverSink for LabScreenSink {
+    async fn init(&mut self) -> RtspResult<()> {
+        Ok(())
+    }
+
+    async fn set_avcc_config(&mut self, config: catplay_carplay::video::AvccConfigExtended) -> RtspResult<()> {
+        let mut r = self.report.lock().unwrap();
+        r.screen.configs += 1;
+        r.screen.config_size = Some(config.avcc.sps_pps.len());
+        r.screen.config_wh = Some((config.width, config.height));
+        if !aahost::video_pipeline::starts_with_start_code(&config.avcc.sps_pps) {
+            r.screen.annexb_errors += 1;
+        }
+        Ok(())
+    }
+
+    async fn process_frame(&mut self, frame: catplay_carplay::video::EncodedVideoFrame) -> RtspResult<()> {
+        let mut r = self.report.lock().unwrap();
+        r.screen.frames += 1;
+        r.screen.bytes += frame.data.len();
+        if frame.is_keyframe == Some(true) {
+            r.screen.keyframes += 1;
+        }
+        if !aahost::video_pipeline::starts_with_start_code(&frame.data) {
+            r.screen.annexb_errors += 1;
+        }
+        Ok(())
+    }
+}
+
+impl AsyncShutdown for LabScreenSink {}

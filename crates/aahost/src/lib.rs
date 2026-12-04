@@ -33,6 +33,7 @@
 pub mod nav_pipeline;
 pub mod proto;
 pub mod session;
+pub mod video_pipeline;
 pub mod wire;
 
 pub use session::{AaHostSession, SessionReport};

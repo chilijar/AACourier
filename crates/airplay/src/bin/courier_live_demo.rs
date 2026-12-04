@@ -26,19 +26,21 @@ use aahost::session::AaHostSession;
 #[tokio::main]
 async fn main() {
     // 参数：[--car <ip:port|auto>] [aa-addr] [run-secs]
-    let mut args = std::env::args().skip(1);
-    let (car_addr, mut rest) = match args.next().as_deref() {
-        Some("--car") => {
-            let addr = args
-                .next()
-                .unwrap_or_else(|| panic!("--car 需要车机地址 ip:port（AirPlay RTSP，通常 :7000）或 auto（mDNS 发现）"));
-            (Some(addr), args)
-        }
-        _ => (None, args),
+    // 注意：无 --car 时首个位置参数须原样保留给 aa-addr——peekable 预看形态
+    // （match scrutinee 会消耗元素，_ 分支拿不回）
+    let mut args = std::env::args().skip(1).peekable();
+    let car_addr = if args.peek().is_some_and(|a| a == "--car") {
+        args.next(); // 消耗 --car 本身
+        Some(
+            args.next().unwrap_or_else(|| {
+                panic!("--car 需要车机地址 ip:port（AirPlay RTSP，通常 :7000）或 auto（mDNS 发现）")
+            }),
+        )
+    } else {
+        None
     };
-    let _ = &mut rest;
-    let aa_addr = rest.next().unwrap_or_else(|| "127.0.0.1:5278".into());
-    let run_secs: u64 = rest
+    let aa_addr = args.next().unwrap_or_else(|| "127.0.0.1:5278".into());
+    let run_secs: u64 = args
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
@@ -72,6 +74,27 @@ async fn main() {
             }
         }
     });
+    // Phase 2：视频桥（ch2 → VideoEvent → AirPlay 屏幕流；AAVIDEO=0 关闭）
+    let video_on = std::env::var("AAVIDEO").map_or(true, |v| v != "0");
+    let (tokio_video_tx, tokio_video_rx) =
+        tokio::sync::mpsc::channel::<aahost::video_pipeline::VideoEvent>(64);
+    let video_feed = if video_on {
+        let (std_vtx, std_vrx) =
+            std::sync::mpsc::channel::<aahost::video_pipeline::VideoEvent>();
+        let tx = tokio_video_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = std_vrx.recv() {
+                if tx.blocking_send(ev).is_err() {
+                    break; // 屏幕流收尾
+                }
+            }
+        });
+        Some(std_vtx)
+    } else {
+        println!("[live] AAVIDEO=0：视频转发关闭（仅信件）");
+        None
+    };
+
     let aa_addr2 = aa_addr.clone();
     std::thread::spawn(move || {
         let mut session =
@@ -84,6 +107,9 @@ async fn main() {
             };
         eprintln!("[live] aahost 已连接（版本交换 + TLS + AUTH_COMPLETE）");
         session.set_letter_sink(std_tx);
+        if let Some(vtx) = video_feed {
+            session.set_video_sink(vtx);
+        }
         let report = session.run(Duration::from_secs(run_secs + 10));
         eprintln!(
             "[live] aahost 会话结束：ch6 信件 {} 条，NAV 快照拍 {} 次",
@@ -128,17 +154,46 @@ async fn main() {
     let summary = client::summarize(&session);
     println!("[live] AirPlay 会话建立：{summary:?}");
 
-    println!("[live] 起 iAP2 控制隧道（live 真数据流，{}s 收尾）…", run_secs);
+    println!(
+        "[live] 起合并泵（iAP2 信件隧道{}，{}s 收尾）…",
+        if video_on { " + 屏幕视频流" } else { "" },
+        run_secs
+    );
     // 超时（TunnelError::Timeout）是正常收尾形态（真导航不会自然停订）；
     // 车侧 NoRouteSet 停订（导航结束）则是优雅收尾——两者都取手机侧报告判定。
-    let tunnel_report = match tunnel::run_live(&session, tokio_rx, Duration::from_secs(run_secs)).await {
-        Ok(r) => r,
-        Err(e) => {
-            // 真车形态下超时是预期收尾（隧道报告从会话回调的共享状态取）
-            println!("[live] 隧道收尾: {e:?}");
-            tunnel::TunnelReport::default()
-        }
-    };
+    // aahost 会话结束（信件+视频源尽）时经终末冲刷窗口正常收尾。
+    let video_input = video_on.then(|| {
+        (
+            tokio_video_rx,
+            airplay::video::VideoRelayConfig::default(),
+        )
+    });
+    // 主线程不再持有发送端——源尽早退（终末冲刷）依赖通道两侧都只由
+    // 投喂方持有（aahost 结束即关）
+    drop(tokio_video_tx);
+    let (tunnel_report, video_report, exited_ok) =
+        match tunnel::run_full(&session, tokio_rx, video_input, Duration::from_secs(run_secs)).await {
+            Ok((t, v)) => (t, v, true),
+            Err(e) => {
+                // 真车形态下超时是预期收尾（报告不可得——车侧统计才是权威判据）
+                println!("[live] 隧道收尾: {e:?}");
+                (tunnel::TunnelReport::default(), airplay::video::VideoReport::default(), false)
+            }
+        };
+    // 手机侧计数仅在正常收尾（Ok）形态下可得；超时/停订收尾看车侧屏幕统计
+    if video_on && exited_ok {
+        println!(
+            "[live] 视频转发：{} 帧（关键帧 {}，{}B）{}",
+            video_report.frames_pushed,
+            video_report.keyframes_pushed,
+            video_report.bytes_pushed,
+            if video_report.frames_skipped > 0 {
+                format!("，丢帧 {}", video_report.frames_skipped)
+            } else {
+                String::new()
+            }
+        );
+    }
     drop(session);
 
     // ④ 报告：实验室看车侧校验（labcar 的逐消息/容量断言）；真车看手机侧
@@ -146,6 +201,15 @@ async fn main() {
     //    由人眼判读，runbook 见 docs/real-car.md）
     tokio::time::sleep(Duration::from_millis(300)).await;
     if let Some(c) = car.as_mut() {
+        // Phase 2：车侧屏幕流统计（视频转发的权威判据——手机侧报告在
+        // Timeout 收尾形态下不可得）
+        if video_on {
+            let s = &c.report().screen;
+            println!(
+                "\n[live] ===== 车侧屏幕流 ===== {} 帧（关键帧 {}，{}B，结构违规 {}）配置 {:?}",
+                s.frames, s.keyframes, s.bytes, s.annexb_errors, s.config_wh
+            );
+        }
         let tunnel_car = c.tunnel_report();
         println!("\n[live] ===== 车侧隧道报告 ===== {tunnel_car:#?}");
         let ok = tunnel_car.identified

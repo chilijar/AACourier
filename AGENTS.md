@@ -70,6 +70,10 @@ crates/
 - **AV 通道消息**（0x8000 族）：SetupRequest(0x8000)、StartIndication(0x8001)、
   StopIndication(0x8002)、Config(0x8003)、ACK(0x8004)。Config 应答 DHU 实测
   形态 `80 03 08 02 10 02 18 00`。
+- **ch2 视频 DATA 体**（剥 2B msg_id 后）= `[8B 呈现时戳 µs BE][Annex-B 一帧]`
+  （aa-proxy overlay.rs 全消息坐标 [2..10]/[10..] 减 2；时戳=模拟器 uptime
+  实证）——剥 4B 会让杂讯杀 catplay 屏幕流，剥 10B 会让 keyframe 判定恒
+  false（起始码被吃）。CODEC_CONFIG(0x0001) 体 = 纯 Annex-B SPS/PPS。
 - aahost 当前 SDR 为 **DHU 重放模式**（fixtures/dhu-sdr.bin，623B gdb 实抓），
   自构造 SDR 是待办。
 - 手机服务器失败会话后**楔死**——重连前必须 force-stop AA App 重开 head

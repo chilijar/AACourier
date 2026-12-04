@@ -337,3 +337,59 @@ amapilot 导航（GPS 真实路线：新业路掉头/飞虹路右转/1300m→370
   加密/打包由 catplay screen_tx 内部处理
 - 待解项：pts 对齐（AA 帧号 → media_clock）、VideoConfig 声明时机、
   车机 /info 的 displays 分辨率协商（AA 800x480 vs 车机显示声明）
+
+### 8.10 Phase 2 视频转发：lab 闭环与合并泵（2026-12-04）
+
+**通路**（零转码——AA 的 H264 Annex-B 就是 CarPlay 屏幕流的原生输入）：
+
+```text
+aahost ch2 ──CODEC_CONFIG(0x0001)──→ VideoPump.push_avcc_config(sps_pps 原样)
+          ──DATA(0x0000)[8B 时戳µs]──→ VideoPump.push_frame(Annex-B, pts=now+latency)
+                                       ↓ catplay setup_screen → screen_tx 加密/打包
+                                       ↓ RTSP
+                                    车机 open_screen → ScreenReceiverSession → 屏幕
+```
+
+- **`aahost::video_pipeline`**：ch2 → `VideoEvent`（Config/Frame）纯管道
+  （会话 live 投喂与 fixture 回放共用，与 nav_pipeline 同构）。keyframe 判定
+  = Annex-B NAL type 5（IDR）扫描。
+- **`airplay::video`**：`VideoPump`（转发核心，可嵌入任意泵）+ `run_video`
+  （独立泵）。catplay 约束实证：**先 `push_avcc_config` 后帧**（NotConfigured
+  拒收）、**首帧须 IDR**（needs_keyframe）、`AvccConfig.sps_pps` 直接吃
+  Annex-B 原始字节（catplay 自测试同形态）、`pts` 是绝对 Instant（AA 帧号 →
+  media_clock 对齐是 v2 待办）。
+- **labcar 屏幕收流**：`open_screen` 从 NotSupported 占位换真实
+  `LabScreenSink`（配置/帧统计 + Annex-B 结构校验）——车侧断言有了观测面。
+- **合并泵 `run_full`**（真车形态）：iAP2 信件 + 屏幕视频**同一 AirPlay 会话**
+  ——`pop_command` 由隧道泵独占，视频事件并入 select（`run_live` 变薄包装，
+  行为兼容）。
+
+**终末冲刷窗口（教训，与 §泵死等同族的第三课）**：源尽即 break 会**丢信件**——
+burst 期间事件流（信件/视频 recv 恒 ready）挤压 select，车机 ACK 滞留命令
+队列、drain 预取不足、**链路流控窗口不推进**（引擎余帧发不出去）；实验实证：
+禁用早退 → 信件全到，启用早退 → 信件零到。修法：源尽后进入 300ms 冲刷窗口
+（事件分支全禁用，命令/预取/引泵全速跑），期满静默收尾。
+
+**测试三级**：video_pipeline 单测（3）→ `video_replay`（视频单流端到端，
+24 帧 fixture）→ `full_replay`（双流同一会话：iAP2 Live 校验 + 屏幕统计
+同时命中）。fixture：`aahost/fixtures/video-replay.bin`（2026-12-04 真机
+launcher 屏捕获，SPS/PPS + IDR + 23 delta，4.6KB）。
+
+**demo**：courier-live-demo 合并形态（信件+视频双流，`AAVIDEO=0` 关视频）。
+
+**DATA 体格式定谳（两次踩坑后的结论，2026-12-04/05 真机实证）**：
+`DATA body`（剥 2B msg_id 后）= **`[8B 呈现时戳 µs BE][Annex-B 一帧]`**。
+- 依据一：aa-proxy overlay.rs 的 `frame_data[2..10]`（时戳）/[10..]（AU）是
+  **全消息坐标**（含 2B msg_id）——换算到 body 即减 2；
+- 依据二：时戳值 `0x00000002b0b5665d` ≈ 11516s 与模拟器 uptime 吻合；
+- 坑 1（4B 剥离）：每帧 4B 杂讯进 catplay 屏幕编解码器 → NAL 解析失败 →
+  流被关（`Video(Send(Closed))`）；
+- 坑 2（10B 剥离，误把 aa-proxy 全消息坐标当 body 坐标）：吃掉起始码前
+  2B → keyframe 扫描永远找不到首个 start code → **全帧 needs_keyframe 拒**
+  （探针实证 530 帧全 kf=false）。
+
+**live 级验证（模拟器 AA 17.8 真数据，2026-12-05）**：合并形态 25s 跑，
+emulator launcher 屏 H264 流 **532/532 帧到达 labcar**（1 IDR、644KB、
+Annex-B 结构违规 0、配置 800x480、iAP2 隧道同时 identified+subscribed）。
+PTS 对齐：v1 = 到达时刻 + latency；AA 时戳（µs 单调）已在 VideoEvent 里
+携带，v2 做 media_clock 锚定。

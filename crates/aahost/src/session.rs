@@ -404,6 +404,8 @@ pub struct AaHostSession {
     nav_flush_letter: Option<rgi::Letter>,
     /// 信件出口（Live 模式：AirPlay 隧道投递方注入；None 时仅打印 hex）。
     letter_sink: Option<std::sync::mpsc::Sender<rgi::Letter>>,
+    /// 视频事件出口（Phase 2：AirPlay 屏幕流转发方注入；None 时仅 AADUMP 落盘）。
+    video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
 }
 
 impl AaHostSession {
@@ -526,6 +528,7 @@ impl AaHostSession {
             nav_pipeline: Default::default(),
             nav_flush_letter: None,
             letter_sink: None,
+            video_sink: None,
         })
     }
 
@@ -535,6 +538,11 @@ impl AaHostSession {
     /// 注入信件出口（Live 模式：每封映射产出的信件经此送 AirPlay 隧道投递方）。
     pub fn set_letter_sink(&mut self, sink: std::sync::mpsc::Sender<rgi::Letter>) {
         self.letter_sink = Some(sink);
+    }
+
+    /// 注入视频事件出口（Phase 2：ch2 编码配置/帧经此送 AirPlay 屏幕流转发方）。
+    pub fn set_video_sink(&mut self, sink: std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>) {
+        self.video_sink = Some(sink);
     }
 
     /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
@@ -962,6 +970,13 @@ impl AaHostSession {
             // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）
             (2..=5, av_msg::CODEC_CONFIG) => {
                 if channel == 2 {
+                    // Phase 2：视频事件出口（编码配置 → AirPlay 屏幕流转发方）
+                    if let (Some(ev), Some(sink)) = (
+                        crate::video_pipeline::on_av_message(channel, msg_type, body),
+                        self.video_sink.as_ref(),
+                    ) {
+                        let _ = sink.send(ev);
+                    }
                     if let Some(path) = std::env::var("AADUMP").ok() {
                         use std::io::Write;
                         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -972,12 +987,12 @@ impl AaHostSession {
             }
             // AV 数据消息：累计 ACK（流控必需——缺 ACK 手机 2s 丢帧并拆会话）
             (2..=5, av_msg::DATA) => {
-                // AADUMP：视频流落盘（Annex-B 原样，跳过 body 头部的前 4B 帧号/时戳）
-                if channel == 2 && body.len() > 4 {
+                // AADUMP：视频流落盘（Annex-B 原样，跳过 DATA 头 8B 时戳）
+                if channel == 2 && body.len() > 8 {
                     if let Some(path) = std::env::var("AADUMP").ok() {
                         use std::io::Write;
                         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                            let _ = f.write_all(&body[4..]);
+                            let _ = f.write_all(&body[8..]);
                         }
                     }
                 }
@@ -989,6 +1004,13 @@ impl AaHostSession {
                     b.push(0x10);
                     push_varint(&mut b, *ack as u64);
                     self.send_encrypted(channel, av_msg::ACK, &b)?;
+                }
+                // Phase 2：视频事件出口（帧 → AirPlay 屏幕流转发方；仅 ch2）
+                if let (Some(ev), Some(sink)) = (
+                    crate::video_pipeline::on_av_message(channel, msg_type, body),
+                    self.video_sink.as_ref(),
+                ) {
+                    let _ = sink.send(ev);
                 }
             }
             // ch2 视频焦点请求：手机请求投屏焦点（mode=1 PROJECTED）

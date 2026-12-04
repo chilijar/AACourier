@@ -109,10 +109,18 @@
 
 - **aa-host 上手机**：AA 宿主实现（OpenAuto 系参照）连 127.0.0.1:5277；渲染 AA 启动器/模板 UI
 - **主屏视频**：先做"HUD-only 简卡模式"（主屏投一张极简卡片"导航中·剩余 xx"，工程量极小价值已成立）→ 后做完整 AA UI 投屏（采集 → 一次编码 → Courier 视频流）
+  - [x] **AA→CarPlay 视频转发通路（2026-12-04 lab 闭环）**：aahost ch2
+        （Annex-B 原生形态）→ `video_pipeline` 事件 → `VideoPump`（catplay
+        `setup_screen`/`push_avcc_config`/`push_frame`，零转码）→ 车机屏幕。
+        合并泵 `run_full`（信件+视频同一 AirPlay 会话，真车形态）+ 三级测试
+        （单测/`video_replay`/`full_replay` 端到端）+ demo 接线（`AAVIDEO=0`
+        可关）。**注意这是转发通路**——"采集 → 一次编码"（AA 渲染替代方案）
+        仍按原计划另议
 - **音频全链路**：AA 音频本机收 → AAC → CarPlay 流；车麦克风 → AA 语音上行（参照 carplayd 三通道音频 media/ducking/swap 与 docs/16）
 - **触摸回传**：车机屏输入 → aa-host → AA App
 - **自启链落地**：BT 广播触发 + routine 备选；"弹窗消失 = 成功"指示
-- CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）
+- CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）+ **L2 视频回放**
+  （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）
 
 ### Phase 3（回归）：盒子形态
 

@@ -154,9 +154,13 @@ pub enum TunnelError {
     Csm(#[from] CsmSessionError),
     #[error("发送 IApSendMessage 失败: {0}")]
     Send(#[from] catplay_carplay::rtsp_frame::RtspError),
+    #[error("视频流转发失败: {0}")]
+    Video(#[from] crate::video::VideoError),
 }
 
 const CMD_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// 源尽后的终末冲刷窗口（ACK 往返 + 链路流控窗口推进 + 余帧发完）。
+const DRAIN_TAIL_GRACE: Duration = Duration::from_millis(300);
 
 /// 手机侧 iAP2 会话逻辑（骑在 catplay link 引擎上）。
 ///
@@ -688,18 +692,40 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
-/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道，投递**真数据信件流**
-/// （Phase 1c：aahost 从 ch6 收 NavigationStatus → Trip→RGI 映射 → 信件）。
-///
-/// 与 [`run_script`] 的差异：信件来源是 mpsc 通道（aahost 同步线程经
-/// `blocking_send` 投喂）而非脚本数组——订阅前到达的信件缓存在通道里，
-/// 车机订阅（0x5200）生效后逐封投出（通道关闭后停止等待）。收到停订
-/// （0x5203，车侧 Live 模式在导航结束 state=NoRouteSet 时发出）或超时收尾。
+/// [`run_full`] 的信件单流形态（无视频）——行为与历史版本一致。
 pub async fn run_live(
     transmitter: &AirPlayTransmitterProxyRef,
-    mut letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
+    letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
     timeout: Duration,
 ) -> Result<TunnelReport, TunnelError> {
+    let (tunnel, _video) = run_full(transmitter, letters, None, timeout).await?;
+    Ok(tunnel)
+}
+
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
+/// 真车形态**，Phase 2）。
+///
+/// 信件流（Phase 1c，与 [`run_script`] 的差异）：来源是 mpsc 通道（aahost
+/// 同步线程经 `blocking_send` 投喂）而非脚本数组——订阅前到达的信件缓存
+/// 在通道里，车机订阅（0x5200）生效后逐封投出。收到停订（0x5203，车侧
+/// Live 模式在导航结束 state=NoRouteSet 时发出）或超时收尾。
+///
+/// 视频流（Phase 2）：可选 mpsc 事件源（aahost ch2 → [`aahost::video_pipeline`]）
+/// → [`crate::video::VideoPump`] 转发到车机屏幕。**命令循环（pop_command）归
+/// 本泵独占**——视频与 iAP2 帧在同一 select 里合流，VideoPump 不碰命令
+/// （独立形态见 [`crate::video::run_video`]）。
+///
+/// 收尾形态：停订 / 超时 / 命令通道关 / **源尽**（信件与视频通道都关且发送
+/// 队列排空——aahost 结束或回放喂完）。
+pub async fn run_full(
+    transmitter: &AirPlayTransmitterProxyRef,
+    mut letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
+    video: Option<(
+        tokio::sync::mpsc::Receiver<aahost::video_pipeline::VideoEvent>,
+        crate::video::VideoRelayConfig,
+    )>,
+    timeout: Duration,
+) -> Result<(TunnelReport, crate::video::VideoReport), TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
     let phone_session = PhoneCsmSession::new(report.clone());
 
@@ -711,6 +737,23 @@ pub async fn run_live(
 
     let deadline = Instant::now() + timeout;
     let mut letters_open = true; // 通道未关闭（aahost 线程在投喂）
+    // 源尽后的终末冲刷截止（None = 源未尽；见 ④）。
+    let mut drain_deadline: Option<Instant> = None;
+
+    // Phase 2：可选视频流（aahost ch2 事件源）→ VideoPump（不碰命令循环）
+    let (mut video_rx, mut pump) = match video {
+        Some((rx, cfg)) => {
+            let pump = crate::video::VideoPump::start(transmitter, cfg).await?;
+            (rx, Some(pump))
+        }
+        // 无视频源：占位通道（立即关）——select 分支永不产事件
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(tx);
+            (rx, None)
+        }
+    };
+    let mut video_open = true;
 
     let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
         // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
@@ -737,8 +780,8 @@ pub async fn run_live(
 
         // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站
         //    唤醒（catplay mpsc 缓存槽语义：take() 只吐 sleep() 预取的帧）、
-        //    订阅生效后的信件到达、绝对 deadline 兜底（无命令/无信件时也醒——
-        //    超时判定在循环顶，不靠其他事件唤醒，否则死等）
+        //    订阅生效后的信件到达、视频事件（合并形态）、绝对 deadline 兜底
+        //    （无命令/无信件时也醒——超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
             cmd = transmitter.pop_command() => match cmd {
                 Some(p) => Some(p),
@@ -746,7 +789,7 @@ pub async fn run_live(
             },
             _ = iap2.sleep() => None,
             _ = drain.sleep() => None,
-            _ = sleep_until_opt(Some(deadline)) => None,
+            _ = sleep_until_opt(drain_deadline.map_or(Some(deadline), |at| Some(at.min(deadline)))) => None,
             r = letters.recv(), if subscribed && letters_open => match r {
                 Some(letter) => {
                     send_letter(&letter)?;
@@ -755,6 +798,20 @@ pub async fn run_live(
                 None => {
                     // aahost 线程结束（通道关闭）：停止等信件，其余事件照常
                     letters_open = false;
+                    None
+                }
+            },
+            ev = video_rx.recv(), if video_open => match ev {
+                Some(ev) => {
+                    // 视频事件 → 屏幕流（VideoPump 不碰命令循环——归本泵独占）
+                    if let Some(p) = pump.as_mut() {
+                        p.on_event(ev).await?;
+                    }
+                    None
+                }
+                None => {
+                    // 视频源尽（aahost 结束/回放喂完）：停止等视频
+                    video_open = false;
                     None
                 }
             },
@@ -780,13 +837,29 @@ pub async fn run_live(
                 CMD_SEND_TIMEOUT,
             )?;
         }
+
+        // ④ 源尽收尾：信件与视频源都关且视频发送队列排空 → 进入终末冲刷窗口
+        //    （区别于停订/超时路径）。burst 期间事件流挤压 select——车机 ACK
+        //    滞留命令队列、drain 预取不足、链路流控窗口不推进；冲刷窗口内
+        //    事件分支全禁用，命令/预取/引泵全速跑，余帧全数发车机后静默收尾。
+        if drain_deadline.is_none()
+            && !letters_open
+            && !video_open
+            && pump.as_ref().map_or(true, |p| p.queue_len() == 0)
+        {
+            drain_deadline = Some(Instant::now() + DRAIN_TAIL_GRACE);
+        }
+        if drain_deadline.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
     }
 
     // 收尾：先放掉引擎（会话回调持有报告的共享引用），再读终态。
     drop(iap2);
     drop(drain);
     let final_report = report.lock().unwrap().clone();
-    Ok(final_report)
+    let video_report = pump.map(|p| p.into_report()).unwrap_or_default();
+    Ok((final_report, video_report))
 }
 
 // ─── 车侧信件语义校验（与 testcar 同款语义点，TLV 级断言） ─────────────────

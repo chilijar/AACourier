@@ -34,6 +34,7 @@ pub mod client;
 pub mod discover;
 pub mod labcar;
 pub mod tunnel;
+pub mod video;
 
 pub use client::{Session, SessionError, SessionSummary, connect, connect_known, summarize};
 pub use labcar::{CarIdentity, CarReport, LabCar, LabCarError, LabMode};
