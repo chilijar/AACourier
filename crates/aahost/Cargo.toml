@@ -1,0 +1,22 @@
+[package]
+name = "aahost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "1c 前置件：AA 宿主（手机角色侧的车机端）——连接 127.0.0.1:5277，版本交换 + TLS 隧道 + 通道层 + 服务发现，接收导航（Trip）数据"
+
+[dependencies]
+prost = "0.13"
+openssl = { version = "0.10", features = ["vendored"] }
+thiserror = "2"
+
+[build-dependencies]
+prost-build = "0.13"
+
+[lib]
+name = "aahost"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aahost-demo"
+path = "src/bin/aahost_demo.rs"
