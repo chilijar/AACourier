@@ -284,3 +284,23 @@ amapilot 导航（GPS 真实路线：新业路掉头/飞虹路右转/1300m→370
   0x001E 是 Identify 组件 ID 的候选值，真车实证再定）
 - 实测结果：**收信 8 封全过校验**（`[0x5202, 0x5201×2, 0x5202, 0x5201×4]`，
   机动推进右转→掉头、距离倒数 1300→370m、索引递增）
+
+### 8.7 SDR 换我方构造（AASDR=ours，2026-12-04）
+
+- **proto 全量编译**：`crates/aahost/proto/` 的 Service.proto 原为手工裁剪
+  版（字段 5-14 缺失），换 aasdk-ref 完整版 + build.rs subset 补
+  media.source/bluetooth/phonestatus/vendorextension/radio/mediaplayback/
+  mediabrowser/genericnotification/wifiprojection——prost-build 对未列出
+  import 的字段会**直接剔除**（生成代码无该字段），完整 import 闭包是
+  字段不丢的前提
+- **build_our_sdr()**：9 服务逐字段对齐 DHU 623B 实抓（sensor 三件套/
+  视频 800x480@60 H264 density160/38 键码+触屏/媒体 16k+48k/导航语音 48k
+  双声道/navstatus IMAGE 500ms/phone 空声明/vendor 白名单/mic 16k）+
+  PingConfiguration{3000,1000,200,5}；**身份换 AACourier/courier-host**
+  （非 DHU 伪装；deprecated 身份字段同步填齐——部分 AA 版本仍读旧字段）
+- **AASDR 环境变量**：`ours`（构造）| 默认 `dhu`（623B 重放基线，保留
+  A/B 对照能力）
+- **真机 A/B 验收**：两形态均被 AA 17.8 完全接受——九通道全开 + 视频流
+  + ch6 真数据 + courier-live-demo 全链（车侧 8 封信件校验全过）；
+  回归测试 `our_sdr_full_form_matches_dhu_service_set` 固化 A/B 契约
+  （服务集 1-9 一致、关键配置抽查、身份区分、DHU 资产可解码）

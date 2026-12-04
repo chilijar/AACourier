@@ -52,6 +52,9 @@ pub mod aap_protobuf {
                     ));
                 }
             }
+            pub mod source {
+                include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.media.source.rs"));
+            }
             pub mod shared {
                 pub mod message {
                     include!(concat!(
@@ -60,6 +63,42 @@ pub mod aap_protobuf {
                     ));
                 }
             }
+        }
+        pub mod bluetooth {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.bluetooth.rs"));
+            pub mod message {
+                include!(concat!(
+                    env!("OUT_DIR"),
+                    "/aap_protobuf.service.bluetooth.message.rs"
+                ));
+            }
+        }
+        pub mod phonestatus {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.phonestatus.rs"));
+        }
+        pub mod vendorextension {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.vendorextension.rs"));
+        }
+        pub mod radio {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.radio.rs"));
+            pub mod message {
+                include!(concat!(
+                    env!("OUT_DIR"),
+                    "/aap_protobuf.service.radio.message.rs"
+                ));
+            }
+        }
+        pub mod mediaplayback {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.mediaplayback.rs"));
+        }
+        pub mod mediabrowser {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.mediabrowser.rs"));
+        }
+        pub mod genericnotification {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.genericnotification.rs"));
+        }
+        pub mod wifiprojection {
+            include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.wifiprojection.rs"));
         }
         pub mod inputsource {
             include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.inputsource.rs"));

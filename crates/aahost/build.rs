@@ -23,11 +23,21 @@ fn main() -> Result<()> {
         "aap_protobuf/service/control/message/ByeByeRequest.proto",
         "aap_protobuf/service/control/message/ByeByeResponse.proto",
         "aap_protobuf/service/control/ControlMessageType.proto",
-        // 强制服务（手机侧 SD 验收要求）
+        // 强制服务（手机侧 SD 验收要求；完整 Service.proto 的 import 闭包）
         "aap_protobuf/service/Service.proto",
         "aap_protobuf/service/sensorsource/SensorSourceService.proto",
         "aap_protobuf/service/media/sink/MediaSinkService.proto",
+        "aap_protobuf/service/media/source/MediaSourceService.proto",
+        "aap_protobuf/service/media/shared/message/AudioConfiguration.proto",
         "aap_protobuf/service/inputsource/InputSourceService.proto",
+        "aap_protobuf/service/bluetooth/BluetoothService.proto",
+        "aap_protobuf/service/phonestatus/PhoneStatusService.proto",
+        "aap_protobuf/service/vendorextension/VendorExtensionService.proto",
+        "aap_protobuf/service/radio/RadioService.proto",
+        "aap_protobuf/service/mediaplayback/MediaPlaybackStatusService.proto",
+        "aap_protobuf/service/mediabrowser/MediaBrowserService.proto",
+        "aap_protobuf/service/genericnotification/GenericNotificationService.proto",
+        "aap_protobuf/service/wifiprojection/WifiProjectionService.proto",
         // 导航状态通道（Trip 数据）
         "aap_protobuf/service/navigationstatus/message/NavigationCue.proto",
         "aap_protobuf/service/navigationstatus/message/NavigationCurrentPosition.proto",

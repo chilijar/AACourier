@@ -1062,14 +1062,202 @@ impl AaHostSession {
     }
 
     /// 构造并发送服务发现响应（手机侧强制集 + 导航 ENUM 模式）。
+    /// 构造我方 SDR（AASDR=ours）——服务集/配置逐字段对齐 DHU 623B 实抓
+    /// （手机已验证接受的形态），身份换 AACourier。
+    ///
+    /// 字段值出处：fixtures/dhu-sdr.bin 的字段级解析（wireless-protocol.md §8.2
+    /// 记录）+ aasdk proto 权威语义：
+    /// - 9 服务：sensor(1: location/night/driving) / video(2: 800x480@60 H264
+    ///   density160) / input(3: 38 键码 + 触屏 800x480 电容) / media_audio(4:
+    ///   PCM 16k/48k) / guidance(5: PCM 48k 双声道) / navstatus(6: IMAGE 型
+    ///   500ms) / phone(7: 空声明) / vendor(8: 白名单) / mic source(9: PCM 16k)
+    /// - PingConfiguration{3000, 1000, 200, 5}
+    fn build_our_sdr() -> proto::ServiceDiscoveryResponse {
+        use proto::aap_protobuf::service::control::message::{
+            ConnectionConfiguration, HeadUnitInfo, PingConfiguration,
+        };
+        use proto::aap_protobuf::service::media::shared::message::UiConfig;
+        use proto::aap_protobuf::service::media::shared::message::AudioConfiguration;
+        use proto::aap_protobuf::service::media::sink::message::VideoConfiguration;
+        use proto::aap_protobuf::service::media::sink::MediaSinkService;
+        use proto::aap_protobuf::service::media::source::MediaSourceService;
+        use proto::aap_protobuf::service::inputsource::InputSourceService;
+        use proto::aap_protobuf::service::inputsource::input_source_service::TouchScreen;
+        use proto::aap_protobuf::service::navigationstatus::NavigationStatusService;
+        use proto::aap_protobuf::service::phonestatus::PhoneStatusService;
+        use proto::aap_protobuf::service::sensorsource::message::Sensor;
+        use proto::aap_protobuf::service::sensorsource::SensorSourceService;
+        use proto::aap_protobuf::service::vendorextension::VendorExtensionService;
+        use proto::aap_protobuf::service::Service;
+
+        // ① sensor（服务 1）：location + night mode + driving status
+        let sensor = SensorSourceService {
+            sensors: vec![
+                Sensor { sensor_type: 1 },
+                Sensor { sensor_type: 10 },
+                Sensor { sensor_type: 13 },
+            ],
+            location_characterization: Some(256),
+            supported_fuel_types: vec![1],
+            ..Default::default()
+        };
+
+        // ② video sink（服务 2）：800x480@60fps H264_BP、密度 160
+        let video = MediaSinkService {
+            video_configs: vec![VideoConfiguration {
+                codec_resolution: Some(1),   // VIDEO_800x480
+                frame_rate: Some(1),         // VIDEO_FPS_60
+                width_margin: Some(0),
+                height_margin: Some(0),
+                density: Some(160),
+                decoder_additional_depth: Some(0),
+                viewing_distance: Some(500),
+                pixel_aspect_ratio_e4: Some(10000),
+                real_density: Some(160),
+                video_codec_type: Some(3),   // MEDIA_CODEC_VIDEO_H264_BP
+                ui_config: Some(UiConfig::default()),
+            }],
+            display_id: Some(0),
+            display_type: Some(0),           // DISPLAY_TYPE_MAIN
+            ..Default::default()
+        };
+
+        // ③ input（服务 3）：DHU 实抓的 38 键码 + 电容触屏 800x480
+        let input = InputSourceService {
+            keycodes_supported: vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 22, 23, 81, 84, 85, 87, 88, 126, 127, 268, 269, 270, 271, 65536,
+                65537, 65538, 65540,
+            ],
+            touchscreen: vec![TouchScreen {
+                width: 800,
+                height: 480,
+                r#type: Some(2),             // RESISTIVE（对齐 DHU 声明值）
+                is_secondary: Some(false),
+            }],
+            display_id: Some(0),
+            ..Default::default()
+        };
+
+        // ④/⑤ 音频 sink（服务 4/5）：media_audio 16k+48k、guidance 48k 双声道
+        let media_audio = MediaSinkService {
+            available_type: Some(1),           // PCM
+            audio_type: Some(1),
+            audio_configs: vec![
+                AudioConfiguration { sampling_rate: 16000, number_of_bits: 16, number_of_channels: 1 },
+                AudioConfiguration { sampling_rate: 48000, number_of_bits: 16, number_of_channels: 1 },
+            ],
+            ..Default::default()
+        };
+        let guidance_audio = MediaSinkService {
+            available_type: Some(1),
+            audio_type: Some(3),
+            audio_configs: vec![AudioConfiguration {
+                sampling_rate: 48000,
+                number_of_bits: 16,
+                number_of_channels: 2,
+            }],
+            ..Default::default()
+        };
+
+        // ⑥ 导航状态（服务 6）：IMAGE 型 500ms（DHU 同款声明）
+        let nav = NavigationStatusService {
+            minimum_interval_ms: 500,
+            r#type: 1,                         // IMAGE
+            image_options: Some(
+                proto::aap_protobuf::service::navigationstatus::navigation_status_service::ImageOptions {
+                    height: 100,
+                    width: 100,
+                    colour_depth_bits: 16,
+                },
+            ),
+        };
+
+        // ⑦ phone（服务 7）：空声明（占位，DHU 同款）
+        let phone = PhoneStatusService::default();
+
+        // ⑧ vendor（服务 8）：DHU 的 example 白名单原样（协议兼容占位）
+        let vendor = VendorExtensionService {
+            name: "com.example.android.projection".into(),
+            package_white_list: vec!["com.example.echovendor".into()],
+            data: None,
+        };
+
+        // ⑨ mic source（服务 9）：PCM 16k 单声道
+        let mic = MediaSourceService {
+            available_type: Some(1),
+            audio_config: Some(AudioConfiguration {
+                sampling_rate: 16000,
+                number_of_bits: 16,
+                number_of_channels: 1,
+            }),
+            available_while_in_call: None,
+        };
+
+        proto::ServiceDiscoveryResponse {
+            channels: vec![
+                Service { id: 1, sensor_source_service: Some(sensor), ..Default::default() },
+                Service { id: 2, media_sink_service: Some(video), ..Default::default() },
+                Service { id: 3, input_source_service: Some(input), ..Default::default() },
+                Service { id: 4, media_sink_service: Some(media_audio), ..Default::default() },
+                Service { id: 5, media_sink_service: Some(guidance_audio), ..Default::default() },
+                Service { id: 6, navigation_status_service: Some(nav), ..Default::default() },
+                Service { id: 7, phone_status_service: Some(phone), ..Default::default() },
+                Service { id: 8, vendor_extension_service: Some(vendor), ..Default::default() },
+                Service { id: 9, media_source_service: Some(mic), ..Default::default() },
+            ],
+            // 身份：AACourier（非 DHU 伪装；deprecated 字段同步填齐——部分
+            // AA 版本仍读旧字段）
+            make: Some("AACourier".into()),
+            model: Some("courier-host".into()),
+            year: Some("2026".into()),
+            vehicle_id: Some("aacourier-0001-0001-0001-000000000001".into()),
+            driver_position: Some(0),
+            head_unit_make: Some("AACourier".into()),
+            head_unit_model: Some("courier-host".into()),
+            head_unit_software_build: Some("2026-12-04".into()),
+            head_unit_software_version: Some("0.1.0".into()),
+            session_configuration: Some(0),
+            display_name: Some("AACourier".into()),
+            probe_for_support: Some(false),
+            can_play_native_media_during_vr: None,
+            connection_configuration: Some(ConnectionConfiguration {
+                ping_configuration: Some(PingConfiguration {
+                    timeout_ms: Some(3000),
+                    interval_ms: Some(1000),
+                    high_latency_threshold_ms: Some(200),
+                    tracked_ping_count: Some(5),
+                }),
+                ..Default::default()
+            }),
+            headunit_info: Some(HeadUnitInfo {
+                make: Some("AACourier".into()),
+                model: Some("courier-host".into()),
+                year: Some("2026".into()),
+                vehicle_id: Some("aacourier-0001-0001-0001-000000000001".into()),
+                head_unit_make: Some("AACourier".into()),
+                head_unit_model: Some("courier-host".into()),
+                head_unit_software_build: Some("2026-12-04".into()),
+                head_unit_software_version: Some("0.1.0".into()),
+            }),
+        }
+    }
+
     fn send_service_discovery(&mut self) -> Result<(), SessionError> {
-        // 终极对照：直接重放 DHU 2.0 的 623B SDR（gdb 抓取，2026-12-04）。
-        // 若手机接受 → 我方构造有差异；若拒绝 → 问题在 SDR 之外。
-        // fixtures 文件含 [00 06] 消息类型前缀（gdb 从 encryptionPipeline 抓的原始形态），
-        // send_encrypted 会自己加前缀——跳过头 2 字节
-        let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
+        // AASDR 环境变量：`ours`（我方构造）| 默认 `dhu`（重放 gdb 抓取的 623B
+        // 对照资产——保留为 A/B 基线）。构造版对齐 623B 的服务集/配置
+        // （手机已验证接受），身份字段换 AACourier（非 DHU 伪装）。
+        let body: Vec<u8> = if std::env::var("AASDR").as_deref() == Ok("ours") {
+            let sdr = Self::build_our_sdr();
+            proto::service_discovery_response_bytes(&sdr)?
+        } else {
+            // fixtures 文件含 [00 06] 消息类型前缀（gdb 从 encryptionPipeline 抓的原始形态），
+            // send_encrypted 会自己加前缀——跳过头 2 字节
+            let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
+            bytes[2..].to_vec()
+        };
         self.report.discovery_responded = true;
-        self.send_encrypted(CHANNEL_CONTROL, control_msg::SERVICE_DISCOVERY_RESPONSE, &bytes[2..])?;
+        self.send_encrypted(CHANNEL_CONTROL, control_msg::SERVICE_DISCOVERY_RESPONSE, &body)?;
         // DHU 时序（gdb 实测）：SDR 后主动发 AUDIO_FOCUS_NOTIFICATION(state=3)
         let focus = proto::aap_protobuf::service::control::message::AudioFocusNotification {
             focus_state: 3,
@@ -1159,10 +1347,50 @@ mod sdr_tests {
         let resp = build_sdr();
         let bytes = resp.encode_to_vec();
         println!("SDR {} bytes: {}", bytes.len(), bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        assert!(bytes.len() > 80); // 精简构造 86B（省略部分服务字段），足够验证结构
+        assert!(bytes.len() > 80); // 精简构造（省略部分服务字段），足够验证结构
         // 回环解码（构造集已对齐 DHU：nav id=6, sensor id=1, input id=3, video id=2）
         let back = proto::ServiceDiscoveryResponse::decode(bytes.as_slice()).unwrap();
         assert_eq!(back.channels.len(), 4);
         assert!(back.channels.iter().all(|c| c.id >= 1 && c.id <= 12));
+    }
+
+    /// 我方完整构造（AASDR=ours 路径）与 DHU 623B 重放的 A/B：服务集一致、
+    /// 身份字段区分。真机已验证两形态均被 AA 17.8 接受（九通道全开 +
+    /// 视频流 + ch6 真数据 + 车侧 RGI 校验全过，2026-12-04）。
+    #[test]
+    fn our_sdr_full_form_matches_dhu_service_set() {
+        use prost::Message as _;
+        let ours = AaHostSession::build_our_sdr();
+        let bytes = ours.encode_to_vec();
+        // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
+        assert!(
+            bytes.len() > 400,
+            "完整构造应有 DHU 同级体量，实际 {}B",
+            bytes.len()
+        );
+        // 服务集：1-9 全声明（与 DHU 623B 一致）
+        let ids: Vec<i32> = ours.channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        // 关键服务配置抽查（视频 H264 800x480、导航状态 500ms、传感器三件套）
+        let video = ours.channels.iter().find(|c| c.id == 2).unwrap();
+        let vc = video.media_sink_service.as_ref().unwrap().video_configs[0].clone();
+        assert_eq!(vc.codec_resolution, Some(1)); // VIDEO_800x480
+        assert_eq!(vc.video_codec_type, Some(3)); // H264_BP
+        let nav = ours.channels.iter().find(|c| c.id == 6).unwrap();
+        let ns = nav.navigation_status_service.as_ref().unwrap();
+        assert_eq!(ns.minimum_interval_ms, 500);
+        let sensor = ours.channels.iter().find(|c| c.id == 1).unwrap();
+        let ss = sensor.sensor_source_service.as_ref().unwrap();
+        let types: Vec<i32> = ss.sensors.iter().map(|s| s.sensor_type).collect();
+        assert_eq!(types, vec![1, 10, 13]); // location / night / driving
+        // 身份：AACourier（非 DHU 伪装）
+        assert_eq!(ours.make.as_deref(), Some("AACourier"));
+        assert_eq!(ours.model.as_deref(), Some("courier-host"));
+        assert_eq!(ours.display_name.as_deref(), Some("AACourier"));
+        // DHU 重放资产保持可解码（A/B 基线）
+        let dhu = include_bytes!("../fixtures/dhu-sdr.bin");
+        let dhu_dec = proto::ServiceDiscoveryResponse::decode(&dhu[2..]).unwrap();
+        assert_eq!(dhu_dec.channels.len(), 9);
+        assert_eq!(dhu_dec.make.as_deref(), Some("Google"));
     }
 }
