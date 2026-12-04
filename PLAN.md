@@ -184,20 +184,16 @@
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] 1c 收官：amapilot 导航驱动（UI 自动化或 AMap SDK 回放）→ aahost ch6 收
-      NavigationStatus/Trip 数据 → Trip→RGI 映射（aa-to-rgi-mapping.md 的
-      正向实现）→ 过 AirPlay 隧道发信件（真数据上 HUD 全链）
-- [ ] aahost 收尾：SDR 换回我方构造（当前为 DHU 重放模式——差异已定位：
-      service id/配置需逐字段比对）；amapilot CarApp 会话在 aahost 上的
-      模板通道（模板渲染是 Phase 2，1c 只需 nav 数据）
-- [ ] 升级路径解锁决策：vendor 一行开关（catplay rx `ALLOW_PAIR_SETUP_DOWNGRADE`
-      置 false，在锁前拒绝未配对 SETUP）vs 等上游修锁语义——解锁后
-      `enforce_pairing_upgrade_hits_rx_session_lock` 测试翻绿为升级成功形态
+- [ ] 1c 收官（剩 AV setup 精修→CarApp→Trip 三步）：aahost 的 AV Config(0x8003)
+      应答格式对齐 DHU 实测（gdb 抓 `80 03 08 02 10 02 18 00` 形态）→
+      手机视频流启动 → CarApp 框架激活 → amapilot NavigationSession 推 Trip
+      → ch6 收 NavigationStatus → Trip→RGI 映射 → AirPlay 隧道发真数据信件
+- [ ] aahost SDR 换回我方构造（当前为 DHU 重放模式；逐字段比对定位差异）
+- [ ] 升级路径解锁决策：vendor 一行开关 vs 等上游修锁语义
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
-- [ ] letter builder 精修：按 Identify 的 recvmsgs 过滤信件类型（0x5204 未声明不发）
-- [ ] 真机清单：specifier 静默性/FGS 前台资格/Suggestion 通道/网络重现重匹配/ROM 差异
-      （experiments/wifi-probe/RESULTS.md 真机段）
+- [ ] letter builder 精修：按 Identify 的 recvmsgs 过滤信件类型
+- [ ] 真机清单：specifier 静默性/FGS 前台资格/Suggestion 通道
 - [ ] mock 车断言模式（时序断言集，mock-car-design.md §2）
 
 ## 7. 文档索引
