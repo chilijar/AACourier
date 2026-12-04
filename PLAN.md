@@ -184,9 +184,12 @@
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] 1c 前置件选择：本机 aa-host 最小实现连 127.0.0.1:5277（收 amapilot Trip）
-      vs 先做 W1/W2 无线前半段——1c 需要 aa-host（工程主体），W1/W2 是平台 API
-      胶水；按"真数据上 HUD"的里程碑价值排，aa-host 优先
+- [ ] 1c 收官：amapilot 导航驱动（UI 自动化或 AMap SDK 回放）→ aahost ch6 收
+      NavigationStatus/Trip 数据 → Trip→RGI 映射（aa-to-rgi-mapping.md 的
+      正向实现）→ 过 AirPlay 隧道发信件（真数据上 HUD 全链）
+- [ ] aahost 收尾：SDR 换回我方构造（当前为 DHU 重放模式——差异已定位：
+      service id/配置需逐字段比对）；amapilot CarApp 会话在 aahost 上的
+      模板通道（模板渲染是 Phase 2，1c 只需 nav 数据）
 - [ ] 升级路径解锁决策：vendor 一行开关（catplay rx `ALLOW_PAIR_SETUP_DOWNGRADE`
       置 false，在锁前拒绝未配对 SETUP）vs 等上游修锁语义——解锁后
       `enforce_pairing_upgrade_hits_rx_session_lock` 测试翻绿为升级成功形态
