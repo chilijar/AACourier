@@ -184,11 +184,13 @@
       （docs/wireless-protocol.md）
 
 **明日续点（按优先序）：**
-- [ ] 1c 收官（剩 AV setup 精修→CarApp→Trip 三步）：aahost 的 AV Config(0x8003)
-      应答格式对齐 DHU 实测（gdb 抓 `80 03 08 02 10 02 18 00` 形态）→
-      手机视频流启动 → CarApp 框架激活 → amapilot NavigationSession 推 Trip
-      → ch6 收 NavigationStatus → Trip→RGI 映射 → AirPlay 隧道发真数据信件
-- [ ] aahost SDR 换回我方构造（当前为 DHU 重放模式；逐字段比对定位差异）
+- [ ] 1c 最后一段（隧道接线）：aahost 的 flush_nav_snapshot 出的信件字节 →
+      AirPlay 隧道投递（tunnel.rs 的 run_script 同构通路）——数据面已收官
+      （真导航数据已流出 RGI 0x5202/0x5201 信件字节，与 1b 回放同构），
+      剩双进程/单进程集成形态 + labcar 车侧语义校验真数据
+- [ ] aahost 收尾：SDR 换回我方构造（当前 DHU 重放模式）；DHU 实测差异
+      清单已固化 wireless-protocol.md §8.2-8.5（音频 CONFIG 变体
+      max_unacked=130/[0,1]、主动 PING 保活、0x0013=AudioFocusNotification）
 - [ ] 升级路径解锁决策：vendor 一行开关 vs 等上游修锁语义
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
