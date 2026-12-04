@@ -9,6 +9,7 @@ description = "1c 前置件：AA 宿主（手机角色侧的车机端）——�
 prost = "0.13"
 openssl = { version = "0.10", features = ["vendored"] }
 thiserror = "2"
+rgi = { path = "../rgi" }
 
 [build-dependencies]
 prost-build = "0.13"

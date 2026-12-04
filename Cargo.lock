@@ -9,6 +9,7 @@ dependencies = [
  "openssl",
  "prost",
  "prost-build",
+ "rgi",
  "thiserror",
 ]
 

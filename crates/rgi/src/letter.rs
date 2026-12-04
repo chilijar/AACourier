@@ -14,7 +14,7 @@ use crate::msg::{
 use crate::types::{LaneStatus, ManeuverState, ManeuverType, RouteGuidanceState};
 
 /// 一封信：一个导航瞬间的全部待发消息。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Letter {
     /// 机动窗口（起点/重算时为多条不同机动的 burst，非单值增量）。
     pub maneuvers: Vec<ManeuverUpdate>,

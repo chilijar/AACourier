@@ -8,12 +8,14 @@
 //!
 //! 发射顺序约束（违反会被车端丢弃）：`0x5202(机动 burst) → 0x5204(车道窗口) → 0x5201(激活)`。
 
+pub mod aa_trip;
 pub mod letter;
 pub mod msg;
 pub mod script;
 pub mod tlv;
 pub mod types;
 
+pub use aa_trip::{AaTripToRgi, NavSnapshot, NavStep, NavStatus, maneuver_type_aa_to_rgi};
 pub use letter::{EncodedMessage, Letter, fixed_letter};
 pub use msg::msg_id;
 pub use script::{ScriptStep, fake_route, message_count};

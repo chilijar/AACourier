@@ -197,6 +197,8 @@ pub struct SessionReport {
     /// 收到的位置/剩余距离拍数（0x8007 CurrentPosition）。
     pub nav_positions: usize,
     pub pings: usize,
+    /// Trip→RGI 映射产出的信件数（0x5202+0x5201 编码消息）。
+    pub nav_letters: usize,
     pub log: Vec<LogEntry>,
     pub errors: Vec<String>,
 }
@@ -395,6 +397,10 @@ pub struct AaHostSession {
     /// （open-android-auto AVMediaAck / aa-proxy display.rs 同款语义），
     /// 缺 ACK → "Waiting for ack timeout, video frame dropped" → 会话拆。
     av_sessions: std::collections::HashMap<ChannelId, (i32, u32)>,
+    /// ch6 解码结果累积的导航快照（0x8003/0x8006/0x8007 三族合流）。
+    nav_snap: rgi::NavSnapshot,
+    /// Trip→RGI 映射器（全局机动索引记账 + GUIDING 状态机）。
+    trip_mapper: rgi::AaTripToRgi,
 }
 
 impl AaHostSession {
@@ -514,12 +520,32 @@ impl AaHostSession {
             ssl: ssl_stream,
             report,
             av_sessions: Default::default(),
+            nav_snap: Default::default(),
+            trip_mapper: rgi::AaTripToRgi::new(0x001E),
         })
     }
 
     /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
     ///
     /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
+    /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
+    /// AirPlay 隧道投递接线为下一步——信件字节形态与 1b 假导航回放完全同构）。
+    fn flush_nav_snapshot(&mut self) {
+        let letter = self.trip_mapper.letters_for(&self.nav_snap);
+        let encoded = letter.encode();
+        if !encoded.is_empty() {
+            self.report.nav_letters += encoded.len();
+            for e in &encoded {
+                eprintln!(
+                    "[aahost] RGI 信件 0x{:04X} {}B: {}",
+                    e.msg_id,
+                    e.payload.len(),
+                    e.payload.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                );
+            }
+        }
+    }
+
     fn send_sensor_batch(&mut self) -> Result<(), SessionError> {
         let mut night = Vec::new();
         push_varint_field(&mut night, 1, 0); // night_mode = false（白天）
@@ -944,6 +970,7 @@ impl AaHostSession {
                 self.send_encrypted(3, input_msg::KEY_BINDING_RESPONSE, &resp)?;
             }
             // ch6 导航状态（Trip 数据，NavigationStatusMessageId 族）——结构化解码
+            // + Trip→RGI 映射（1c 真数据链：ch6 语义 → rgi::aa_trip → 信件字节）
             // 消息 ID 权威语义（aasdk NavigationStatusMessageId + 实测）：
             //   0x8003 NAVIGATION_STATUS{status: 0=UNAVAILABLE/1=ACTIVE/2=INACTIVE/3=REROUTING}
             //   0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}, destinations}
@@ -955,33 +982,39 @@ impl AaHostSession {
                         1 => "ACTIVE", 2 => "INACTIVE", 3 => "REROUTING", _ => "UNAVAILABLE",
                     };
                     self.report.nav_status = m.status;
+                    self.nav_snap.status = Some(rgi::NavStatus::from_proto(m.status));
                     eprintln!("[aahost] NAV 状态: {s}");
                 }
             }
             (6, 0x8006) => {
                 use proto::aap_protobuf::service::navigationstatus::message::NavigationState;
                 if let Ok(m) = NavigationState::decode(body) {
-                    for (i, step) in m.steps.iter().enumerate() {
+                    let mut steps = Vec::with_capacity(m.steps.len());
+                    for step in &m.steps {
                         let mtype = step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0);
-                        let road = step.road.as_ref().and_then(|r| r.name.clone()).unwrap_or_default();
-                        let cue = step.cue.as_ref()
-                            .and_then(|c| c.alternate_text.first().cloned())
-                            .unwrap_or_default();
-                        eprintln!("[aahost] NAV step[{i}] 机动=type:{mtype} 道路={road:?} 提示={cue:?}");
-                        self.report.nav_maneuvers += 1;
+                        let road = step.road.as_ref().and_then(|r| r.name.clone());
+                        let cue = step.cue.as_ref().and_then(|c| c.alternate_text.first().cloned());
+                        eprintln!(
+                            "[aahost] NAV step 机动=type:{mtype} 道路={road:?} 提示={cue:?}"
+                        );
+                        steps.push(rgi::NavStep { maneuver_type: mtype, road, cue });
                     }
+                    self.nav_snap.steps = steps;
+                    self.report.nav_maneuvers += 1;
+                    self.flush_nav_snapshot();
                 }
             }
             (6, 0x8007) => {
                 use proto::aap_protobuf::service::navigationstatus::message::NavigationCurrentPosition;
                 if let Ok(m) = NavigationCurrentPosition::decode(body) {
                     if let Some(sd) = m.step_distance.as_ref() {
-                        let (meters, disp) = sd.distance.as_ref()
-                            .map(|d| (d.meters.unwrap_or(0), d.display_value.clone().unwrap_or_default()))
-                            .unwrap_or((0, String::new()));
+                        let meters = sd.distance.as_ref().and_then(|d| d.meters).unwrap_or(0);
                         let secs = sd.time_to_step_seconds.unwrap_or(0);
-                        eprintln!("[aahost] NAV 位置: 剩余 {meters}m ({disp:?}) ETA {secs}s");
+                        eprintln!("[aahost] NAV 位置: 剩余 {meters}m ETA {secs}s");
+                        self.nav_snap.distance_to_next_m = Some(meters as u32);
+                        self.nav_snap.time_to_step_s = Some(secs as u64);
                         self.report.nav_positions += 1;
+                        self.flush_nav_snapshot();
                     }
                 }
             }
