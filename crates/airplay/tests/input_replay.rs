@@ -1,0 +1,74 @@
+//! Phase 2 反向通路端到端：labcar 注入触摸/dpad（HID 报文，经 AirPlay
+//! `/command` 事件通道）→ `run_full` 泵解码 → 语义事件出口（aahost ch3
+//! InputReport 的编码输入）。
+//!
+//! 覆盖：触摸两态（tip 1/0）、dpad press/release（0x00 释放报文）、
+//! 未映射用法丢弃不崩。AA 侧编码（`aahost::input`）由其单测字节级对拍。
+
+use std::time::Duration;
+
+use airplay::labcar::{LabCar, LabMode};
+use airplay::tunnel::{self, CarTunnelMode};
+use aahost::input::InputEvent;
+use catplay_hap::HomekitStorageFile;
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+/// labcar 注入 → 泵解码 → 出口收到语义事件（触摸 + dpad 全对账）。
+#[tokio::test]
+async fn car_input_reaches_phone_as_events() {
+    let car = LabCar::spawn_full(
+        LabMode::Lenient,
+        HomekitStorageFile::memory(),
+        Default::default(),
+        CarTunnelMode::Live,
+    )
+    .expect("labcar");
+    let addr = car.addr();
+
+    let session = airplay::client::connect(addr, HomekitStorageFile::memory(), TIMEOUT)
+        .await
+        .expect("connect");
+
+    // 出口通道（demo 形态：aahost 拿 receiver 消费；此处直接断言）。
+    // 信件源保持开放（持有 tx）——泵不早退，注入完成后才源尽收尾。
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<InputEvent>();
+    let (letters_tx, letters_rx) = tokio::sync::mpsc::channel::<rgi::Letter>(1);
+
+    let pump = tokio::spawn(async move {
+        tunnel::run_full(&session, letters_rx, None, Some(input_tx), TIMEOUT).await
+    });
+
+    // 注入：等泵起稳（iAP2 握手需若干 RTT）
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let injector = car.input_injector();
+    injector.send_touch(400, 240);
+    injector.send_key(0x52); // dpad up
+    injector.send_key(0x28); // select/enter
+    injector.send_key(0x2a); // 未映射用法（应被丢弃）
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 断言出口事件序列
+    let mut got = Vec::new();
+    while let Ok(ev) = input_rx.try_recv() {
+        got.push(ev);
+    }
+    assert_eq!(
+        got,
+        vec![
+            InputEvent::Touch { down: true, x: 400, y: 240 },
+            InputEvent::Touch { down: false, x: 400, y: 240 },
+            InputEvent::Key { keycode: 19, down: true },  // dpad up
+            InputEvent::Key { keycode: 19, down: false },
+            InputEvent::Key { keycode: 66, down: true },  // select
+            InputEvent::Key { keycode: 66, down: false },
+        ],
+        "出口事件序列（未映射 0x2a 应被丢弃）: {got:?}"
+    );
+
+    // 泵收尾（letters 源尽 → 终末冲刷 → 正常 Ok 收尾）
+    drop(letters_tx);
+    drop(car);
+    let (tunnel_report, _video) = pump.await.expect("pump join").expect("run_full Ok");
+    assert!(tunnel_report.identified, "iAP2 隧道应同时在线: {tunnel_report:?}");
+}

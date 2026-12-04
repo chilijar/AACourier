@@ -30,6 +30,7 @@
 //! 许可证注意：proto 定义与开发证书（headunit.crt/key，GAL dev CA 签发、
 //! 2045 到期）来自 aasdk（GPL-3.0），本仓整体 GPL-3.0，相容。
 
+pub mod input;
 pub mod nav_pipeline;
 pub mod proto;
 pub mod session;

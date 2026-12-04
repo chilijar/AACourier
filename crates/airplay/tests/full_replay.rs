@@ -75,6 +75,7 @@ async fn letters_and_video_one_session() {
         &session,
         lrx,
         Some((vrx, VideoRelayConfig::default())),
+        None,
         TIMEOUT,
     )
     .await

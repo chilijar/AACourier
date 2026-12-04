@@ -37,7 +37,7 @@ use catplay_carplay::{
         AirPlayReceiverProfile, AirPlayReceiverSink,
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
-    msg::{ControllerFeature, Display, InfoMessageResponse},
+    msg::{ControllerFeature, Display, HidDevice, InfoMessageResponse},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
     rtsp_session::RtspReceiver,
 };
@@ -139,6 +139,18 @@ pub struct LabCar {
     addr: SocketAddr,
     /// W4：车侧 iAP2 隧道会话的观测报告（open_iap2 建立后填充）。
     tunnel_report: Arc<Mutex<CarTunnelReport>>,
+    /// Phase 2：反向输入注入把手（LabSink::init 存入 receiver handle——
+    /// send_touch/send_key 经事件通道发 HID 报文给手机）。
+    input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>>,
+}
+
+/// labcar 的 HID 输入设备（/info 声明与 send_hid_report 引用同一 uuid）。
+fn lab_input_device() -> HidDevice {
+    HidDevice {
+        name: "labcar-touch".into(),
+        uuid: "1".into(),
+        ..Default::default()
+    }
 }
 
 impl LabCar {
@@ -167,6 +179,8 @@ impl LabCar {
     ) -> Result<Self, LabCarError> {
         let report = Arc::new(Mutex::new(CarReport::default()));
         let tunnel_report = Arc::new(Mutex::new(CarTunnelReport::default()));
+        let input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>> =
+            Arc::new(Mutex::new(None));
         let sink = LabSink {
             report: report.clone(),
             identity,
@@ -174,6 +188,7 @@ impl LabCar {
             homekit: homekit.clone(),
             tunnel_report: tunnel_report.clone(),
             tunnel_mode,
+            input_handle: input_handle.clone(),
         };
         let shared = AirPlayServerShared::new();
         let receiver = AirPlayReceiver::new(
@@ -191,7 +206,7 @@ impl LabCar {
             Duration::ZERO, // ZERO = 永久等待，后台异步 accept
             session,
         )?;
-        Ok(Self { helper, report, homekit, addr, tunnel_report })
+        Ok(Self { helper, report, homekit, addr, tunnel_report, input_handle })
     }
 
     /// 监听地址（传给客户端 connect）。
@@ -209,9 +224,45 @@ impl LabCar {
         self.tunnel_report.lock().unwrap().clone()
     }
 
+    /// Phase 2：反向输入注入器（把手快照的轻量克隆——demo/测试从任意线程注入）。
+    pub fn input_injector(&self) -> LabInputInjector {
+        LabInputInjector { handle: self.input_handle.clone() }
+    }
+
     /// 车机 HomeKit 存储（配对断言/预配对用）。
     pub fn homekit(&self) -> &HomekitStorageRef {
         &self.homekit
+    }
+}
+
+/// labcar 反向输入注入器（Phase 2：模拟车机触摸/dpad——经 AirPlay HID
+/// 全链路回程到手机泵）。
+#[derive(Clone)]
+pub struct LabInputInjector {
+    handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>>,
+}
+
+impl LabInputInjector {
+    /// 模拟触摸（down+up 两报文，5B 绝对坐标形态，800x480 坐标系）。
+    /// 会话未建立（init 未到）时静默丢弃。
+    pub fn send_touch(&self, x: u16, y: u16) {
+        for tip in [0x80u8, 0x00u8] {
+            self.send_hid(&[tip, (x & 0xff) as u8, (x >> 8) as u8, (y & 0xff) as u8, (y >> 8) as u8]);
+        }
+    }
+
+    /// 模拟按键/dpad（press+release 两报文；usage = HID 键盘页用法码）。
+    pub fn send_key(&self, usage: u8) {
+        self.send_hid(&[usage]);
+        self.send_hid(&[0x00]);
+    }
+
+    fn send_hid(&self, report: &[u8]) {
+        let guard = self.handle.lock().unwrap();
+        if let Some(handle) = guard.as_ref() {
+            let device = lab_input_device();
+            let _ = handle.send_hid_report(std::time::Instant::now(), &device, report);
+        }
     }
 }
 
@@ -231,6 +282,8 @@ struct LabSink {
     tunnel_report: Arc<Mutex<CarTunnelReport>>,
     /// 车侧隧道信件接受模式（1a 单封信 / 1b 序列）。
     tunnel_mode: CarTunnelMode,
+    /// Phase 2：反向输入把手存档（init 时 receiver 传入）。
+    input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>>,
 }
 
 impl LabSink {
@@ -241,8 +294,10 @@ impl LabSink {
 
 #[async_trait]
 impl AirPlayReceiverSink for LabSink {
-    fn init(&mut self, _session: catplay_carplay::carplay_rx::AirPlayReceiverHandleRef) -> RtspResult<()> {
+    fn init(&mut self, session: catplay_carplay::carplay_rx::AirPlayReceiverHandleRef) -> RtspResult<()> {
         self.report.lock().unwrap().inited = true;
+        // Phase 2：存把手——LabCar::send_touch/send_key 经此发 HID 报文
+        self.input_handle.lock().unwrap().replace(session);
         Ok(())
     }
 
@@ -272,6 +327,8 @@ impl AirPlayReceiverSink for LabSink {
         info.model = self.identity.model.clone();
         // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
         info.displays.push(Display::default());
+        // Phase 2：声明 HID 输入设备（触摸/dpad 报文的格式通告——真车同位）
+        info.hid_devices.push(lab_input_device());
         self.report.lock().unwrap().info_served = true;
     }
 

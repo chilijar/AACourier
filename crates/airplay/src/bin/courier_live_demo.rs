@@ -95,6 +95,9 @@ async fn main() {
         None
     };
 
+    // Phase 2：反向输入通道（AirPlay HID 解码事件 → aahost ch3 InputReport）
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<aahost::input::InputEvent>();
+
     let aa_addr2 = aa_addr.clone();
     std::thread::spawn(move || {
         let mut session =
@@ -110,6 +113,7 @@ async fn main() {
         if let Some(vtx) = video_feed {
             session.set_video_sink(vtx);
         }
+        session.set_input_rx(input_rx);
         let report = session.run(Duration::from_secs(run_secs + 10));
         eprintln!(
             "[live] aahost 会话结束：ch6 信件 {} 条，NAV 快照拍 {} 次",
@@ -154,6 +158,47 @@ async fn main() {
     let summary = client::summarize(&session);
     println!("[live] AirPlay 会话建立：{summary:?}");
 
+    // AAHIDFILE：车机输入模拟（Phase 2 反向通路全链路回程）——每行
+    // "tap <x> <y>" 或 "key <up|down|left|right|select|back|home|0xNN>"，
+    // labcar → AirPlay HID → 手泵解码 → aahost ch3 → AA App（消费即清空）。
+    if let Some(c) = car.as_ref() {
+        if let Ok(path) = std::env::var("AAHIDFILE") {
+            let injector = c.input_injector();
+            let display_path = path.clone();
+            std::thread::spawn(move || {
+                let mut last = String::new();
+                loop {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        if !content.is_empty() && content != last {
+                            last = content.clone();
+                            let _ = std::fs::write(&path, "");
+                            for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                                let mut it = line.trim().split_whitespace();
+                                match (it.next(), it.next(), it.next()) {
+                                    (Some("tap"), Some(x), Some(y)) => {
+                                        if let (Ok(x), Ok(y)) = (x.parse::<u16>(), y.parse::<u16>()) {
+                                            eprintln!("[live] HID 注入 tap ({x},{y})");
+                                            injector.send_touch(x, y);
+                                        }
+                                    }
+                                    (Some("key"), Some(k), None) => {
+                                        if let Some(usage) = parse_key_usage(k) {
+                                            eprintln!("[live] HID 注入 key {k}");
+                                            injector.send_key(usage);
+                                        }
+                                    }
+                                    _ => eprintln!("[live] HID 行无法解析：{line:?}"),
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+            println!("[live] AAHIDFILE 输入注入就绪（{display_path}）");
+        }
+    }
+
     println!(
         "[live] 起合并泵（iAP2 信件隧道{}，{}s 收尾）…",
         if video_on { " + 屏幕视频流" } else { "" },
@@ -172,7 +217,7 @@ async fn main() {
     // 投喂方持有（aahost 结束即关）
     drop(tokio_video_tx);
     let (tunnel_report, video_report, exited_ok) =
-        match tunnel::run_full(&session, tokio_rx, video_input, Duration::from_secs(run_secs)).await {
+        match tunnel::run_full(&session, tokio_rx, video_input, Some(input_tx), Duration::from_secs(run_secs)).await {
             Ok((t, v)) => (t, v, true),
             Err(e) => {
                 // 真车形态下超时是预期收尾（报告不可得——车侧统计才是权威判据）
@@ -250,5 +295,19 @@ async fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+/// AAHIDFILE 的 key 名 → HID 键盘页用法码。
+fn parse_key_usage(k: &str) -> Option<u8> {
+    match k {
+        "up" | "dpad_up" => Some(0x52),
+        "down" | "dpad_down" => Some(0x51),
+        "left" | "dpad_left" => Some(0x50),
+        "right" | "dpad_right" => Some(0x4F),
+        "select" | "enter" => Some(0x28),
+        "back" => Some(0x29),
+        "home" => Some(0x4A),
+        _ => u8::from_str_radix(k.trim_start_matches("0x"), 16).ok(),
     }
 }

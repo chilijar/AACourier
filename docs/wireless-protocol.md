@@ -393,3 +393,44 @@ emulator launcher 屏 H264 流 **532/532 帧到达 labcar**（1 IDR、644KB、
 Annex-B 结构违规 0、配置 800x480、iAP2 隧道同时 identified+subscribed）。
 PTS 对齐：v1 = 到达时刻 + latency；AA 时戳（µs 单调）已在 VideoEvent 里
 携带，v2 做 media_clock 锚定。
+
+### 8.11 Phase 2 反向通路：车机输入（触摸 + dpad）经 HID 回传（2026-12-05）
+
+**通路**（CarPlay 的输入承载是 HID，不走触摸专有协议）：
+
+```text
+车机（触摸屏/旋钮）                        手机角色（AirPlay）           aahost
+  /info.hidDevices[] 自声明格式 ──────→   （v1 不读 descriptor，
+  /command hidSendReport {report} ─────→  HidDecoder 按主流形态解）
+                                           │ 5B 触摸 / 1B 按键
+                                           ▼
+                                          InputEvent（Android keycode 域）
+                                           └→ std mpsc → aahost set_input_rx
+                                                 │ run 泵吸 → ch3 INPUT_REPORT
+                                                 ▼
+                                               AA App（触摸/焦点）
+```
+
+- **报文格式**（真车实证文档 CarPToCarL + Audi `eso_touchScreen`）：
+  - 触摸 5B：`[tip<<7 | 保留][X u16 LE][Y u16 LE]`（tip 1=按下/0=抬起）；
+  - dpad/按键 1B：`[usage]` 按下、`[0x00]` 抬起（**解码器有状态**——记上一
+    用法码）；usage 为 HID 键盘页（0x52 上/0x51 下/0x50 左/0x4F 右/0x28
+    确认/0x29 返回/0x4A Home），≥0xB0 按 Consumer 页解释（媒体键）。
+- **AA 侧编码**（`aahost::input`）：TouchEvent(3){pointer{x,y,pid}, action}
+  / KeyEvent(4){keys[{keycode, down, metastate}]}——与 send_tap 历史形态
+  同构（同一 InputReport 信封，字段号对 aasdk proto 对拍）。
+- **映射表**：HID usage → Android keycode（19/20/21/22 dpad 四向、66 确认、
+  4 返回、3 Home、85/87/88 媒体三键）。
+- **Siri 键不走 HID**（`requestSiri` 命令——真车注意）；夜间模式
+  `setNightMode`；缩放 `changeMapZoomLevel`。
+- **labcar 注入 API**：`input_injector()`（send_touch/send_key——把手在
+  init 存档）；demo 的 **AAHIDFILE**：每行 `tap <x> <y>` / `key <name|0xNN>`
+  经全链路回程（消费即清空）。
+- **实测**（模拟器 AA 17.8，2026-12-05）：tap+key 注入 → `TX ch3 0x8001`
+  精确到达（tap=DOWN+UP ×2、key=press+release ×2）；**点按命中 dock 的
+  YouTube Music 图标 → 车机画面从"地图+媒体分屏"切为全屏 YouTube Music
+  （视频流前后帧对比 + 识图确认）**——AA App 真吃进点按并打开应用。与视频
+  流（1183 帧）同会话并存。
+- **真车待办**：读 `/info.hidDevices[].hidDescriptor` 动态适配（v1 硬编码
+  主流形态）；多点触摸（每触点一报文）；touchpad/相对量（iDrive 旋钮的
+  RelativeEvent 通道）。

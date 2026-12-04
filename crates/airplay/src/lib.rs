@@ -32,6 +32,7 @@
 
 pub mod client;
 pub mod discover;
+pub mod input;
 pub mod labcar;
 pub mod tunnel;
 pub mod video;

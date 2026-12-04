@@ -36,10 +36,13 @@ crates/
 ├── aahost/    # AA 宿主（"车机"角色，连本机 5277）：
 │              #   wire.rs（AA 信封成帧）、proto.rs（prost 编译的 aasdk
 │              #   protobuf 子集）、session.rs（会话状态机：版本→TLS→
-│              #   AUTH_COMPLETE→SDR→通道开→AV/音频焦点）、certs/（aasdk
-│              #   开发证书）、fixtures/dhu-sdr.bin（DHU 2.0 实抓 SDR）
+│              #   AUTH_COMPLETE→SDR→通道开→AV/音频焦点）、input.rs（
+│              #   反向输入 ch3 编码：Touch/Key 双族）、video_pipeline.rs
+│              #   （ch2→VideoEvent 纯管道）、nav_pipeline.rs（ch6→信件
+│              #   纯管道）、certs/（aasdk 开发证书）、fixtures/（DHU SDR
+│              #   + nav/video 回放序列）
 ├── airplay/   # W3/W4 集成层：client（AirPlay 手机角色会话）、labcar（实验室
-│              #   车机）、tunnel（AirPlay 会话内的 iAP2 控制隧道：识别/
+│              #   车机）、input（HID 报文解码：触摸/dpad → InputEvent）、tunnel（AirPlay 会话内的 iAP2 控制隧道：识别/
 │              #   认证/订阅/信件投递 + run_script 假导航回放）
 ├── testcar/   # 假车机：TCP 车机角色（握手→订阅→信件逐项语义校验→停订）
 ├── refcar/    # 参照车机：carplayd 对拍，接受我们的完整协议栈

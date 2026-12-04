@@ -698,7 +698,7 @@ pub async fn run_live(
     letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
     timeout: Duration,
 ) -> Result<TunnelReport, TunnelError> {
-    let (tunnel, _video) = run_full(transmitter, letters, None, timeout).await?;
+    let (tunnel, _video) = run_full(transmitter, letters, None, None, timeout).await?;
     Ok(tunnel)
 }
 
@@ -724,6 +724,9 @@ pub async fn run_full(
         tokio::sync::mpsc::Receiver<aahost::video_pipeline::VideoEvent>,
         crate::video::VideoRelayConfig,
     )>,
+    // 反向输入出口（Phase 2：车机 HID 报文解码后的语义事件——触摸/dpad；
+    // aahost 会话经 set_input_rx 消费编码 ch3）
+    input: Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>,
     timeout: Duration,
 ) -> Result<(TunnelReport, crate::video::VideoReport), TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
@@ -754,6 +757,8 @@ pub async fn run_full(
         }
     };
     let mut video_open = true;
+    // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
+    let mut hid_decoder = crate::input::HidDecoder::new();
 
     let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
         // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
@@ -817,8 +822,19 @@ pub async fn run_full(
             },
         };
         if let Some(mut pending) = pending {
-            if let Command::IApSendMessage(c) = pending.command() {
-                iap2.read_frame_buf(c.data.as_ref());
+            match pending.command() {
+                Command::IApSendMessage(c) => iap2.read_frame_buf(c.data.as_ref()),
+                // Phase 2 反向输入：车机触摸/dpad 的 HID 报文 → 语义事件出口
+                Command::HidSendReport(hid) => {
+                    if let (Some(ev), Some(tx)) = (
+                        hid_decoder.decode(hid.hid_report.as_ref()),
+                        input.as_ref(),
+                    ) {
+                        // 无界同步通道：输入事件稀疏（人手速度），无背压需求
+                        let _ = tx.send(ev);
+                    }
+                }
+                _ => {}
             }
             // 对称于车机侧处理（catplay receiver 同款：恒 Ok）
             pending.respond_ok();

@@ -406,6 +406,8 @@ pub struct AaHostSession {
     letter_sink: Option<std::sync::mpsc::Sender<rgi::Letter>>,
     /// 视频事件出口（Phase 2：AirPlay 屏幕流转发方注入；None 时仅 AADUMP 落盘）。
     video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
+    /// 反向输入入口（Phase 2：AirPlay HID 解码事件经此注入 ch3；run 泵吸）。
+    input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
 }
 
 impl AaHostSession {
@@ -529,6 +531,7 @@ impl AaHostSession {
             nav_flush_letter: None,
             letter_sink: None,
             video_sink: None,
+            input_rx: None,
         })
     }
 
@@ -543,6 +546,22 @@ impl AaHostSession {
     /// 注入视频事件出口（Phase 2：ch2 编码配置/帧经此送 AirPlay 屏幕流转发方）。
     pub fn set_video_sink(&mut self, sink: std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>) {
         self.video_sink = Some(sink);
+    }
+
+    /// 注入反向输入入口（Phase 2：车机触摸/dpad 经 AirPlay HID 解码后由
+    /// 转发泵送入；run 循环逐事件编码 ch3 InputReport）。
+    pub fn set_input_rx(&mut self, rx: std::sync::mpsc::Receiver<crate::input::InputEvent>) {
+        self.input_rx = Some(rx);
+    }
+
+    /// 发一个反向输入事件（ch3 INPUT_REPORT——触摸/按键，毫秒时戳信封）。
+    pub fn send_input_event(&mut self, ev: &crate::input::InputEvent) -> Result<(), SessionError> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let body = crate::input::encode_input_report(ts, ev);
+        self.send_encrypted(3, input_msg::INPUT_REPORT, &body)
     }
 
     /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
@@ -640,6 +659,17 @@ impl AaHostSession {
                         }
                     }
                 }
+            }
+            // ⓪' 反向输入（Phase 2）：AirPlay HID 解码事件 → ch3 InputReport
+            //     （触摸/dpad——车机屏/旋钮的回程；take/put 规避借用交叉）
+            if self.input_rx.is_some() {
+                let rx = self.input_rx.take().expect("input_rx is_some");
+                while let Ok(ev) = rx.try_recv() {
+                    if let Err(e) = self.send_input_event(&ev) {
+                        self.report.errors.push(format!("INPUT: {e}"));
+                    }
+                }
+                self.input_rx = Some(rx);
             }
             // ⓪ 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
             // 停发会让 AA 回落保守态（launcher 不渲染）

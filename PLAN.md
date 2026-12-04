@@ -118,6 +118,11 @@
         仍按原计划另议
 - **音频全链路**：AA 音频本机收 → AAC → CarPlay 流；车麦克风 → AA 语音上行（参照 carplayd 三通道音频 media/ducking/swap 与 docs/16）
 - **触摸回传**：车机屏输入 → aa-host → AA App
+  - [x] **HID 反向通路（2026-12-05 lab+live 闭环）**：CarPlay 输入承载是
+        HID（触摸 5B 绝对坐标/dpad 1B 用法码）→ `airplay::input` 解码 →
+        `aahost::input` ch3 编码（TouchEvent/KeyEvent 双族）→ AA App。
+        labcar 注入 API + demo AAHIDFILE 全链路；实测 4 报文精确到达。
+        真车待办：读 hidDescriptor 动态适配、多点触摸、touchpad 相对量
 - **自启链落地**：BT 广播触发 + routine 备选；"弹窗消失 = 成功"指示
 - CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）+ **L2 视频回放**
   （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）
