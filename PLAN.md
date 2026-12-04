@@ -191,9 +191,11 @@
       主动视频焦点宣告（docs/wireless-protocol.md §8.2-8.6）。
 
 **明日续点（按优先序）：**
-- [ ] 1c 真车收尾（把 labcar 换真 BMW MGU 车机）：真数据信件过真实
-      AirPlay/iAP2 会话 → HUD 箭头点亮——预期距实车仅剩无线链路段
-      （W1/W2 BLE+WiFi）与 app 化封装
+- [ ] 1c 真车收尾（**准备已就绪 2026-12-04，等实车窗口**）：courier-live-demo
+      `--car <ip:port>`（手动）与 `--car auto`（mDNS 发现，真机网络形态）+
+      runbook（docs/real-car.md：五层判据/风险预案/记录要求——首配 PIN/
+      iAP2 通道/容量 profile 均有预案）。剩余执行项：上车跑 runbook →
+      真车 Identify 原始声明（第一手 RGI profile 反哺 mock）→ HUD 人眼判据
 - [x] **aahost SDR 换我方构造（2026-12-04 完成）**——AASDR=ours（9 服务
       逐字段对齐 DHU 实抓 + 身份 AACourier），真机 A/B 验收两形态均被
       AA 17.8 完全接受（含 courier-live-demo 全链）；DHU 623B 重放降级为
