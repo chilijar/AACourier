@@ -50,6 +50,7 @@ dependencies = [
  "catplay_tracing",
  "catplay_util",
  "iap2",
+ "log",
  "macaddr",
  "rgi",
  "ring",
@@ -548,6 +549,7 @@ dependencies = [
  "airplay",
  "catplay_hap",
  "jni",
+ "log",
  "rgi",
  "tokio",
 ]

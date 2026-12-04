@@ -36,6 +36,29 @@ struct Bridge {
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
 
+/// logcat 日志器（把 `log` 门面记录——含 catplay 内部日志——转发
+/// logcat，tag AACourier）。装一次，失败静默（重复启动）。
+struct LogcatLogger;
+
+impl log::Log for LogcatLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        alog(&format!("[{}] {}", record.level(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+fn install_logger() {
+    let _ = log::set_boxed_logger(Box::new(LogcatLogger));
+    log::set_max_level(if cfg!(debug_assertions) {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    });
+}
+
 fn bridge() -> &'static Bridge {
     BRIDGE.get_or_init(|| Bridge {
         status: Arc::new(Mutex::new("未启动".into())),
@@ -98,6 +121,7 @@ pub extern "C" fn Java_com_aacourier_app_MainActivity_startBridge(
     }
 
     bridge().stop.store(false, Ordering::Relaxed);
+    install_logger();
     set_status(format!("启动中（AA {aa_addr} → 车机 {car_addr}，{run_secs}s）"));
 
     let status = bridge().status.clone();

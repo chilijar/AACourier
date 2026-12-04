@@ -9,8 +9,24 @@ use std::time::{Duration, Instant};
 use airplay::labcar::{LabCar, LabMode};
 use catplay_util::AsyncShutdown;
 
+/// stderr 日志器（log 门面 → eprintln——LABLOG=1 启用；默认安静）。
+struct StderrLogger;
+impl log::Log for StderrLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record) {
+        eprintln!("[catplay:{}] {}", record.level(), record.args());
+    }
+    fn flush(&self) {}
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::var("LABLOG").is_ok() {
+        let _ = log::set_boxed_logger(Box::new(StderrLogger));
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     let seq = std::env::args().nth(1).as_deref() == Some("seq");
     let mode = match std::env::args().nth(1).unwrap_or_default().as_str() {
         "enforce" => LabMode::EnforcePairing,

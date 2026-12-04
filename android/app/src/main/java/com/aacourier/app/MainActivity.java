@@ -45,7 +45,14 @@ public class MainActivity extends Activity {
         public void run() {
             if (!running) return;
             try {
-                statusView.setText(bridgeStatus());
+                String s = bridgeStatus();
+                statusView.setText(s);
+                // 终态自动复位运行旗（失败/收尾后允许直接再启动——
+                // aahost 线程按 run_secs 自然结束，不等它清旗）
+                if (s.contains("失败") || s.contains("收尾") || s.contains("结束")) {
+                    running = false;
+                    statusView.append("\n（已复位——可再点「开始」）");
+                }
             } catch (Throwable t) {
                 statusView.setText("状态查询失败: " + t);
             }

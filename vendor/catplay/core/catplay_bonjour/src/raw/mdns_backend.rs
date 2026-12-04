@@ -479,6 +479,16 @@ impl RawMdnsBackend {
         }
     }
 
+    // AACourier 偏差记录（2026-12-05，上游可移植）：Android 的 libc 绑定无
+    // RTMGRP_* 常量（netlink 组播）——接口变更监视在 android 返回
+    // Unsupported（调用侧 netlink_signal_task 对 Err 已宽放——mDNS
+    // reconcile 退化，不影响收发）。
+    #[cfg(target_os = "android")]
+    fn create_netlink_listener() -> io::Result<AsyncFd<OwnedFd>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "android: netlink iface watch unavailable"))
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn create_netlink_listener() -> io::Result<AsyncFd<OwnedFd>> {
         let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::NETLINK_ROUTE) };
         if fd < 0 {

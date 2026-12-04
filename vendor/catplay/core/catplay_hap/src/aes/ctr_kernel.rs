@@ -915,6 +915,15 @@ fn last_errno() -> AfAlgError {
     AfAlgError::Sys(errno())
 }
 
+// AACourier 偏差记录（2026-12-05）：errno() 并入 android（bionic 的
+// errno 取法是 __errno()；AF_ALG 内核路径在 android 运行时不可用即走
+// 软 AES 退化——与本文件非 linux 桌面形态同款行为）
+#[cfg(target_os = "android")]
+#[inline]
+fn errno() -> i32 {
+    unsafe { *libc::__errno() }
+}
+
 #[cfg(target_os = "linux")]
 #[inline]
 fn errno() -> i32 {

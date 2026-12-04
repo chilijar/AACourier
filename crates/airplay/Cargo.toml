@@ -21,6 +21,7 @@ aahost = { path = "../aahost" }
 
 async-trait = "0.1"
 bytes = "1"
+log = "0.4"
 macaddr = "1"
 ring = { version = "0.17", default-features = false }
 thiserror = "2"

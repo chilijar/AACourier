@@ -134,6 +134,9 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
 
     fn init_stream(&mut self, stream: &mut TcpStream) -> Result<(), Self::Error> {
         stream.set_nodelay(true)?;
+        // AACourier 偏差记录（2026-12-05）：TCP_QUICKACK 是 std 的 linux
+        // 专有 API（android 无 std::os::linux）——延迟优化，android 跳过
+        #[cfg(not(target_os = "android"))]
         std::os::linux::net::TcpStreamExt::set_quickack(stream, true)?;
 
         Ok(())

@@ -222,8 +222,14 @@ impl LabCar {
             AirPlayReceiverProfile::CarPlay,
         );
         let session = RtspReceiver::new(receiver);
+        // 绑址可配（LABCAR_BIND=0.0.0.0——模拟器/真机跨网段直连形态：
+        // 事件通道是车机监听的独立端口，adb reverse 只映主端口会拒连）
+        let bind_ip: Ipv4Addr = std::env::var("LABCAR_BIND")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Ipv4Addr::new(127, 0, 0, 1));
         let (helper, addr) = TcpHelper::accept_timeout(
-            SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0),
+            SocketAddrV4::new(bind_ip, 0),
             Duration::ZERO, // ZERO = 永久等待，后台异步 accept
             session,
         )?;

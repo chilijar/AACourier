@@ -128,7 +128,12 @@
         真车待办：读 hidDescriptor 动态适配、多点触摸、touchpad 相对量
 - **自启链落地**：BT 广播触发 + routine 备选；"弹窗消失 = 成功"指示
 - CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）+ **L2 视频回放**
-  （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）
+  （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）+ L2 音频回放
+  （`audio_replay`）+ L2 输入回放（`input_replay`）
+- [x] **APK 交付（2026-12-05）**：`android/`（JNI cdylib + 单 Activity，
+  `build-apk.sh` 一键）——手机直装连真车（v2 手动 IP 形态）。aahost 连
+  本机 AA App，AirPlay 连车机，配对落盘。模拟器冒烟到 UDP 回程被
+  双层 NAT 拒（环境限制，真车不适用）
 
 ### Phase 3（回归）：盒子形态
 

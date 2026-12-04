@@ -468,3 +468,28 @@ aahost ch4/ch5 ──DATA(0x0000)[8B 时戳][PCM i16 LE]──→ AudioEvent
 + latency；外推早于当下的帧钳 now（即到即播）。v1 恒 `now+latency` 在
 到达突发时会突发显示，v2 保源侧节奏。AA 时戳在 VideoEvent 里携带
 （`pts_us`）。
+
+### 8.13 APK 交付（手机直装形态，2026-12-05）
+
+**产物**：`android/build-apk.sh` → `android/app/build/outputs/apk/debug/
+app-debug.apk`（aarch64，含 libcourier.so ~19MB）。
+
+- **结构**：`crates/android`（JNI cdylib——桥接 courier-live-demo 真车拓扑：
+  aahost 连**本机** 127.0.0.1:5277（手机上的 AA App head unit server）+
+  AirPlay 手机角色连车机 → run_full 四流）+ `android/app`（单 Java
+  Activity：AA 设置入口按钮 / 车机 IP 输入 / 开始 / 状态轮询）。
+- **配对持久化**：`HomekitStorageFile::file`（app files 目录）——首配
+  SRP PIN 后走 pair-verify 快路径。
+- **构建链**（坑全记 AGENTS.local）：cargo-ndk（`-P 26` 平台语义）/
+  openssl vendored 直接可编 / fdk-aac-sys 的 AOSP 私有头经
+  `android/shim/log/log.h` 垫片 / libopus 预建（cmake+NDK 工具链，
+  `OPUS_LIB_DIR`）/ 3 处 vendor cfg 偏差（登记 AGENTS.md）。
+- **App 内 logcat 日志器**（`LogcatLogger`——catplay 内部日志直通，
+  tag `AACourier`）；labcar 侧 `LABLOG=1` 同款。
+- **冒烟**（模拟器，adb reverse→0.0.0.0 直连混合形态）：APK/so/JNI/
+  桥线程/**aahost 连模拟器自身 AA 服务器**/AirPlay 握手+iAP2 DETECT
+  全通；**UDP 回程（timing）被模拟器双层 NAT 拒**（ICMP 实证——真车
+  WiFi 手机 IP 直连可路由，不适用）。完整协议闭环仍以桌面 189 项测试
+  为 CI 判据。
+- **Kotlin 终态复位**：状态含 失败/收尾/结束 时自动复位运行旗（可直接
+  再点开始——aahost 线程按 run_secs 自然收尾不等清旗）。

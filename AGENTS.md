@@ -127,6 +127,18 @@ cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主连真机（模拟�
 
 ## 已知问题
 
+### vendor 偏差登记（Android 支持——上游可移植，待提 PR）
+
+零 vendor 改动原则因 **APK 交叉编译**（aarch64-linux-android）开了 3 处
+最小 cfg 例外（全部带就地注释，均可上游）：
+
+| 位置 | 偏差 | 理由 |
+|---|---|---|
+| catplay_ring `ring_storage.rs` | `shm_open_unique` 排除 android；`memfd_create_unique` 并入 android；调用点同 cfg | Android 无 POSIX shm（libc 绑定缺）；memfd 有绑定（API 30+，低版本优雅退化 MirroredVec） |
+| catplay_bonjour `mdns_backend.rs` | `create_netlink_listener` 在 android 返回 Unsupported | libc 的 android 绑定无 RTMGRP_*；调用侧本就按 Err 宽放（mDNS reconcile 退化） |
+| （无第三处——fdk-aac-sys 的 AOSP 私有头经 `android/shim/log/log.h` 垫片 + CXXFLAGS -I 注入解决，未动 vendor） | | |
+
+
 1. **1c 卡点**：aahost 的 AV Config(0x8003) 应答格式待精修（对齐 DHU gdb
    实测 `80 03 08 02 10 02 18 00` 逐通道变体）→ 视频流启动 → CarApp 框架
    激活 → ch6 收 Trip。

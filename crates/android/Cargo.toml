@@ -16,4 +16,5 @@ rgi = { path = "../rgi" }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 
 jni = "0.21"
+log = "0.4"
 tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }
