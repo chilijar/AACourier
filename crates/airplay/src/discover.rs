@@ -1,0 +1,109 @@
+//! # discover —— mDNS 车机发现（真车 v1.5 的半自动连接）
+//!
+//! 扫描 `_airplay._tcp`（catplay_bonjour 的 `Bonjour::watch`），返回同网段
+//! 的 AirPlay 端点（真车 CarPlay 车机/Apple TV/HomePod 均在此类型下）。
+//! 调用方按 `model`/`features` 选车机端点交给 `client::connect`。
+//!
+//! 环境前提：组播可用的网络接口（`iface`，如 `wlan0`；**WSL2 NAT 模式
+//! 组播受限——实验室本机通常不可用**，真机/车机网络/桌面直连 Wi-Fi 形态
+//! 生效）。`Bonjour::with_iface` 的 probe 会先验证组播稳定性。
+
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
+
+use catplay_bonjour::{Bonjour, BonjourType};
+use catplay_carplay::common::{AirPlayBonjourEntry, AirPlayFeature};
+
+/// 一个发现的 AirPlay 端点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarEndpoint {
+    /// 实例名（mDNS instance，通常含设备名）。
+    pub instance: String,
+    /// model TXT 字段（车机型号串）。
+    pub model: String,
+    /// 端点地址（首个解析地址 + 声明端口）。
+    pub addr: SocketAddr,
+    /// 车机声明的 AirPlay features 位集。
+    pub features: AirPlayFeature,
+}
+
+/// 发现错误。
+#[derive(Debug, thiserror::Error)]
+pub enum DiscoverError {
+    #[error("mDNS 后端不可用（iface {iface}：组播探测失败——WSL2 NAT 形态常见，真机/直连网络可用）: {source}")]
+    Multicast {
+        iface: String,
+        source: catplay_bonjour::BonjourError,
+    },
+    #[error("{timeout:?} 内未发现任何 AirPlay 端点（iface {iface}）")]
+    NotFound {
+        iface: String,
+        timeout: Duration,
+    },
+}
+
+/// 扫描 `_airplay._tcp` 一个周期，返回全部 AirPlay 端点。
+///
+/// **阻塞当前线程约 `timeout`**（watch 快照 + 等待窗口）；须在
+/// tokio 运行时内调用（catplay bonjour 的 watch 内部起任务）。
+/// 调用方按 model/features 挑车机（如 `model` 含 "BMW"）后交
+/// [`crate::client::connect`]。
+pub async fn scan_airplay(iface: &str, timeout: Duration) -> Result<Vec<CarEndpoint>, DiscoverError> {
+    let bonjour = Bonjour::with_iface(iface, BonjourType::Ipv6AndIpv4).map_err(|source| {
+        DiscoverError::Multicast {
+            iface: iface.into(),
+            source,
+        }
+    })?;
+    let cache = bonjour.watch::<AirPlayBonjourEntry>();
+
+    // 等一个发现窗口（mDNS 响应周期通常 1~几秒）
+    tokio::time::sleep(timeout).await;
+
+    let snapshot: HashMap<String, catplay_bonjour::BonjourCached<AirPlayBonjourEntry>> =
+        cache.borrow().clone();
+    let mut out = Vec::with_capacity(snapshot.len());
+    for (fullname, cached) in snapshot {
+        let meta = &cached.entry.meta;
+        let data = &cached.entry.data;
+        let addr = meta
+            .addrs
+            .first()
+            .copied()
+            .or_else(|| meta.ips.first().map(|ip| SocketAddr::new(*ip, meta.port)));
+        if let Some(addr) = addr {
+            out.push(CarEndpoint {
+                instance: fullname
+                    .split('.')
+                    .next()
+                    .unwrap_or(&fullname)
+                    .to_string(),
+                model: data.model.clone(),
+                addr,
+                features: data.features,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(DiscoverError::NotFound {
+            iface: iface.into(),
+            timeout,
+        });
+    }
+    // 稳定排序（多端点时选择可复现）
+    out.sort_by(|a, b| (&a.instance, a.addr).cmp(&(&b.instance, b.addr)));
+    Ok(out)
+}
+
+/// 便捷形态：扫描并取**第一个**疑似 CarPlay 车机的端点。
+///
+/// 疑似判据：features 含 [`AirPlayFeature::SCREEN`]（可投屏）。
+/// Apple TV/HomePod 也会命中——多设备环境用 [`scan_airplay`] 自选。
+pub async fn find_carplay_car(iface: &str, timeout: Duration) -> Result<CarEndpoint, DiscoverError> {
+    let all = scan_airplay(iface, timeout).await?;
+    all.into_iter()
+        .find(|e| e.features.contains(AirPlayFeature::SCREEN))
+        .ok_or(DiscoverError::NotFound {
+            iface: iface.into(),
+            timeout,
+        })
+}

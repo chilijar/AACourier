@@ -10,7 +10,7 @@
 |---|---|
 | 车机 | BMW MGU 世代（无线 CarPlay 已实证消费 RGI：真 iPhone 出箭头，高德 iOS 同） |
 | 手机 | 开发手机（AACourier 运行设备 + amapilot 数据源同机） |
-| 连接形态 | **v1 手动 IP**：手机入车 WiFi（或车机已知 IP）→ `courier-live-demo --car <ip:7000>` 直连 AirPlay RTSP；BLE 发现/W1/W2 自动化后续接入 |
+| 连接形态 | **v1 手动 IP / v1.5 mDNS 自动**：手动——`courier-live-demo --car <ip:7000>` 直连；mDNS——`--car auto`（`AAIFACE` 指定接口，默认 wlan0；WSL2 NAT 组播受限，**真机/桌面直连 Wi-Fi 形态生效**）。BLE 发现/0x5703 入网（W1/W2）后续接入 |
 | 工具 | 本仓 `courier-live-demo --car`（真车模式已就绪：catplay 全栈引导 + run_live 真数据隧道） |
 
 ## 1. 实验前检查单
@@ -50,8 +50,13 @@ adb shell am start -n com.amapilot/.share.ShareReceiveActivity \
 # 触摸点击通道（车机选路行的提交等）
 touch /tmp/opencode/tapfile-real
 
+# v1 手动 IP：
 AATAPFILE=/tmp/opencode/tapfile-real \
   ./target/debug/courier-live-demo --car <车机IP>:7000 127.0.0.1:5278 180
+
+# v1.5 mDNS 自动发现（真机/直连网络形态）：
+AAIFACE=wlan0 AATAPFILE=/tmp/opencode/tapfile-real \
+  ./target/debug/courier-live-demo --car auto 127.0.0.1:5278 180
 ```
 
 预期时序（日志判读）：

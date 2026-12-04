@@ -7,6 +7,7 @@ description = "W3 集成层：以 catplay_carplay 为基座的 AirPlay 手机角
 
 [dependencies]
 catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
+catplay_bonjour = { path = "../../vendor/catplay/core/catplay_bonjour" }
 catplay_csm = { path = "../../vendor/catplay/core/catplay_csm" }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 catplay_iap2_client = { path = "../../vendor/catplay/async/catplay_iap2_client" }

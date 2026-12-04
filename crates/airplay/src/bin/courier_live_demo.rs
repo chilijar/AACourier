@@ -25,13 +25,13 @@ use aahost::session::AaHostSession;
 
 #[tokio::main]
 async fn main() {
-    // 参数：[--car <ip:port>] [aa-addr] [run-secs]
+    // 参数：[--car <ip:port|auto>] [aa-addr] [run-secs]
     let mut args = std::env::args().skip(1);
     let (car_addr, mut rest) = match args.next().as_deref() {
         Some("--car") => {
             let addr = args
                 .next()
-                .unwrap_or_else(|| panic!("--car 需要车机地址 ip:port（AirPlay RTSP，通常 :7000）"));
+                .unwrap_or_else(|| panic!("--car 需要车机地址 ip:port（AirPlay RTSP，通常 :7000）或 auto（mDNS 发现）"));
             (Some(addr), args)
         }
         _ => (None, args),
@@ -92,8 +92,29 @@ async fn main() {
     });
 
     // ③ courier：手机角色连对端（labcar 或真车）→ run_live 隧道
-    //    真车形态：配对记录持久化（首配 SRP PIN 后 connect_known 快路径复用）
+    //    真车形态：`--car auto` 走 mDNS 发现（`AAIFACE` 环境变量指定网络
+    //    接口，默认 wlan0——WSL2 NAT 组播受限，真机/直连网络可用）；
+    //    显式 ip:port 直连（v1 手动形态）
     let peer = match car_addr.as_deref() {
+        Some("auto") => {
+            let iface = std::env::var("AAIFACE").unwrap_or_else(|_| "wlan0".into());
+            println!("[live] mDNS 扫描 _airplay._tcp（iface {iface}，5s 窗口）…");
+            let cars = match airplay::discover::scan_airplay(&iface, Duration::from_secs(5)).await {
+                Ok(c) => c,
+                Err(e) => panic!("mDNS 发现失败: {e:?}（可改 --car <ip:port> 手动指定）"),
+            };
+            println!("[live] 发现 {} 个 AirPlay 端点:", cars.len());
+            for c in &cars {
+                println!("  {} @ {} model={:?}", c.instance, c.addr, c.model);
+            }
+            match cars.into_iter().find(|c| c.features.contains(catplay_carplay::common::AirPlayFeature::SCREEN)) {
+                Some(c) => {
+                    println!("[live] 选定可投屏端点: {} @ {}", c.instance, c.addr);
+                    c.addr
+                }
+                None => panic!("无可投屏端点（含 SCREEN 特征）——改 --car <ip:port> 手动指定"),
+            }
+        }
         Some(a) => a
             .parse()
             .unwrap_or_else(|e| panic!("--car 地址 {a}: {e}")),
