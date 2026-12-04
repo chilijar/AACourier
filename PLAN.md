@@ -203,7 +203,10 @@
 - [ ] 升级路径解锁决策：vendor 一行开关 vs 等上游修锁语义
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
-- [ ] letter builder 精修：按 Identify 的 recvmsgs 过滤信件类型
+- [x] **letter builder 精修（2026-12-04 完成）**——rgi::letter_caps
+      （IdentifyCaps + enforce_letter：recvmsgs 消息过滤/UTF-8 字符级
+      截断/窗口裁剪），tunnel 发送统一过 enforce；语义修正：0x5201
+      的 maneuver_current_list 是车端槽位窗口指针（与信内 burst 独立）
 - [ ] 真机清单：specifier 静默性/FGS 前台资格/Suggestion 通道
 - [ ] mock 车断言模式（时序断言集，mock-car-design.md §2）
 
