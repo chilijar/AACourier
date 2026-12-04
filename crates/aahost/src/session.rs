@@ -44,11 +44,99 @@ pub mod control_msg {
 
 /// AV 通道消息 ID（0x8000 族，aasdk MediaMessageId）。
 pub mod av_msg {
+    pub const DATA: u16 = 0x0000;
+    pub const CODEC_CONFIG: u16 = 0x0001;
     pub const SETUP_REQUEST: u16 = 0x8000;
     pub const START_INDICATION: u16 = 0x8001;
     pub const STOP_INDICATION: u16 = 0x8002;
     pub const CONFIG: u16 = 0x8003;
     pub const ACK: u16 = 0x8004;
+    pub const VIDEO_FOCUS_REQUEST: u16 = 0x8007;
+    pub const VIDEO_FOCUS_NOTIFICATION: u16 = 0x8008;
+}
+
+/// 传感器通道消息 ID（aasdk SensorMessageId，ch1）。
+pub mod sensor_msg {
+    pub const REQUEST: u16 = 0x8001;
+    pub const RESPONSE: u16 = 0x8002;
+    pub const BATCH: u16 = 0x8003;
+}
+
+/// 输入通道消息 ID（aasdk InputMessageId，ch3）。
+pub mod input_msg {
+    pub const INPUT_REPORT: u16 = 0x8001;
+    pub const KEY_BINDING_REQUEST: u16 = 0x8002;
+    pub const KEY_BINDING_RESPONSE: u16 = 0x8003;
+}
+
+/// protobuf varint 字段写入（field 编号 + wire type 0）。
+fn push_varint_field(out: &mut Vec<u8>, field: u64, v: u64) {
+    push_varint(out, (field << 3) | 0);
+    push_varint(out, v);
+}
+
+/// protobuf 嵌套字段写入（field 编号 + wire type 2）。
+fn push_bytes_field(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+    push_varint(out, (field << 3) | 2);
+    push_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+/// protobuf varint 字段读取（field 编号匹配，wire type 0）。
+fn proto_varint(data: &[u8], field: u64) -> Option<u64> {
+    let mut i = 0;
+    while i < data.len() {
+        let key = decode_varint(&data[i..])?;
+        i += varint_len(key);
+        let (f, wt) = (key >> 3, key & 7);
+        if wt == 0 {
+            let v = decode_varint(&data[i..])?;
+            i += varint_len(v);
+            if f == field {
+                return Some(v);
+            }
+        } else if wt == 2 {
+            let l = decode_varint(&data[i..])? as usize;
+            i += varint_len(l as u64) + l;
+        } else {
+            return None; // v1 不处理的 wire type
+        }
+    }
+    None
+}
+
+fn decode_varint(data: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for (i, b) in data.iter().take(10).enumerate() {
+        v |= ((b & 0x7f) as u64) << (i * 7);
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn varint_len(v: u64) -> usize {
+    let mut n = 1;
+    let mut x = v >> 7;
+    while x > 0 {
+        n += 1;
+        x >>= 7;
+    }
+    n
+}
+
+fn push_varint(out: &mut Vec<u8>, v: u64) {
+    let mut x = v;
+    loop {
+        let b = (x & 0x7f) as u8;
+        x >>= 7;
+        if x == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
 }
 
 /// 会话错误。
@@ -119,10 +207,15 @@ struct TunnelIo {
     in_pos: usize,
     /// 当前入站帧的通道（解出明文的归属）。
     current_in_channel: ChannelId,
+    /// 当前入站帧的标志（明文层消息重组按 FIRST/LAST 判边界）。
+    current_in_flags: u8,
     /// PLAIN 控制帧侧队列（ping 等与密文交错到达）。
     plain_queue: std::collections::VecDeque<Frame>,
-    /// 分片重组缓冲。
+    /// PLAIN 分片重组缓冲（握手期密文层拼接）。
     fragment: Option<Vec<u8>>,
+    /// ENCRYPTED 分片的明文层消息重组缓冲（AA 大消息每片独立 TLS 记录，
+    /// 消息边界由帧标志承载——见 read_encrypted_message）。
+    msg_fragment: Option<(ChannelId, Vec<u8>)>,
 }
 
 enum OutMode {
@@ -137,19 +230,21 @@ enum OutMode {
 }
 
 impl TunnelIo {
-    /// 阻塞收一帧（含分片重组），PLAIN 控制帧入侧队列，密文帧入 in_buf。
+    /// 阻塞收一帧，PLAIN 控制帧入侧队列，密文帧入 in_buf。
+    /// ENCRYPTED 分片帧逐帧直通（每片独立 TLS 记录，消息边界在明文层重组）；
+    /// PLAIN 分片（握手期）在密文层拼接。
     fn pump_frame(&mut self) -> Result<(), SessionError> {
         loop {
             let frame = self.read_one_frame()?;
-            // 分片消息（FIRST/MIDDLE/LAST）
-            if !frame.is_bulk() {
+            // PLAIN 分片消息（FIRST/MIDDLE/LAST）：密文层拼接
+            if !frame.is_bulk() && !frame.is_encrypted() {
                 let frag = self.fragment.get_or_insert_with(Vec::new);
                 frag.extend_from_slice(&frame.payload);
                 if frame.is_last() {
                     let whole = self.fragment.take().unwrap();
                     return self.accept_frame(Frame {
                         channel: frame.channel,
-                        flags: wire::flags::BULK | (frame.flags & wire::flags::ENCRYPTED),
+                        flags: wire::flags::BULK,
                         frame_size: whole.len(),
                         total_size: None,
                         payload: whole,
@@ -157,6 +252,7 @@ impl TunnelIo {
                 }
                 continue;
             }
+            // BULK 或 ENCRYPTED 分片：逐帧直通
             return self.accept_frame(frame);
         }
     }
@@ -169,6 +265,7 @@ impl TunnelIo {
                 self.in_buf = frame.payload[2..].to_vec();
                 self.in_pos = 0;
                 self.current_in_channel = CHANNEL_CONTROL;
+                self.current_in_flags = frame.flags;
                 Ok(())
             } else {
                 self.plain_queue.push_back(frame);
@@ -180,6 +277,7 @@ impl TunnelIo {
             self.in_buf = frame.payload;
             self.in_pos = 0;
             self.current_in_channel = frame.channel;
+            self.current_in_flags = frame.flags;
             Ok(())
         }
     }
@@ -224,9 +322,19 @@ impl TunnelIo {
                 p.extend_from_slice(&data);
                 (CHANNEL_CONTROL, 0, p)
             }
-            OutMode::AppEncrypted(ch) => (ch, wire::flags::ENCRYPTED, data),
+            OutMode::AppEncrypted(ch) => {
+                // 服务层消息（SDR/Ping/AudioFocus/SensorResponse/MediaConfig/…）
+                // = aasdk MessageType::SPECIFIC：ENCRYPTED|BULK = 0x0b（不带 CONTROL）
+                (ch, wire::flags::ENCRYPTED | wire::flags::BULK, data)
+            }
             OutMode::AppEncryptedControl(ch) => {
-                (ch, wire::flags::ENCRYPTED | wire::flags::CONTROL, data)
+                // 仅 CHANNEL_OPEN_RESPONSE（aasdk MessageType::CONTROL）：
+                // ENCRYPTED|CONTROL|BULK = 0x0f（aa-proxy 实证注释同值）
+                (
+                    ch,
+                    wire::flags::ENCRYPTED | wire::flags::CONTROL | wire::flags::BULK,
+                    data,
+                )
             }
         };
         if payload.len() > MAX_FRAME_PAYLOAD {
@@ -276,6 +384,11 @@ impl Write for TunnelIo {
 pub struct AaHostSession {
     ssl: SslStream<TunnelIo>,
     report: SessionReport,
+    /// AV 通道流控状态：channel → (session_id, 累计 ACK 计数)。
+    /// 手机在 START 声明 session_id，此后每个 DATA 消息要求累计 ACK
+    /// （open-android-auto AVMediaAck / aa-proxy display.rs 同款语义），
+    /// 缺 ACK → "Waiting for ack timeout, video frame dropped" → 会话拆。
+    av_sessions: std::collections::HashMap<ChannelId, (i32, u32)>,
 }
 
 impl AaHostSession {
@@ -297,8 +410,10 @@ impl AaHostSession {
             in_buf: Vec::new(),
             in_pos: usize::MAX,
             current_in_channel: 0,
+            current_in_flags: 0,
             plain_queue: Default::default(),
             fragment: None,
+            msg_fragment: None,
         };
 
         // ① 版本交换（PLAIN ch0）
@@ -392,10 +507,40 @@ impl AaHostSession {
         Ok(Self {
             ssl: ssl_stream,
             report,
+            av_sessions: Default::default(),
         })
     }
 
+    /// 发一次触摸点击（DOWN + UP 两条 InputReport，ch3）。
+    ///
+    /// 坐标系 = 视频流分辨率（SDR 声明的 VideoConfiguration，本配置 800x480）。
+    /// InputReport proto：field1 timestamp、field3 touch_event{pointer_data{y,x,id}, action}。
+    pub fn send_tap(&mut self, x: u32, y: u32) -> Result<(), SessionError> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for action in [0u64, 1u64] {
+            // DOWN=0 / UP=1（PointerAction）
+            let mut pointer = Vec::new();
+            push_varint_field(&mut pointer, 1, x as u64);
+            push_varint_field(&mut pointer, 2, y as u64);
+            push_varint_field(&mut pointer, 3, 0);
+            let mut touch = Vec::new();
+            push_bytes_field(&mut touch, 1, &pointer);
+            push_varint_field(&mut touch, 3, action);
+            let mut report = Vec::new();
+            push_varint_field(&mut report, 1, ts + action);
+            push_bytes_field(&mut report, 3, &touch);
+            self.send_encrypted(3, input_msg::INPUT_REPORT, &report)?;
+        }
+        Ok(())
+    }
+
     /// 消息泵：跑到超时/断连。处理 SD 请求、开通道、ping；记录一切明文。
+    ///
+    /// AADUMP 环境变量：视频流（ch2 DATA/CODEC_CONFIG 的 H264 载荷）写入该文件
+    /// （Annex-B 原样追加），供离线解码判读 launcher 画面。
     pub fn run(&mut self, duration: Duration) -> SessionReport {
         let deadline = Instant::now() + duration;
         self.ssl.get_ref().stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
@@ -434,44 +579,82 @@ impl AaHostSession {
         self.report.clone()
     }
 
-    /// 读一条加密消息：收帧 → SSL 解密 → (channel, msg_type, body)。
+    /// 读一条加密消息：收帧 → SSL 解密 → 按帧标志重组 → (channel, msg_type, body)。
+    ///
+    /// AA 大消息（视频帧等）被拆成多个 wire 帧（FIRST/MIDDLE/LAST），每帧独立
+    /// TLS 记录；TLS 层按记录解出各段，消息边界由帧标志承载——此处做明文层
+    /// 重组（aa-proxy `reassemble_media_packet` 同款语义；同通道控制消息可与
+    /// 分片媒体数据交错，fragment 按通道键控天然容忍）。
     fn read_encrypted_message(&mut self) -> Result<Option<(ChannelId, u16, Vec<u8>)>, SessionError> {
         // 供 TLS 的 Read 在无数据时阻塞于 socket（500ms 超时 → WouldBlock）
         let mut buf = vec![0u8; 65536];
-        match self.ssl.read(&mut buf) {
-            Ok(0) => Err(SessionError::Protocol("TLS 流关闭")),
-            Ok(n) => {
-                if n < 2 {
-                    return Err(SessionError::Protocol("解密消息不足 2 字节"));
-                }
-                // 调试：dump 前 48B（找丢弃的消息）
-                eprintln!(
-                    "[aahost] RX {}B ch{} hex: {}",
-                    n,
-                    self.ssl.get_ref().current_in_channel,
-                    buf[..n.min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
-                );
-                let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-                let channel = self.ssl.get_ref().current_in_channel;
-                Ok(Some((channel, msg_type, buf[2..n].to_vec())))
-            }
+        let n = match self.ssl.read(&mut buf) {
+            Ok(0) => return Err(SessionError::Protocol("TLS 流关闭")),
+            Ok(n) => n,
             Err(e) => {
                 // openssl 会把 socket 超时重包装（errno 保留）——三类都按"本轮无数据"处理
                 let again = e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut
                     || e.raw_os_error() == Some(11);
                 if again {
-                    Ok(None)
+                    return Ok(None);
                 } else if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Err(SessionError::Io(std::io::Error::new(
+                    return Err(SessionError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "连接关闭",
-                    )))
+                    )));
                 } else {
-                    Err(SessionError::Io(e))
+                    return Err(SessionError::Io(e));
                 }
             }
+        };
+        let channel = self.ssl.get_ref().current_in_channel;
+        let flags = self.ssl.get_ref().current_in_flags;
+        let seg = &buf[..n];
+        let is_first = flags & wire::flags::FIRST != 0;
+        let is_last = flags & wire::flags::LAST != 0;
+        // BULK（FIRST|LAST 同设，含 0x0b/0x0f）= 单帧完整消息
+        if is_first && is_last {
+            return Ok(Some(self.finish_message(channel, seg)));
         }
+        if is_first {
+            // 新消息开头（替换可能残留的未完成消息）
+            self.ssl.get_mut().msg_fragment = Some((channel, seg.to_vec()));
+            return Ok(None);
+        }
+        // MIDDLE / LAST：追加到挂起的同通道 fragment
+        let pending = self.ssl.get_mut().msg_fragment.take();
+        match pending {
+            Some((frag_ch, mut frag)) if frag_ch == channel => {
+                frag.extend_from_slice(seg);
+                if is_last {
+                    Ok(Some(self.finish_message(channel, &frag)))
+                } else {
+                    self.ssl.get_mut().msg_fragment = Some((channel, frag));
+                    Ok(None)
+                }
+            }
+            _ => {
+                // 无挂起 fragment 或通道不匹配（中途接入的尾巴）：丢弃并继续
+                Ok(None)
+            }
+        }
+    }
+
+    /// 解出完整消息：[2B msg_type][body]，打 RX 调试日志。
+    fn finish_message(&mut self, channel: ChannelId, whole: &[u8]) -> (ChannelId, u16, Vec<u8>) {
+        let n = whole.len();
+        if n < 2 {
+            return (channel, 0, Vec::new());
+        }
+        eprintln!(
+            "[aahost] RX {}B ch{} hex: {}",
+            n,
+            channel,
+            whole[..n.min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let msg_type = u16::from_be_bytes([whole[0], whole[1]]);
+        (channel, msg_type, whole[2..].to_vec())
     }
 
     /// 发一条加密消息（channel + [type][body] 过 TLS）。
@@ -483,6 +666,14 @@ impl AaHostSession {
         self.ssl.write_all(&msg)?;
         // SslStream::flush → 我们的 flush 是 no-op；显式 flush_tls_out
         self.ssl.get_mut().flush_tls_out()?;
+        // 调试：TX 对称日志（与 RX 同格式，验证应答确实发出）
+        eprintln!(
+            "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
+            channel,
+            msg_type,
+            body.len(),
+            msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         self.report.log.push(LogEntry {
             dir: Direction::Tx,
             channel,
@@ -501,6 +692,14 @@ impl AaHostSession {
         self.ssl.get_mut().out_mode = OutMode::AppEncryptedControl(channel);
         self.ssl.write_all(&msg)?;
         self.ssl.get_mut().flush_tls_out()?;
+        // 调试：TX 对称日志（CONTROL 帧，验证应答确实发出）
+        eprintln!(
+            "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
+            channel,
+            msg_type,
+            body.len(),
+            msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         self.report.log.push(LogEntry {
             dir: Direction::Tx,
             channel,
@@ -631,16 +830,77 @@ impl AaHostSession {
                     &proto::nav_focus_notification_bytes(&resp)?,
                 )?;
             }
-            // AV 通道 setup 请求（ch2 视频 / ch4 媒体音频 / ch5 导航语音）
+            // AV 通道 setup 请求（ch2 视频 H264 / ch4 媒体音频 / ch5 导航语音 PCM）
             (2..=5, av_msg::SETUP_REQUEST) => {
-                // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`
-                // field1(session_type)=2, field2(max_unacked)=2, field3=0
+                // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`，
+                // Config proto 权威语义（aasdk media/shared/message/Config.proto）：
+                //   field1 status=2（STATUS_READY）、field2 max_unacked=2、
+                //   field3 configuration_indices=[0]（选 SDR 声明的第 0 号配置）
+                // 帧类型 = SPECIFIC（aasdk VideoMediaSinkService::sendChannelSetupResponse）
                 let config = vec![0x08, 0x02, 0x10, 0x02, 0x18, 0x00];
-                self.send_encrypted_control(channel, av_msg::CONFIG, &config)?;
+                self.send_encrypted(channel, av_msg::CONFIG, &config)?;
             }
-            // 传感器通道 Start indication（ch1）
-            (1, av_msg::START_INDICATION) => {
-                // 回 SensorStartResponse（DHU 不显式回——v1 先记不发）
+            // ch1 传感器请求：手机请求 HU 提供传感器数据
+            // （实测 type=13 DRIVING_STATUS / type=10 NIGHT_MODE，period=0 尽快）
+            (1, sensor_msg::REQUEST) => {
+                // SensorRequest{type, min_update_period} → SensorResponse{status}
+                // status=0 = STATUS_SUCCESS（aasdk shared/MessageStatus.proto）
+                // 帧类型 = SPECIFIC（服务消息，非通道控制）
+                let resp = vec![0x08, 0x00];
+                self.send_encrypted(1, sensor_msg::RESPONSE, &resp)?;
+            }
+            // AV 流开始（手机→HU）：Start{session_id, configuration_index}
+            (2..=5, av_msg::START_INDICATION) => {
+                // proto: field1 session_id(varint)、field2 configuration_index(varint)
+                let sid = proto_varint(body, 1).unwrap_or(0);
+                self.av_sessions.insert(channel, (sid as i32, 0));
+            }
+            // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）
+            (2..=5, av_msg::CODEC_CONFIG) => {
+                if channel == 2 {
+                    if let Some(path) = std::env::var("AADUMP").ok() {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                            let _ = f.write_all(body);
+                        }
+                    }
+                }
+            }
+            // AV 数据消息：累计 ACK（流控必需——缺 ACK 手机 2s 丢帧并拆会话）
+            (2..=5, av_msg::DATA) => {
+                // AADUMP：视频流落盘（Annex-B 原样，跳过 body 头部的前 4B 帧号/时戳）
+                if channel == 2 && body.len() > 4 {
+                    if let Some(path) = std::env::var("AADUMP").ok() {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                            let _ = f.write_all(&body[4..]);
+                        }
+                    }
+                }
+                if let Some((sid, ack)) = self.av_sessions.get_mut(&channel) {
+                    *ack += 1;
+                    // Ack proto: field1 session_id、field2 ack（累计计数）
+                    let mut b = vec![0x08];
+                    push_varint(&mut b, *sid as u64);
+                    b.push(0x10);
+                    push_varint(&mut b, *ack as u64);
+                    self.send_encrypted(channel, av_msg::ACK, &b)?;
+                }
+            }
+            // ch2 视频焦点请求：手机请求投屏焦点（mode=1 PROJECTED）
+            (2, av_msg::VIDEO_FOCUS_REQUEST) => {
+                // VideoFocusRequestNotification{mode, reason} → 回 VideoFocusNotification：
+                // focus=1（VIDEO_FOCUS_PROJECTED 授予）+ unsolicited=false
+                // 帧类型 = SPECIFIC（aasdk VideoMediaSinkService::sendVideoFocusIndication）
+                let resp = vec![0x08, 0x01, 0x10, 0x00];
+                self.send_encrypted(2, av_msg::VIDEO_FOCUS_NOTIFICATION, &resp)?;
+            }
+            // ch3 按键绑定请求：手机声明它可注入的键码表（packed int32）
+            (3, input_msg::KEY_BINDING_REQUEST) => {
+                // KeyBindingRequest{keycodes} → KeyBindingResponse{status=0}
+                // 帧类型 = SPECIFIC（aasdk InputSourceService 49/62 行）
+                let resp = vec![0x08, 0x00];
+                self.send_encrypted(3, input_msg::KEY_BINDING_RESPONSE, &resp)?;
             }
             _ => {
                 // 导航通道数据（InstrumentCluster* / 未知新消息）：v1 记录

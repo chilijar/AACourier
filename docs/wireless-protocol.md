@@ -151,3 +151,54 @@ Arrived 即停订）。demo：`labcar-demo seq` + `courier-air-demo <addr> repla
 （400ms 可视节奏）。附带修复：labcar-demo 完成条件从"info_served"改为
 "隧道停订"（长回放被提前关停 → 手机侧 RetransmissionsExceeded 的 bug——
 1a 单封信恰好在 300ms 窗口内完成所以未暴露）。
+
+## 8. AA 宿主协议实测记录（1c，aahost 对真机 AA 17.8）
+
+### 8.1 帧类型语义（aasdk MessageOutStream 权威 + 实测，2026-12-04）
+
+帧 flags = `EncryptionType(8) | MessageType | FrameType`，其中 MessageType 分
+**CONTROL(4)/SPECIFIC(0)** 两类、小消息 FrameType 恒为 BULK(3=FIRST|LAST)：
+
+| flags | 消息类 | 实例 | 路由 |
+|---|---|---|---|
+| 0x0f | ENCRYPTED+CONTROL+BULK | **仅 ChannelOpenResponse** | 通道控制处理器 |
+| 0x0b | ENCRYPTED+SPECIFIC+BULK | **其余一切服务消息**（SDR/Ping/AudioFocus/SensorResponse/MediaConfig/KeyBindingResponse/VideoFocusNotification/数据帧） | 服务层 |
+| 0x08/0x0c | 缺 BULK 位 = FrameType MIDDLE | —— | 接收端攒帧等 LAST，消息永不完整 |
+
+**实测教训（超时根因链）**：服务应答带 CONTROL 位（0x0c）→ Android 把消息
+路由到通道控制处理器 → 消息 ID（0x8002 SensorResponse 等）无注册 → 静默丢弃
+→ 手机 `sendSensorRequest timed-out`（2s）→ 视频管线不启动。ChannelOpenResponse
+带不带 BULK 手机都容忍（宽松），但服务消息严格执行帧类型路由。aasdk 出处：
+`VideoMediaSinkService.cpp:54`（open response=CONTROL）vs `:67/81/95`（config/
+ack/focus=SPECIFIC）；`ControlServiceChannel.cpp`（ch0 全 SPECIFIC）。
+
+### 8.2 消息族与消息体（aasdk protobuf 权威）
+
+**Media（ch2 视频/ch4 媒体音频/ch5 导航语音，MediaMessageId）**：
+- 0x8000 SETUP（手机→HU）：`Setup{type: MediaCodecType}`——ch2=3(H264_BP)、
+  ch4/5=1(AUDIO_PCM)
+- 0x8003 CONFIG（HU→手机）：`Config{status, max_unacked, configuration_indices}`
+  ——status: 1=WAIT/2=READY；DHU 实测 `08 02 10 02 18 00` =
+  READY + max_unacked=2 + 选配置索引 [0]（SDR 声明的第 0 号）
+- 0x8001 START（手机→HU）：`Start{session_id, configuration_index}`
+- 0x8007 VIDEO_FOCUS_REQUEST（手机→HU）：`VideoFocusRequestNotification{disp_channel_id(deprecated), mode, reason}`——实测 `1001 1800` = mode 1(PROJECTED)+reason 0
+- 0x8008 VIDEO_FOCUS_NOTIFICATION（HU→手机）：`VideoFocusNotification{focus, unsolicited}`——应答 `08 01 10 00` = focus 1(PROJECTED 授予) + false
+
+**Sensor（ch1，SensorMessageId）**：
+- 0x8001 REQUEST（手机→HU）：`SensorRequest{type: SensorType, min_update_period}`——实测 type=13(DRIVING_STATUS)/10(NIGHT_MODE)，period=0
+- 0x8002 RESPONSE（HU→手机）：`SensorResponse{status: MessageStatus}`——`08 00`=SUCCESS
+- 0x8003 BATCH（HU→手机）：`SensorBatch`（周期数据）
+
+**Input（ch3，InputMessageId）**：
+- 0x8002 KEY_BINDING_REQUEST（手机→HU）：`KeyBindingRequest{keycodes packed}`——实测 50B 键码表
+- 0x8003 KEY_BINDING_RESPONSE（HU→手机）：`KeyBindingResponse{status}`——`08 00`
+
+**视频启动完整序列（实测）**：通道开 → SETUP(手机) → CONFIG(HU) →
+SENSOR_REQUEST/RESPONSE ×2 → KEY_BINDING_REQUEST/RESPONSE →
+**VIDEO_FOCUS_REQUEST(手机) → VIDEO_FOCUS_NOTIFICATION(HU)** → START(手机) →
+H264 数据帧。三条应答缺一或帧类型错，管线停在 SETUP 后不再前进。
+
+### 8.3 MessageStatus（shared，status 字段值域）
+
+`STATUS_SUCCESS=0`，`STATUS_UNSOLICITED_MESSAGE=1`，负值为各错误码
+（-8 MEDIA_CONFIG_MISMATCH、-18 KEYCODE_NOT_BOUND 等）。

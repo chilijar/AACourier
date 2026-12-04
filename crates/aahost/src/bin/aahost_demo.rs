@@ -11,11 +11,52 @@ use aahost::session::AaHostSession;
 
 fn main() {
     let addr = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:5278".into());
+    // 环境变量 AATAP="x,y@秒;x,y@秒..."：会话启动 N 秒后向视频坐标 (x,y)
+    // 发送触摸点击（ch3 InputReport）——用于点 AA launcher 上的应用图标。
+    let taps: Vec<(u32, u32, u64)> = std::env::var("AATAP")
+        .map(|s| {
+            s.split(';')
+                .filter_map(|item| {
+                    let item = item.trim();
+                    let (xy, at) = item.split_once('@')?;
+                    let (x, y) = xy.split_once(',')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?, at.trim().parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let run_secs: u64 = std::env::var("AARUN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+
     let mut session = AaHostSession::connect(&addr, Duration::from_secs(20))
         .unwrap_or_else(|e| panic!("connect {addr}: {e:?}"));
 
     println!("[aahost] 已连接，版本交换 + TLS + AUTH_COMPLETE 完成");
-    let report = session.run(Duration::from_secs(30));
+    let start = std::time::Instant::now();
+    let mut pending: Vec<(u32, u32, u64)> = taps;
+    let mut report = None;
+    while report.is_none() {
+        // 到点的点击发出去
+        let now = start.elapsed().as_secs();
+        pending.retain(|(x, y, at)| {
+            if now >= *at {
+                let _ = session.send_tap(*x, *y);
+                println!("[aahost] TAP ({x},{y}) 已发送");
+                false
+            } else {
+                true
+            }
+        });
+        let max_wait = pending.iter().map(|(_, _, at)| *at).min();
+        // 每轮泵 2s，留出点击时机
+        let r = session.run(Duration::from_secs(2));
+        if start.elapsed().as_secs() >= run_secs {
+            report = Some(r);
+        }
+    }
+    let report = report.unwrap();
     // 打印最近的消息日志（最多 30 条）
     println!("\n[aahost] ===== 消息流（最近 30 条） =====");
     for e in report.log.iter().rev().take(30).rev() {
