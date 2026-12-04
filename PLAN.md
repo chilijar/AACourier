@@ -117,6 +117,9 @@
         可关）。**注意这是转发通路**——"采集 → 一次编码"（AA 渲染替代方案）
         仍按原计划另议
 - **音频全链路**：AA 音频本机收 → AAC → CarPlay 流；车麦克风 → AA 语音上行（参照 carplayd 三通道音频 media/ducking/swap 与 docs/16）
+  - [x] **下行通路（2026-12-05 lab 闭环）**：SDR 声明即 PCM → 零转码直投
+        （ch4 媒体 MainAudio/ch5 导航 AltAudio 双流，AudioRecorder 环机制）。
+        `audio_replay` 端到端。上行（车麦克风→AA）与 AAC 压缩形态待后续
 - **触摸回传**：车机屏输入 → aa-host → AA App
   - [x] **HID 反向通路（2026-12-05 lab+live 闭环）**：CarPlay 输入承载是
         HID（触摸 5B 绝对坐标/dpad 1B 用法码）→ `airplay::input` 解码 →

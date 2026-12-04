@@ -156,6 +156,19 @@ pub enum TunnelError {
     Send(#[from] catplay_carplay::rtsp_frame::RtspError),
     #[error("视频流转发失败: {0}")]
     Video(#[from] crate::video::VideoError),
+    #[error("音频流转发失败: {0}")]
+    Audio(#[from] crate::audio::AudioError),
+}
+
+/// [`run_full`] 的多流观测报告（隧道/视频/音频——手机侧）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaReport {
+    /// iAP2 信件隧道（识别/订阅/信件投递）。
+    pub tunnel: TunnelReport,
+    /// 屏幕视频流（配置/帧/关键帧）。
+    pub video: crate::video::VideoReport,
+    /// 音频流（媒体/导航 PCM 事件与样本）。
+    pub audio: crate::audio::AudioReport,
 }
 
 const CMD_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -698,8 +711,8 @@ pub async fn run_live(
     letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
     timeout: Duration,
 ) -> Result<TunnelReport, TunnelError> {
-    let (tunnel, _video) = run_full(transmitter, letters, None, None, timeout).await?;
-    Ok(tunnel)
+    let report = run_full(transmitter, letters, None, None, None, timeout).await?;
+    Ok(report.tunnel)
 }
 
 /// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
@@ -727,8 +740,10 @@ pub async fn run_full(
     // 反向输入出口（Phase 2：车机 HID 报文解码后的语义事件——触摸/dpad；
     // aahost 会话经 set_input_rx 消费编码 ch3）
     input: Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>,
+    // 音频事件源（Phase 2：ch4 媒体/ch5 导航 PCM → 双音频流）
+    audio: Option<tokio::sync::mpsc::Receiver<aahost::audio_pipeline::AudioEvent>>,
     timeout: Duration,
-) -> Result<(TunnelReport, crate::video::VideoReport), TunnelError> {
+) -> Result<MediaReport, TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
     let phone_session = PhoneCsmSession::new(report.clone());
 
@@ -757,6 +772,19 @@ pub async fn run_full(
         }
     };
     let mut video_open = true;
+    // Phase 2 音频：可选双流泵（媒体 + 导航——不碰命令循环）
+    let (mut audio_rx, mut audio_pump) = match audio {
+        Some(rx) => {
+            let pump = crate::audio::AudioPump::start(transmitter).await?;
+            (rx, Some(pump))
+        }
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(tx);
+            (rx, None)
+        }
+    };
+    let mut audio_open = true;
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
 
@@ -820,6 +848,19 @@ pub async fn run_full(
                     None
                 }
             },
+            ev = audio_rx.recv(), if audio_open => match ev {
+                Some(ev) => {
+                    // 音频事件 → 双音频流（AudioPump 写 PCM 环）
+                    if let Some(p) = audio_pump.as_mut() {
+                        p.on_event(ev);
+                    }
+                    None
+                }
+                None => {
+                    audio_open = false;
+                    None
+                }
+            },
         };
         if let Some(mut pending) = pending {
             match pending.command() {
@@ -861,6 +902,7 @@ pub async fn run_full(
         if drain_deadline.is_none()
             && !letters_open
             && !video_open
+            && !audio_open
             && pump.as_ref().map_or(true, |p| p.queue_len() == 0)
         {
             drain_deadline = Some(Instant::now() + DRAIN_TAIL_GRACE);
@@ -875,7 +917,12 @@ pub async fn run_full(
     drop(drain);
     let final_report = report.lock().unwrap().clone();
     let video_report = pump.map(|p| p.into_report()).unwrap_or_default();
-    Ok((final_report, video_report))
+    let audio_report = audio_pump.map(|p| p.into_report()).unwrap_or_default();
+    Ok(MediaReport {
+        tunnel: final_report,
+        video: video_report,
+        audio: audio_report,
+    })
 }
 
 // ─── 车侧信件语义校验（与 testcar 同款语义点，TLV 级断言） ─────────────────

@@ -30,6 +30,7 @@
 //! | `catplay_iap2_client::AsyncClient` | iAP2 link 引擎（隧道两端） | [`tunnel::run_tunnel`] |
 //! | `pairing`（catplay_carplay/src/pairing） | HomeKit 配对（setup/verify） | bootstrap 内部 + 预配对测试 |
 
+pub mod audio;
 pub mod client;
 pub mod discover;
 pub mod input;

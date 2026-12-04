@@ -408,6 +408,8 @@ pub struct AaHostSession {
     video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
     /// 反向输入入口（Phase 2：AirPlay HID 解码事件经此注入 ch3；run 泵吸）。
     input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
+    /// 音频事件出口（Phase 2：ch4/ch5 PCM → AirPlay 音频流转发方）。
+    audio_sink: Option<std::sync::mpsc::Sender<crate::audio_pipeline::AudioEvent>>,
 }
 
 impl AaHostSession {
@@ -532,6 +534,7 @@ impl AaHostSession {
             letter_sink: None,
             video_sink: None,
             input_rx: None,
+            audio_sink: None,
         })
     }
 
@@ -552,6 +555,11 @@ impl AaHostSession {
     /// 转发泵送入；run 循环逐事件编码 ch3 InputReport）。
     pub fn set_input_rx(&mut self, rx: std::sync::mpsc::Receiver<crate::input::InputEvent>) {
         self.input_rx = Some(rx);
+    }
+
+    /// 注入音频事件出口（Phase 2：ch4/ch5 PCM 经此送 AirPlay 音频流转发方）。
+    pub fn set_audio_sink(&mut self, sink: std::sync::mpsc::Sender<crate::audio_pipeline::AudioEvent>) {
+        self.audio_sink = Some(sink);
     }
 
     /// 发一个反向输入事件（ch3 INPUT_REPORT——触摸/按键，毫秒时戳信封）。
@@ -1039,6 +1047,13 @@ impl AaHostSession {
                 if let (Some(ev), Some(sink)) = (
                     crate::video_pipeline::on_av_message(channel, msg_type, body),
                     self.video_sink.as_ref(),
+                ) {
+                    let _ = sink.send(ev);
+                }
+                // Phase 2：音频事件出口（ch4 媒体/ch5 导航 PCM → AirPlay 音频流）
+                if let (Some(ev), Some(sink)) = (
+                    crate::audio_pipeline::on_av_message(channel, msg_type, body),
+                    self.audio_sink.as_ref(),
                 ) {
                     let _ = sink.send(ev);
                 }

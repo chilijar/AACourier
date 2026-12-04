@@ -71,15 +71,17 @@ async fn letters_and_video_one_session() {
             }
         }
     });
-    let (tunnel_report, video_report) = tunnel::run_full(
+    let media_report = tunnel::run_full(
         &session,
         lrx,
         Some((vrx, VideoRelayConfig::default())),
+        None,
         None,
         TIMEOUT,
     )
     .await
     .expect("run_full");
+    let (tunnel_report, video_report) = (&media_report.tunnel, &media_report.video);
     feeder.await.unwrap();
     drop(session);
 

@@ -434,3 +434,37 @@ PTS 对齐：v1 = 到达时刻 + latency；AA 时戳（µs 单调）已在 Video
 - **真车待办**：读 `/info.hidDevices[].hidDescriptor` 动态适配（v1 硬编码
   主流形态）；多点触摸（每触点一报文）；touchpad/相对量（iDrive 旋钮的
   RelativeEvent 通道）。
+
+### 8.12 Phase 2 音频转发 + pts 对齐 v2（2026-12-05）
+
+**音频通路**（零转码——SDR 声明即 PCM，AA App 直接发 PCM）：
+
+```text
+aahost ch4/ch5 ──DATA(0x0000)[8B 时戳][PCM i16 LE]──→ AudioEvent
+                                                     │
+              setup_audio(MainAudio, Media,     PCM_48000_MONO)   ← ch4 媒体
+              setup_audio(AltAudio,  Default,  PCM_48000_STEREO) ← ch5 导航
+                                                     │ RelayRecorder.init(ring)
+                                                     │ ring.write(样本)+control.start
+                                                     ▼
+              catplay audio_tx（RTP/UDP 实时排空）→ 车机喇叭
+```
+
+- **DATA 体格式**：`[8B 呈现时戳 µs BE][PCM 样本]`（aasdk `AudioMediaSink
+  Service::handleMediaWithTimestampIndication` 实证——messenger::Timestamp
+  前置，与视频同构）。
+- **机制**（catplay 实证）：发送侧输入是 `AudioRecorder` trait——RTP 任务
+  建 PCM 环（生产者交 recorder），recorder 自主灌数据 + `control.start()`
+  开传。本实现把环转交 `AudioPump`（事件到即写环；首事件 start；满环
+  Partial 尾部丢弃计溢出）。
+- **ch5 = AltAudio**：CarPlay 的导航语音通道（媒体播主音、导航提示插
+  AltAudio——车机混音）。媒体/导航延迟 30ms（低延迟语音形态）。
+- **labcar**：`open_audio` 返回观测 player（环 stat 增量计样本——零拷贝）。
+- **测试**：`audio_replay`（合成正弦 PCM fixture 67KB：媒体 6 事件/14.4k
+  样本 + 导航 4 事件/19.2k 样本）——手机侧全入环零溢出，车侧双流开 +
+  锚定 + 样本经 RTP 到达。真机音频到达后可直接换 fixture（同容器）。
+
+**pts 对齐 v2**（`VideoPump`）：AA 时戳（µs 单调）**锚定墙钟**（首帧对齐）
++ latency；外推早于当下的帧钳 now（即到即播）。v1 恒 `now+latency` 在
+到达突发时会突发显示，v2 保源侧节奏。AA 时戳在 VideoEvent 里携带
+（`pts_us`）。

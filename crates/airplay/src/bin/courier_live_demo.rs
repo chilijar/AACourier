@@ -95,6 +95,26 @@ async fn main() {
         None
     };
 
+    // Phase 2：音频桥（ch4/ch5 PCM → AirPlay 双音频流；AAAUDIO=0 关闭）
+    let audio_on = std::env::var("AAAUDIO").map_or(true, |v| v != "0");
+    let (tokio_audio_tx, tokio_audio_rx) =
+        tokio::sync::mpsc::channel::<aahost::audio_pipeline::AudioEvent>(64);
+    let audio_feed = if audio_on {
+        let (std_atx, std_arx) = std::sync::mpsc::channel::<aahost::audio_pipeline::AudioEvent>();
+        let tx = tokio_audio_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = std_arx.recv() {
+                if tx.blocking_send(ev).is_err() {
+                    break; // 音频流收尾
+                }
+            }
+        });
+        Some(std_atx)
+    } else {
+        println!("[live] AAAUDIO=0：音频转发关闭");
+        None
+    };
+
     // Phase 2：反向输入通道（AirPlay HID 解码事件 → aahost ch3 InputReport）
     let (input_tx, input_rx) = std::sync::mpsc::channel::<aahost::input::InputEvent>();
 
@@ -112,6 +132,9 @@ async fn main() {
         session.set_letter_sink(std_tx);
         if let Some(vtx) = video_feed {
             session.set_video_sink(vtx);
+        }
+        if let Some(atx) = audio_feed {
+            session.set_audio_sink(atx);
         }
         session.set_input_rx(input_rx);
         let report = session.run(Duration::from_secs(run_secs + 10));
@@ -216,28 +239,44 @@ async fn main() {
     // 主线程不再持有发送端——源尽早退（终末冲刷）依赖通道两侧都只由
     // 投喂方持有（aahost 结束即关）
     drop(tokio_video_tx);
-    let (tunnel_report, video_report, exited_ok) =
-        match tunnel::run_full(&session, tokio_rx, video_input, Some(input_tx), Duration::from_secs(run_secs)).await {
-            Ok((t, v)) => (t, v, true),
+    let audio_input = audio_on.then_some(tokio_audio_rx);
+    // 主线程不再持有发送端——源尽早退（终末冲刷）依赖通道两侧都只由
+    // 投喂方持有（aahost 结束即关）
+    drop(tokio_audio_tx);
+    let (media_report, exited_ok) =
+        match tunnel::run_full(&session, tokio_rx, video_input, Some(input_tx), audio_input, Duration::from_secs(run_secs)).await {
+            Ok(r) => (r, true),
             Err(e) => {
                 // 真车形态下超时是预期收尾（报告不可得——车侧统计才是权威判据）
                 println!("[live] 隧道收尾: {e:?}");
-                (tunnel::TunnelReport::default(), airplay::video::VideoReport::default(), false)
+                (tunnel::MediaReport::default(), false)
             }
         };
-    // 手机侧计数仅在正常收尾（Ok）形态下可得；超时/停订收尾看车侧屏幕统计
-    if video_on && exited_ok {
-        println!(
-            "[live] 视频转发：{} 帧（关键帧 {}，{}B）{}",
-            video_report.frames_pushed,
-            video_report.keyframes_pushed,
-            video_report.bytes_pushed,
-            if video_report.frames_skipped > 0 {
-                format!("，丢帧 {}", video_report.frames_skipped)
-            } else {
-                String::new()
-            }
-        );
+    // 手机侧计数仅在正常收尾（Ok）形态下可得；超时/停订收尾看车侧统计
+    if exited_ok {
+        if video_on {
+            println!(
+                "[live] 视频转发：{} 帧（关键帧 {}，{}B）{}",
+                media_report.video.frames_pushed,
+                media_report.video.keyframes_pushed,
+                media_report.video.bytes_pushed,
+                if media_report.video.frames_skipped > 0 {
+                    format!("，丢帧 {}", media_report.video.frames_skipped)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if audio_on {
+            println!(
+                "[live] 音频转发：媒体 {} 事件/{} 样本，导航 {} 事件/{} 样本，溢出 {} 样本",
+                media_report.audio.media_events,
+                media_report.audio.media_samples,
+                media_report.audio.guidance_events,
+                media_report.audio.guidance_samples,
+                media_report.audio.overflow_samples
+            );
+        }
     }
     drop(session);
 
@@ -279,7 +318,8 @@ async fn main() {
             std::process::exit(1);
         }
     } else {
-        println!("\n[live] ===== 手机侧隧道报告 ===== {tunnel_report:#?}");
+        println!("\n[live] ===== 手机侧隧道报告 ===== {:#?}", media_report.tunnel);
+        let tunnel_report = &media_report.tunnel;
         let ok = tunnel_report.identified
             && tunnel_report.subscribed
             && tunnel_report.letters_sent > 0;

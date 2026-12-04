@@ -37,7 +37,8 @@ use catplay_carplay::{
         AirPlayReceiverProfile, AirPlayReceiverSink,
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
-    msg::{ControllerFeature, Display, HidDevice, InfoMessageResponse},
+    audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
+    msg::{AudioFormat, AudioType, ControllerFeature, Display, HidDevice, InfoMessageResponse, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
     rtsp_session::RtspReceiver,
 };
@@ -68,6 +69,8 @@ pub struct CarReport {
     pub screen_opened: usize,
     /// 屏幕流统计（Phase 2：LabScreenSink 写入，测试断言用）。
     pub screen: ScreenStats,
+    /// 音频流统计（Phase 2：LabAudioPlayer 写入，测试断言用）。
+    pub audio: AudioStats,
     /// 手机请求建立 iAP2 隧道（W4 挂钩点；rx 的 wireless=true 下每次初始 SETUP 触发）。
     pub iap2_opened: bool,
 }
@@ -89,6 +92,24 @@ pub struct ScreenStats {
     pub bytes: usize,
     /// 结构违规数（配置/帧不以 Annex-B 起始码开头）。
     pub annexb_errors: usize,
+}
+
+/// 车机侧音频流观测（LabAudioPlayer 写入，测试断言用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioStats {
+    /// open_audio 次数（媒体/导航流各计一次）。
+    pub opens: usize,
+    /// 时间线锚定事件（首个 UDP 包到达）。
+    pub anchors: usize,
+    /// Start/Pause/Stop 生命周期事件数。
+    pub starts: usize,
+    pub stops: usize,
+    /// 到达样本数（环 written 增量累计，i16）。
+    pub samples: usize,
+    /// 到达字节数（样本 × 2）。
+    pub bytes: usize,
+    /// 最近一次打开的流（MainAudio/AltAudio）。
+    pub last_stream: Option<String>,
 }
 
 /// 车机身份（注入 `/info` 应答，用于端到端内容断言）。
@@ -343,6 +364,24 @@ impl AirPlayReceiverSink for LabSink {
         Ok(Box::new(LabScreenSink { report: self.report.clone() }))
     }
 
+    async fn open_audio(
+        &mut self,
+        _latency: Duration,
+        stream_type: StreamType,
+        _audio_type: AudioType,
+        _audio_format: AudioFormat,
+        _pcm_format: AudioStreamBasicDescription,
+        _duplex: bool,
+    ) -> RtspResult<AudioPlayerBox<i16>> {
+        {
+            let mut r = self.report.lock().unwrap();
+            r.audio.opens += 1;
+            r.audio.last_stream = Some(format!("{stream_type:?}"));
+        }
+        // Phase 2：真实收流——观测 player（样本统计经环 stat 增量）
+        Ok(Box::new(LabAudioPlayer { report: self.report.clone(), ring: None, last_written: 0 }))
+    }
+
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
         // W4（已接线）：返回车侧 iAP2 会话逻辑（识别声明含 RGI 组件、认证宽放、
         // 0x5200 订阅、信件校验）。catplay receiver 拿到它后在 AirPlay 会话内
@@ -402,3 +441,43 @@ impl catplay_carplay::screen::rx::ScreenReceiverSink for LabScreenSink {
 }
 
 impl AsyncShutdown for LabScreenSink {}
+
+/// 车机侧音频流观测 player（Phase 2：`open_audio` 返回）。
+///
+/// catplay audio_rx 把 PCM 环消费者交给本 player——统计环 written 增量
+/// （样本到达量），不复制不播放。真车对应物是车机的音频输出管线。
+struct LabAudioPlayer {
+    report: Arc<Mutex<CarReport>>,
+    ring: Option<RingConsumer<i16>>,
+    last_written: usize,
+}
+
+impl AudioPlayer for LabAudioPlayer {
+    type Sample = i16;
+
+    fn init(&mut self, ring: RingConsumer<i16>, _format: AudioStreamBasicDescription) -> RtspResult<()> {
+        self.ring = Some(ring);
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: AudioPlayerEvent) {
+        let mut r = self.report.lock().unwrap();
+        match event {
+            AudioPlayerEvent::Anchor => r.audio.anchors += 1,
+            AudioPlayerEvent::Start => r.audio.starts += 1,
+            AudioPlayerEvent::Stop => r.audio.stops += 1,
+            AudioPlayerEvent::Pause => {}
+            AudioPlayerEvent::AddedDataToRing => {
+                if let Some(ring) = self.ring.as_mut() {
+                    let s = ring.stat();
+                    if s.written >= self.last_written {
+                        let delta = s.written - self.last_written;
+                        self.last_written = s.written;
+                        r.audio.samples += delta;
+                        r.audio.bytes += delta * 2;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+// AGP 8.13 ↔ 本机种入的 Gradle 8.13（见全局 AGENTS：wrapper 发行版手动种入）
+plugins {
+    id 'com.android.application' version '8.13.0' apply false
+}

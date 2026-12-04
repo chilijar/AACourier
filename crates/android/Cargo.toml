@@ -1,0 +1,19 @@
+[package]
+name = "courier-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AACourier 的 Android 桥（JNI cdylib——libcourier.so）：aahost（本机 AA App）+ AirPlay 手机角色双栈合流"
+
+[lib]
+name = "courier"
+crate-type = ["cdylib"]
+
+[dependencies]
+airplay = { path = "../airplay" }
+aahost = { path = "../aahost" }
+rgi = { path = "../rgi" }
+catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
+
+jni = "0.21"
+tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }

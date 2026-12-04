@@ -36,7 +36,7 @@ async fn car_input_reaches_phone_as_events() {
     let (letters_tx, letters_rx) = tokio::sync::mpsc::channel::<rgi::Letter>(1);
 
     let pump = tokio::spawn(async move {
-        tunnel::run_full(&session, letters_rx, None, Some(input_tx), TIMEOUT).await
+        tunnel::run_full(&session, letters_rx, None, Some(input_tx), None, TIMEOUT).await
     });
 
     // 注入：等泵起稳（iAP2 握手需若干 RTT）
@@ -69,6 +69,10 @@ async fn car_input_reaches_phone_as_events() {
     // 泵收尾（letters 源尽 → 终末冲刷 → 正常 Ok 收尾）
     drop(letters_tx);
     drop(car);
-    let (tunnel_report, _video) = pump.await.expect("pump join").expect("run_full Ok");
-    assert!(tunnel_report.identified, "iAP2 隧道应同时在线: {tunnel_report:?}");
+    let media_report = pump.await.expect("pump join").expect("run_full Ok");
+    assert!(
+        media_report.tunnel.identified,
+        "iAP2 隧道应同时在线: {:?}",
+        media_report.tunnel
+    );
 }

@@ -104,6 +104,8 @@ pub struct VideoPump {
     screen: TeardownGuard<ScreenTransmitProxy>,
     cfg: VideoRelayConfig,
     report: VideoReport,
+    /// pts 锚定（首帧 AA 时戳 → 墙钟；v2 对齐，见 on_event 文档）。
+    ts_anchor: Option<(u64, Instant)>,
 }
 
 impl VideoPump {
@@ -113,13 +115,18 @@ impl VideoPump {
         cfg: VideoRelayConfig,
     ) -> Result<Self, VideoError> {
         let screen = transmitter.setup_screen(cfg.latency).await.map_err(VideoError::Setup)?;
-        Ok(Self { screen, cfg, report: VideoReport::default() })
+        Ok(Self { screen, cfg, report: VideoReport::default(), ts_anchor: None })
     }
 
     /// 处理一个视频事件（配置 → push_avcc_config；帧 → push_frame）。
     ///
     /// 致命错误（流已关等）上抛；可恢复形态（配置前乱序帧、车机要关键帧）
     /// 计入 `frames_skipped` 吞掉——流不断。
+    ///
+    /// **pts 对齐 v2**：AA 呈现时戳（µs 单调——DATA 头）锚定墙钟（首帧
+    /// 对齐），后续按差值外推 + latency；外推早于当下的帧（传输抖动）下限
+    /// 钳到 now——即到即播。v1 的恒 `now + latency` 形态在到达突发时会
+    /// 突发显示，v2 保持源侧节奏。
     pub async fn on_event(&mut self, ev: VideoEvent) -> Result<(), VideoError> {
         match ev {
             VideoEvent::Config(sps_pps) => {
@@ -135,14 +142,18 @@ impl VideoPump {
                 self.screen.push_avcc_config(config).map_err(VideoError::Send)?;
                 self.report.configured = true;
             }
-            VideoEvent::Frame { data, is_keyframe, .. } => {
+            VideoEvent::Frame { pts_us, data, is_keyframe } => {
                 if !self.report.configured {
                     // 配置未到（乱序/丢失）：跳帧保流（车机也收不了——NotConfigured）
                     self.report.frames_skipped += 1;
                     return Ok(());
                 }
+                // v2 pts：AA 时戳锚定 + latency，过到即钳 now（见 on_event 文档）
+                let anchor = self.ts_anchor.get_or_insert((pts_us, Instant::now()));
+                let due =
+                    anchor.1 + Duration::from_micros(pts_us.saturating_sub(anchor.0)) + self.cfg.latency;
                 let frame = EncodedVideoFrame {
-                    pts: Pts(Instant::now() + self.cfg.latency),
+                    pts: Pts(due.max(Instant::now())),
                     width: self.cfg.width,
                     height: self.cfg.height,
                     data: BytesMut::from(data.as_slice()),
