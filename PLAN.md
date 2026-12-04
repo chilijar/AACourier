@@ -194,9 +194,12 @@
 - [ ] 1c 真车收尾（把 labcar 换真 BMW MGU 车机）：真数据信件过真实
       AirPlay/iAP2 会话 → HUD 箭头点亮——预期距实车仅剩无线链路段
       （W1/W2 BLE+WiFi）与 app 化封装
-- [ ] aahost 收尾：SDR 换回我方构造（当前 DHU 重放模式）；DHU 实测差异
-      清单已固化 wireless-protocol.md §8.2-8.5（音频 CONFIG 变体
-      max_unacked=130/[0,1]、主动 PING 保活、0x0013=AudioFocusNotification）
+- [x] **aahost SDR 换我方构造（2026-12-04 完成）**——AASDR=ours（9 服务
+      逐字段对齐 DHU 实抓 + 身份 AACourier），真机 A/B 验收两形态均被
+      AA 17.8 完全接受（含 courier-live-demo 全链）；DHU 623B 重放降级为
+      A/B 对照基线。剩余 aahost 收尾项（低优先）：DHU 主动 PING 保活
+      实现与音频 CONFIG 变体（max_unacked=130/indices[0,1]）——均已
+      记录 wireless-protocol.md §8.2
 - [ ] 升级路径解锁决策：vendor 一行开关 vs 等上游修锁语义
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
