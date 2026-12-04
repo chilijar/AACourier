@@ -328,6 +328,13 @@ impl CarTunnelReport {
 }
 
 impl CarCsmSession {
+    /// 本机 Identify 声明的发送侧硬约束（identify_declare 的镜像——
+    /// 容量一致性断言的基准：收到的信件违反自声明即协议错）。
+    /// 形态：(当前路名/目的地/后接路名 max 字节, 机动描述 max 字节,
+    /// 车道描述 max 字节, 车道窗口)——与 identify_declare 声明值一致。
+    const DECLARED_CAPACITY: (Option<usize>, Option<usize>, Option<usize>, Option<u16>) =
+        (Some(24), Some(32), Some(16), Some(6));
+
     pub fn new() -> Self {
         Self::with_mode(CarTunnelMode::default())
     }
@@ -473,11 +480,17 @@ impl CsmSession for CarCsmSession {
                     | rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION
                     | rgi_ids::ROUTE_GUIDANCE_UPDATE
             ) {
-                // 逐消息校验：1a 固定值 / 1b·1c 结构性
+                // 逐消息校验：1a 固定值 / 1b·1c 结构性 + 容量自洽
                 let checks = match self.mode {
                     CarTunnelMode::SingleLetter => check_letter_message(id, &payload),
                     CarTunnelMode::Sequence | CarTunnelMode::Live => {
-                        check_letter_structure(id, &payload)
+                        let mut c = check_letter_structure(id, &payload);
+                        // 容量一致性断言（全模式）：收到的信件 ≤ 本机 Identify
+                        // 声明的容量——车端自己的声明被违反是硬协议错
+                        // （mock-car-design §3.4：字符串 ≤ 声明上限（字节）、
+                        //   窗口 ≤ 声明槽数、车道 ≤ min(8, 声明)）
+                        c.extend(check_capacity(id, &payload, &Self::DECLARED_CAPACITY));
+                        c
                     }
                 };
                 let stored = (id, payload.clone());
@@ -842,6 +855,61 @@ fn check_letter_structure(msg_id: u16, payload: &[u8]) -> Vec<Check> {
 /// - 线序：0x5202/0x5204 的后继 ∈ {0x5202, 0x5204, 0x5201}（0x5204 先于激活
 ///   它的 0x5201，§4.1 规则 1 的流级等价形式）
 /// - 形态：2 条机动 burst 各一次、2 个车道窗口各一次
+/// 容量一致性断言（mock 车的"自声明不可违反"校验，mock-car-design §3.4）：
+/// - 0x5202：描述/后接路名 ≤ 声明 max 字节（UTF-8 原始字节长度）
+/// - 0x5201：当前路名/目的地 ≤ 声明 max 字节
+/// - 0x5204：车道组数 ≤ min(8, 声明窗口)
+///
+/// 窗口槽数（机动列表 ≤ 32/车道事件窗口）在序列级看（单条 0x5202 只带
+/// 一个机动，窗口是跨信累积的——本函数不查）。
+fn check_capacity(
+    msg_id: u16,
+    payload: &[u8],
+    caps: &(Option<usize>, Option<usize>, Option<usize>, Option<u16>),
+) -> Vec<Check> {
+    let (max_road, max_desc, max_lane_desc, lane_slots) = caps;
+    let Ok(groups) = parse_groups(payload) else {
+        return vec![];
+    };
+    let utf8len = |groups: &[(u16, &[u8])], pid: u16| -> Option<usize> {
+        find(groups, pid).map(|v| v.len())
+    };
+    let le = |actual: Option<usize>, max: Option<usize>, name: &str| -> Option<Check> {
+        max.map(|m| check(name, actual.unwrap_or(0) <= m))
+    };
+    let mut out = Vec::new();
+    match msg_id {
+        rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION => {
+            if let Some(c) = le(utf8len(&groups, pid_man::DESCRIPTION), *max_desc, "0x5202 描述 ≤ 声明字节") {
+                out.push(c);
+            }
+            if let Some(c) = le(utf8len(&groups, pid_man::AFTER_ROAD_NAME), caps.0, "0x5202 后接路名 ≤ 声明字节") {
+                out.push(c);
+            }
+        }
+        rgi_ids::ROUTE_GUIDANCE_UPDATE => {
+            if let Some(c) = le(utf8len(&groups, pid_rg::CURRENT_ROAD_NAME), *max_road, "0x5201 当前路名 ≤ 声明字节") {
+                out.push(c);
+            }
+            if let Some(c) = le(utf8len(&groups, pid_rg::DESTINATION_NAME), *max_road, "0x5201 目的地 ≤ 声明字节") {
+                out.push(c);
+            }
+        }
+        rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION => {
+            let lanes = groups.iter().filter(|(p, _)| *p == pid_lane::LANE_INFORMATION).count();
+            out.push(check(
+                "0x5204 车道组 ≤ min(8, 声明窗口)",
+                lanes <= 8 && lane_slots.map(|s| lanes <= s as usize).unwrap_or(true),
+            ));
+            if let Some(c) = le(utf8len(&groups, pid_lane::LANE_GUIDANCE_DESC), *max_lane_desc, "0x5204 车道描述 ≤ 声明字节") {
+                out.push(c);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn check_sequence(messages: &[(u16, Vec<u8>)]) -> Vec<Check> {
     let mut out = Vec::new();
 
@@ -1064,4 +1132,76 @@ fn check_route(groups: &[(u16, &[u8])]) -> Vec<Check> {
         find(groups, pid_rg::SOURCE_SUPPORTS_ROUTE_GUIDANCE) == Some(&[1u8][..]),
     ));
     out
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn caps() -> (Option<usize>, Option<usize>, Option<usize>, Option<u16>) {
+        (Some(24), Some(32), Some(16), Some(6))
+    }
+
+    /// 1b 实测文案（31B ≤ 32B）通过容量断言。
+    #[test]
+    fn capacity_accepts_fake_route_description() {
+        let mut t = rgi::tlv::TlvBuf::new();
+        t.push_u16(pid_man::COMPONENT_ID, 0);
+        t.push_u16(pid_man::INDEX, 0);
+        t.push_utf8(pid_man::DESCRIPTION, "300 米后左转进入滨盛路"); // 31B
+        t.push_u8(pid_man::MANEUVER_TYPE, 1);
+        let payload = t.into_bytes();
+        let checks = check_capacity(rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION, &payload, &caps());
+        assert!(checks.iter().all(|c| c.ok), "31B ≤ 32B 应通过: {checks:?}");
+    }
+
+    /// 超声明字节的描述（33B > 32B）被容量断言拒绝——车端"自声明不可违反"。
+    #[test]
+    fn capacity_rejects_overlong_description() {
+        let mut t = rgi::tlv::TlvBuf::new();
+        t.push_u16(pid_man::COMPONENT_ID, 0);
+        t.push_u16(pid_man::INDEX, 0);
+        // 11 个中文字 + NUL = 34B > 32B
+        t.push_utf8(pid_man::DESCRIPTION, "一二三四五六七八九十十一");
+        t.push_u8(pid_man::MANEUVER_TYPE, 1);
+        let payload = t.into_bytes();
+        let checks = check_capacity(rgi_ids::ROUTE_GUIDANCE_MANEUVER_INFORMATION, &payload, &caps());
+        assert!(
+            checks.iter().any(|c| !c.ok && c.name.contains("描述")),
+            "超长描述应被拒: {checks:?}"
+        );
+    }
+
+    /// 0x5201 当前路名超声明（10 个中文字 30B > 24B）被拒。
+    #[test]
+    fn capacity_rejects_overlong_road_name() {
+        let mut t = rgi::tlv::TlvBuf::new();
+        t.push_u16(pid_rg::COMPONENT_ID, 0);
+        t.push_u8(pid_rg::STATE, 1);
+        t.push_utf8(pid_rg::CURRENT_ROAD_NAME, "新业路很长很长的名字哦"); // 10 字 = 30B
+        let payload = t.into_bytes();
+        let checks = check_capacity(rgi_ids::ROUTE_GUIDANCE_UPDATE, &payload, &caps());
+        assert!(
+            checks.iter().any(|c| !c.ok && c.name.contains("当前路名")),
+            "超长路名应被拒: {checks:?}"
+        );
+    }
+
+    /// 车道组数超声明窗口（7 > 6）被拒；≤ min(8, 6) 通过。
+    #[test]
+    fn capacity_enforces_lane_window() {
+        let mut t = rgi::tlv::TlvBuf::new();
+        t.push_u16(pid_lane::COMPONENT_ID, 0);
+        t.push_u16(pid_lane::LANE_GUIDANCE_INDEX, 0);
+        for _ in 0..7 {
+            // 7 个空车道组（声明窗口 6）
+            t.push_raw(pid_lane::LANE_INFORMATION, &[0x01, 0x01, 0x00]);
+        }
+        let payload = t.into_bytes();
+        let checks = check_capacity(rgi_ids::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION, &payload, &caps());
+        assert!(
+            checks.iter().any(|c| !c.ok && c.name.contains("车道组")),
+            "7 车道 > 6 声明应被拒: {checks:?}"
+        );
+    }
 }

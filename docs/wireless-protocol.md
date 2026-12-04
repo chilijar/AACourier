@@ -304,3 +304,16 @@ amapilot 导航（GPS 真实路线：新业路掉头/飞虹路右转/1300m→370
   + ch6 真数据 + courier-live-demo 全链（车侧 8 封信件校验全过）；
   回归测试 `our_sdr_full_form_matches_dhu_service_set` 固化 A/B 契约
   （服务集 1-9 一致、关键配置抽查、身份区分、DHU 资产可解码）
+
+### 8.8 mock 车容量断言 + 长度语义定案（2026-12-04）
+
+- **长度语义按字节**（协议 TLV 的 max*Length = 字节长度——与车端断言
+  同基准）：`rgi::letter_caps` 截断从字符级改为**字节级 UTF-8 安全边界**
+  （`is_char_boundary` 回退，不撕裂多字节）
+- **车侧容量一致性断言**（mock-car-design §3.4 的"自声明不可违反"）：
+  `check_capacity` 全模式生效——0x5202 描述/后接路名、0x5201 当前路名/
+  目的地 ≤ 声明字节；0x5204 车道组 ≤ min(8, 声明窗口)；DECLARED_CAPACITY
+  与 identify_declare 同源镜像（24/32/16/6）
+- 4 项单测：1b 实测文案 31B≤32B 通过、33B 超长拒、30B 路名拒、7 车道 > 6 拒
+- 待办收窄：宽容度拨杆的"严格档"增量断言（真车兜底形态的 strict 档：
+  距离 -1 不允许/junctionType 必须 0/线序严格）——宽松档即现状校验形态

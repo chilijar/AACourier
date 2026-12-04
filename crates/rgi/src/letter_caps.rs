@@ -61,13 +61,20 @@ impl IdentifyCaps {
     }
 }
 
-/// UTF-8 字符级截断（不撕裂多字节字符；None = 不截）。
-fn truncate_chars(s: &str, max: Option<usize>) -> Option<String> {
+/// UTF-8 **字节级**安全截断（不撕裂多字节字符；None = 不截）。
+///
+/// 长度语义按字节（协议 TLV 的 max*Length 是字节长度——与车端断言同一
+/// 基准）：取不超 `max` 字节的最大完整字符序列。
+fn truncate_bytes(s: &str, max: Option<usize>) -> Option<String> {
     max.map(|m| {
-        if s.chars().count() <= m {
+        if s.len() <= m {
             s.to_string()
         } else {
-            s.chars().take(m).collect()
+            let mut end = m;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s[..end].to_string()
         }
     })
 }
@@ -78,7 +85,8 @@ fn truncate_chars(s: &str, max: Option<usize>) -> Option<String> {
 ///   0x5204 未声明 → `lanes` 清空；0x5202 未声明 → `maneuvers` 清空；
 ///   0x5201 未声明 → 信件已无意义，返回原信（调用方按订阅状态把关，
 ///   订阅本身即 0x5200/0x5201 族的活声明）。
-/// - **字符串截断**：路名/目的地/机动描述/车道描述按字符截断。
+/// - **字符串截断**：路名/目的地/机动描述按**字节级** UTF-8 安全边界截断
+///   （协议 TLV 的 max*Length 为字节语义——与车端断言同基准）。
 /// - **窗口裁剪**：机动 ≤ `maneuver_slots`、车道 ≤ `lane_slots`
 ///   （车端 LRU 槽位容量，超发即丢——从窗口头保留最近的机动）。
 pub fn enforce_letter(letter: Letter, caps: &IdentifyCaps) -> Letter {
@@ -98,11 +106,11 @@ pub fn enforce_letter(letter: Letter, caps: &IdentifyCaps) -> Letter {
     let trunc_current = caps
         .max_current_road_name
         .and_then(|m| out.route.current_road.as_deref().map(|s| (s, m)))
-        .map(|(s, m)| truncate_chars(s, Some(m)).unwrap());
+        .map(|(s, m)| truncate_bytes(s, Some(m)).unwrap());
     if let Some(t) = trunc_current {
         out.route.current_road = Some(t);
     }
-    if let Some(t) = truncate_chars(
+    if let Some(t) = truncate_bytes(
         out.route.destination.as_deref().unwrap_or_default(),
         caps.max_destination_name,
     ) {
@@ -110,7 +118,7 @@ pub fn enforce_letter(letter: Letter, caps: &IdentifyCaps) -> Letter {
             out.route.destination = Some(t);
         }
     }
-    if let Some(t) = truncate_chars(
+    if let Some(t) = truncate_bytes(
         out.route.source_name.as_deref().unwrap_or_default(),
         caps.max_destination_name,
     ) {
@@ -129,12 +137,12 @@ pub fn enforce_letter(letter: Letter, caps: &IdentifyCaps) -> Letter {
     let max_desc = caps.max_maneuver_description;
     let max_road = caps.max_after_maneuver_road_name;
     for m in &mut out.maneuvers {
-        if let Some(t) = truncate_chars(m.description.as_deref().unwrap_or_default(), max_desc) {
+        if let Some(t) = truncate_bytes(m.description.as_deref().unwrap_or_default(), max_desc) {
             if m.description.is_some() {
                 m.description = Some(t);
             }
         }
-        if let Some(t) = truncate_chars(m.after_road_name.as_deref().unwrap_or_default(), max_road)
+        if let Some(t) = truncate_bytes(m.after_road_name.as_deref().unwrap_or_default(), max_road)
         {
             if m.after_road_name.is_some() {
                 m.after_road_name = Some(t);
@@ -252,21 +260,22 @@ mod tests {
         assert!(out.maneuvers.is_empty());
     }
 
-    /// 字符串按字符截断（UTF-8 不撕裂："新业路很长很长的名字" 10 字 → 4 字）。
+    /// 字符串按**字节**截断（UTF-8 安全边界：中文 3B/字——"新业路很长很长的
+    /// 名字" 30B → max 12B = 4 字"新业路很"）。
     #[test]
-    fn strings_truncated_per_char() {
+    fn strings_truncated_per_byte() {
         let caps = IdentifyCaps {
-            max_current_road_name: Some(4),
-            max_destination_name: Some(5),
-            max_maneuver_description: Some(3),
+            max_current_road_name: Some(12),   // 12B = 4 个中文字符
+            max_destination_name: Some(15),    // 15B = 5 个中文字符
+            max_maneuver_description: Some(9), // 9B = 3 个中文字符
             ..Default::default()
         };
         let out = enforce_letter(sample_letter(), &caps);
         assert_eq!(out.route.current_road.as_deref(), Some("新业路很"));
-        assert_eq!(out.route.destination.as_deref(), Some("杭州奥体A"));
-        // "右转进入非机动车道"（9 字）→ 3 字
+        assert_eq!(out.route.destination.as_deref(), Some("杭州奥体AT")); // 13B+1B=14B ≤ 15B
+        // "右转进入非机动车道"（27B）→ 9B = 3 字
         assert_eq!(out.maneuvers[0].description.as_deref(), Some("右转进"));
-        // "掉头"（2 字）不截
+        // "掉头"（6B < 9B）不截
         assert_eq!(out.maneuvers[1].description.as_deref(), Some("掉头"));
         // 截断后重编码仍是合法 UTF-8（TLV NUL 终止前）
         for m in &out.maneuvers {
