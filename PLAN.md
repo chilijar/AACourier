@@ -200,7 +200,6 @@
       A/B 对照基线。剩余 aahost 收尾项（低优先）：DHU 主动 PING 保活
       实现与音频 CONFIG 变体（max_unacked=130/indices[0,1]）——均已
       记录 wireless-protocol.md §8.2
-- [ ] 升级路径解锁决策：vendor 一行开关 vs 等上游修锁语义
 - [ ] W1 经典蓝牙传输（安卓平台 API，接现有会话层）
 - [ ] W2 WiFi 入网（specifier + 0x5703 凭据）
 - [x] **letter builder 精修（2026-12-04 完成）**——rgi::letter_caps
@@ -208,7 +207,14 @@
       截断/窗口裁剪），tunnel 发送统一过 enforce；语义修正：0x5201
       的 maneuver_current_list 是车端槽位窗口指针（与信内 burst 独立）
 - [ ] 真机清单：specifier 静默性/FGS 前台资格/Suggestion 通道
-- [ ] mock 车断言模式（时序断言集，mock-car-design.md §2）
+- [x] **mock 车容量断言（2026-12-04 完成）**——车侧 `check_capacity`
+      （自声明不可违反：字符串字节/车道窗口）+ 发送侧 enforce 字节级
+      统一；宽容度拨杆收窄为"严格档增量"待办（宽松档即现状校验形态）
+- [ ] 升级路径决策已定（2026-12-04）：**等 catplay 上游修锁语义**——
+      锁只影响 labcar（catplay rx = 实验室车侧），真车路径不受影响
+      （真车 rx 是车机固件）；翻 vendor 开关破坏零改动原则不值；
+      现状已由 `enforce_pairing_upgrade_hits_rx_session_lock` 固化
+      （上游修复后翻绿即验证）
 
 ## 7. 文档索引
 
