@@ -10,7 +10,7 @@
 |---|---|
 | 车机 | BMW MGU 世代（无线 CarPlay 已实证消费 RGI：真 iPhone 出箭头，高德 iOS 同） |
 | 手机 | 开发手机（AACourier 运行设备 + amapilot 数据源同机） |
-| 连接形态 | **v2 APK（手机直装）**：`android/build-apk.sh` 出 `app-debug.apk` → 装 到手机 → App 内「① 打开 AA 设置」解锁开发者模式 + Start head unit server → 手机入车 WiFi → 填车机 IP:7000 → 「② 开始」。配对状态落 app files（首配 PIN 后走快路径）。桌面形态仍可用：v1 手动 IP（`courier-live-demo --car <ip:7000>`）/ v1.5 mDNS（`--car auto`）。BLE 发现/0x5703 入网（W1/W2）后续接入 |
+| 连接形态 | **v2.1 APK（一键启动）**：`android/build-apk.sh` 出 `app-debug.apk` → 装到手机 → 一次性：系统无障碍设置启用 "AACourier 一键启动"（App 引导跳转）+ AA 设置里解锁开发者模式（连点 Version 条目 10 次，持久）→ 每次上车：点「① 一键启动」（无障碍自动点 ⋮ → Start head unit server；真机上该服务是前台服务，仅手机重启/AA 被杀后再点）→ 手机入车 WiFi → 填车机 IP:7000 → 「② 开始」。配对状态落 app files（首配 PIN 后走快路径）。桌面形态仍可用：v1 手动 IP / v1.5 mDNS。BLE 发现/0x5703 入网（W1/W2）后续接入 |
 | 工具 | 本仓 `courier-live-demo --car`（真车模式已就绪：catplay 全栈引导 + run_live 真数据隧道） |
 
 ## 1. 实验前检查单

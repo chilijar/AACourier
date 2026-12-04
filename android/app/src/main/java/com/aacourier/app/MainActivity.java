@@ -1,7 +1,10 @@
 package com.aacourier.app;
 
 import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.provider.Settings;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,11 +20,13 @@ import android.widget.TextView;
  * AACourier 桥 App（v1 手动形态）。
  *
  * 用法（一次性设置 + 每次上车）：
- *  1. 「打开 AA 设置」→ 滚到底连点 "Version and permission info" 10 次解锁
- *     开发者模式（有确认弹窗点 OK；已解锁则无反应）→ ⋮ 菜单 →
- *     "Start head unit server"（停在 AA 设置页——首连要求 AA 有可见窗口）；
+ *  0. 一次性：① 按钮 → 系统引导开启 "AACourier 一键启动" 无障碍服务
+ *     （仅观察 AA App 窗口）；首次还需在 AA 设置里解锁开发者模式
+ *     （滚到底连点 "Version and permission info" 10 次 → 确认弹窗 OK）；
+ *  1. 每次上车：点「① 一键启动」——自动点开 AA 设置的 ⋮ → Start head
+ *     unit server（真机上该服务是前台服务，仅手机重启/AA 被杀后才需再点）；
  *  2. 手机加入车机 WiFi（或车机可路由网段）；
- *  3. 填车机 AirPlay 地址（RTSP 端口通常 7000）→ 「开始」；
+ *  3. 填车机 AirPlay 地址（RTSP 端口通常 7000）→ 「② 开始」；
  *  4. 首配：车机弹 PIN 码时在本 App 等待自动完成（SRP）——之后连接走
  *     pair-verify 快路径（配对状态已落盘）。
  *
@@ -82,15 +87,8 @@ public class MainActivity extends Activity {
         root.addView(carAddr);
 
         Button openAa = new Button(this);
-        openAa.setText("① 打开 AA 设置（解锁开发者模式 + Start head unit server）");
-        openAa.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent("com.google.android.projection.gearhead.SETTINGS"));
-                statusView.setText("已打开 AA 设置——完成解锁与 Start head unit server 后回到本页（AA 设置页保持在前台或后台均可，勿划掉）");
-            } catch (Throwable t) {
-                statusView.setText("AA 设置打开失败: " + t);
-            }
-        });
+        openAa.setText("① 一键启动 AA head unit server（自动点菜单）");
+        openAa.setOnClickListener(v -> ensureAaServer());
         root.addView(openAa);
 
         Button start = new Button(this);
@@ -103,6 +101,10 @@ public class MainActivity extends Activity {
             String car = carAddr.getText().toString().trim();
             if (car.isEmpty()) {
                 statusView.setText("先填车机地址");
+                return;
+            }
+            if (!probeAaServer()) {
+                statusView.setText("AA server 未启动——先点「①」（一次性开通无障碍授权后全自动）");
                 return;
             }
             String storage = getFilesDir().getAbsolutePath() + "/homekit.bin";
@@ -129,6 +131,73 @@ public class MainActivity extends Activity {
         root.addView(scroll, lp);
 
         setContentView(root);
+    }
+
+    /// 一键启动 AA head unit server：
+    /// 已在跑 → 完成；未跑 → 无障碍自动化点开 ⋮ → Start（用户一次性授权）。
+    private void ensureAaServer() {
+        new Thread(() -> {
+            if (probeAaServer()) {
+                runOnUiThread(() -> statusView.setText("AA server 已在运行 ✓（直接点「② 开始」）"));
+                return;
+            }
+            if (!isAccessibilityEnabled(this)) {
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    } catch (Throwable ignored) {
+                    }
+                    statusView.setText("首次使用：请在系统无障碍设置里找到「AACourier 一键启动」并启用，然后回到本页再点「①」");
+                });
+                return;
+            }
+            // 装弹 + 打开 AA 设置页（无障碍服务自动完成两步点击）
+            AaAutoService.armed = true;
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent("com.google.android.projection.gearhead.SETTINGS"));
+                    statusView.setText("正在自动启动 head unit server…（无障碍驱动中）");
+                } catch (Throwable t) {
+                    AaAutoService.armed = false;
+                    statusView.setText("AA 设置打开失败: " + t);
+                }
+            });
+            // 等 5277（最多 20s）——成功即回本 App
+            for (int i = 0; i < 20; i++) {
+                try { Thread.sleep(1000); } catch (InterruptedException ignored) { return; }
+                if (probeAaServer()) {
+                    AaAutoService.armed = false;
+                    runOnUiThread(() -> {
+                        statusView.setText("AA server 已启动 ✓（自动点菜单: " + AaAutoService.lastAction + "）——点「② 开始」");
+                        startActivity(new Intent(MainActivity.this, MainActivity.class)
+                                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+                    });
+                    return;
+                }
+            }
+            String last = AaAutoService.lastAction;
+            AaAutoService.armed = false;
+            runOnUiThread(() -> statusView.setText("自动启动超时（最后动作: " + last + "）——请手动点开 AA 设置的 ⋮ 菜单 Start head unit server"));
+        }).start();
+    }
+
+    /// 127.0.0.1:5277 快探测（AA head unit server 监听即活）。
+    private static boolean probeAaServer() {
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 5277), 250);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /// 本 App 的无障碍服务是否已在系统设置里启用。
+    private static boolean isAccessibilityEnabled(Context ctx) {
+        String enabled = Settings.Secure.getString(ctx.getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        ComponentName cn = new ComponentName(ctx, AaAutoService.class);
+        return enabled != null && (enabled.contains(cn.flattenToString())
+                || enabled.contains(cn.flattenToShortString()));
     }
 
     @Override

@@ -7,6 +7,21 @@
         android:label="AACourier"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="true">
+        <!-- 一键启动 AA head unit server 的无障碍自动化（仅观察 AA App 窗口；
+             用户在系统设置一次性授权） -->
+        <service
+            android:name=".AaAutoService"
+            android:exported="false"
+            android:label="AACourier 一键启动"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/aa_accessibility_config" />
+        </service>
+
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
