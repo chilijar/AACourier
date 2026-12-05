@@ -10,7 +10,14 @@
 |---|---|
 | 车机 | BMW MGU 世代（无线 CarPlay 已实证消费 RGI：真 iPhone 出箭头，高德 iOS 同） |
 | 手机 | 开发手机（AACourier 运行设备 + amapilot 数据源同机） |
-| 连接形态 | **v2.3 APK（后台桥服务）**：② 只把参数交给
+| 连接形态 | **v2.4 APK（无感待命）**：AaWatcherService 常驻——
+      WiFi 接入回调（车机软 AP 无上游也匹配——只看 TRANSPORT_WIFI）→
+      mDNS 发现/存址探活 → server 确保（自愈）→ 桥自动开；server 意外
+      死 60s 自愈重拉。开机链自动拉起 watcher。**为何不能像盒子零触发**：
+      AA 17.4+ 删除了全部非蓝牙无线触发（wireless-helper 讣告实证），
+      盒子靠 BT Classic SDP 配对（App 无系统权限造不了）——head unit
+      server 是 17.4+ 上 App 唯一入口，自愈即自动化极限。v2.3 及以下：
+② 只把参数交给
       `AaBridgeService`（前台服务，常驻通知 2s 刷状态 + 停止按钮）——
       锁屏/切走/划掉 App 均不断流；终态自清理。开机链：
       BOOT_COMPLETED → 就绪通知（FGS 直启尝试 + 通知点击兜底）→

@@ -174,6 +174,8 @@ public class MainActivity extends Activity {
                         startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
                                 .putExtra(AaBridgeService.EXTRA_CAR, car)
                                 .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
+                        // 待命服务随行（桥收尾后继续无感待命）
+                        AaWatcherService.start(MainActivity.this);
                         statusView.setText("桥已在后台服务启动 ✓——可锁屏/切走（通知栏看状态与停止）");
                     } catch (Throwable t) {
                         statusView.setText("后台服务启动失败: " + t);

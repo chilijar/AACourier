@@ -33,6 +33,12 @@
             android:name=".AaBridgeService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- 无感待命：网络回调发现车机即自动开桥 + server 周期自愈
+             （AA 17.4+ 无蓝牙不能自动开 server——App 侧自动化的极限形态） -->
+        <service
+            android:name=".AaWatcherService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- 一键启动 AA head unit server 的无障碍自动化（仅观察 AA App 窗口；
              用户在系统设置一次性授权） -->
