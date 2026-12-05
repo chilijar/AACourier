@@ -10,7 +10,13 @@
 |---|---|
 | 车机 | BMW MGU 世代（无线 CarPlay 已实证消费 RGI：真 iPhone 出箭头，高德 iOS 同） |
 | 手机 | 开发手机（AACourier 运行设备 + amapilot 数据源同机） |
-| 连接形态 | **v2.2 APK（自动入网 + mDNS 发现）**：SSID/PSK 在 App 配一次 →
+| 连接形态 | **v2.3 APK（后台桥服务）**：② 只把参数交给
+      `AaBridgeService`（前台服务，常驻通知 2s 刷状态 + 停止按钮）——
+      锁屏/切走/划掉 App 均不断流；终态自清理。开机链：
+      BOOT_COMPLETED → 就绪通知（FGS 直启尝试 + 通知点击兜底）→
+      server 自动起 → 后台服务自动开跑（Activity 收尾后可见性归零）。
+      v2.2 及以下：
+SSID/PSK 在 App 配一次 →
       「申请自动入网」（WifiNetworkSuggestion 一次授权——进车范围系统自动
       连，真车凭据通常固定）→ 连上后「扫描车机」mDNS 自动发现（空地址
       点②也先自动扫）；BLE 协商 0x5703 全自动形态见 W1 待办。v2.1 及以下：

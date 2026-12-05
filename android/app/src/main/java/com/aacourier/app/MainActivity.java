@@ -38,11 +38,12 @@ public class MainActivity extends Activity {
         System.loadLibrary("courier");
     }
 
-    private native String startBridge(String aaAddr, String carAddr, String storagePath, int runSecs);
-    private native String bridgeStatus();
-    private native void stopBridge();
+    // static：JNI 符号绑 MainActivity——AaBridgeService 等同类复用
+    public static native String startBridge(String aaAddr, String carAddr, String storagePath, int runSecs);
+    public static native String bridgeStatus();
+    public static native void stopBridge();
     /// mDNS 扫描（须工作线程调用）——返回 名字@ip:port 分号列表 / 空串 / ERR:…
-    private native String scanCars(String iface, int timeoutMs);
+    public static native String scanCars(String iface, int timeoutMs);
 
     private TextView statusView;
     private EditText carAddrField;
@@ -72,6 +73,19 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // 通知权限（API 33+——开机就绪通知需要）
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 载入上次配置（自动启动链需要）
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("aacourier", MODE_PRIVATE);
+        String savedCar = prefs.getString("car", "");
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
@@ -85,6 +99,9 @@ public class MainActivity extends Activity {
 
         final EditText carAddr = new EditText(this);
         carAddrField = carAddr;
+        if (savedCar != null && !savedCar.isEmpty()) {
+            carAddr.setText(savedCar);
+        }
         carAddr.setHint("车机 AirPlay 地址（如 192.168.1.20:7000）");
         carAddr.setInputType(InputType.TYPE_CLASS_TEXT);
         carAddr.setSingleLine();
@@ -119,6 +136,7 @@ public class MainActivity extends Activity {
         root.addView(openAa);
 
         Button start = new Button(this);
+        start.setId(999);
         start.setText("② 开始（信件 + 视频 + 音频 + 触摸回传，600 秒）");
         start.setOnClickListener(v -> {
             if (running) {
@@ -130,30 +148,42 @@ public class MainActivity extends Activity {
                 statusView.setText("先填车机地址");
                 return;
             }
-            if (!probeAaServer()) {
-                statusView.setText("AA server 未启动——先点「①」（一次性开通无障碍授权后全自动）");
-                return;
+            // 立即持久化（探测失败/重启不丢——开机自动链也靠它）
+            try {
+                getSharedPreferences("aacourier", MODE_PRIVATE)
+                        .edit().putString("car", car).apply();
+            } catch (Throwable ignored) {
             }
-            // 地址为空 → 先自动扫一轮 mDNS（发现即填入再启动）
-            if (car.isEmpty() || !car.contains(":")) {
+            // 地址为空/无端口 → 先自动扫一轮 mDNS（发现即填入）
+            if (!car.contains(":")) {
                 statusView.setText("车机地址为空——自动 mDNS 扫描…");
                 scanCars();
                 return;
             }
-            String storage = getFilesDir().getAbsolutePath() + "/homekit.bin";
-            String aa = "127.0.0.1:5277";
-            try {
-                String s = startBridge(aa, car, storage, 600);
-                statusView.setText(s);
-                running = true;
-                handler.postDelayed(poller, 1000);
-            } catch (Throwable t) {
-                statusView.setText("启动失败: " + t);
-            }
+            // 网络探测须离主线程（NetworkOnMainThreadException）
+            statusView.setText("检查 AA server…");
+            new Thread(() -> {
+                if (!probeAaServer()) {
+                    runOnUiThread(() -> statusView.setText(
+                            "AA server 未启动——先点「①」（一次性开通无障碍授权后全自动）"));
+                    return;
+                }
+                runOnUiThread(() -> {
+                    // 桥交给前台服务：锁屏/切走/划掉 App 均不断流（状态看通知）
+                    try {
+                        startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
+                                .putExtra(AaBridgeService.EXTRA_CAR, car)
+                                .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
+                        statusView.setText("桥已在后台服务启动 ✓——可锁屏/切走（通知栏看状态与停止）");
+                    } catch (Throwable t) {
+                        statusView.setText("后台服务启动失败: " + t);
+                    }
+                });
+            }).start();
         });
         root.addView(start);
 
-        statusView = new TextView(this);
+                statusView = new TextView(this);
         statusView.setText("未启动");
         statusView.setPadding(0, pad, 0, 0);
         statusView.setGravity(Gravity.TOP);
@@ -164,12 +194,48 @@ public class MainActivity extends Activity {
         root.addView(scroll, lp);
 
         setContentView(root);
+
+        // 开机自动链入口（BootService 的通知/直启带 autostart）：
+        // 一键启动 server → 成功且已配车机 → 自动开始桥接
+        if (getIntent().getBooleanExtra("autostart", false)) {
+            statusView.setText("开机自动链启动中…");
+            new Thread(() -> {
+                for (int i = 0; i < 20 && !probeAaServer(); i++) {
+                    // 触发一键启动（无障碍自动化）
+                    runOnUiThread(this::ensureAaServer);
+                    try { Thread.sleep(4000); } catch (InterruptedException e) { return; }
+                }
+                if (probeAaServer()) {
+                    String car = getSharedPreferences("aacourier", MODE_PRIVATE)
+                            .getString("car", "");
+                    if (car != null && car.contains(":")) {
+                        runOnUiThread(() -> {
+                            statusView.setText("AA server 已启动 ✓（开机自动）——后台服务自动开始…");
+                            startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
+                                    .putExtra(AaBridgeService.EXTRA_CAR, car)
+                                    .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
+                            finish(); // 零可见收尾：桥在服务里跑
+                        });
+                    } else {
+                        runOnUiThread(() -> statusView.setText("AA server 已启动 ✓（开机自动）——车机地址未配置，进 App 配一次"));
+                    }
+                } else {
+                    runOnUiThread(() -> statusView.setText("开机自动未成（无障碍授权/AA 状态）——手动点①②"));
+                }
+            }).start();
+        }
     }
 
     /// 一键启动 AA head unit server：
     /// 已在跑 → 完成；未跑 → 无障碍自动化点开 ⋮ → Start（用户一次性授权）。
     private void ensureAaServer() {
         new Thread(() -> {
+            // 记住车机地址（开机自动链用）
+            try {
+                getSharedPreferences("aacourier", MODE_PRIVATE)
+                        .edit().putString("car", carAddrField.getText().toString().trim()).apply();
+            } catch (Throwable ignored) {
+            }
             if (probeAaServer()) {
                 runOnUiThread(() -> statusView.setText("AA server 已在运行 ✓（直接点「② 开始」）"));
                 return;
@@ -316,9 +382,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
         running = false;
         handler.removeCallbacks(poller);
-        try {
-            stopBridge();
-        } catch (Throwable ignored) {
-        }
+        // 注意：不 stopBridge——桥的生命周期归 AaBridgeService（划掉 App
+        // 不断流；通知栏「停止」收尾）
     }
 }

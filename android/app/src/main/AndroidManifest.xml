@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 开机自启链（head unit server 重启必死——通知引导自动重启） -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- W2-lite 自动入网（WifiNetworkSuggestion）+ mDNS 组播接收 -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -12,6 +17,23 @@
         android:label="AACourier"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="true">
+        <!-- 开机自启链：BOOT_COMPLETED → 前台服务 + 就绪通知 → 通知点击
+             自动跑全套（Activity 若能后台直启则零点） -->
+        <receiver android:name=".BootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".AaBootService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <!-- 后台桥服务（锁屏/切走/划掉 App 不断流——桥是纯网络活） -->
+        <service
+            android:name=".AaBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 一键启动 AA head unit server 的无障碍自动化（仅观察 AA App 窗口；
              用户在系统设置一次性授权） -->
         <service

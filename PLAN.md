@@ -130,6 +130,11 @@
 - CI：L0/L1/L2（Trip 回放 → 映射 → 编码 → 解析对拍全管道）+ **L2 视频回放**
   （`video_replay`/`full_replay`，真机 fixture，零模拟器依赖）+ L2 音频回放
   （`audio_replay`）+ L2 输入回放（`input_replay`）
+- [x] **后台桥服务 + 开机零点击链（2026-12-05）**：AaBridgeService
+        （FGS——锁屏/切走/划掉不断流，通知态 + 停止动作 + 终态自清理）；
+        BOOT_COMPLETED → 就绪服务（FGS 直启 + 通知兜底）→ server 起
+        → 自动开桥（模拟器实测全链，仅 UDP 回程环境限制）；JNI native
+        声明改 static（跨类复用）
 - [x] **W2-lite 自动入网 + mDNS 发现（2026-12-05）**：SSID/PSK 配一次
         （WifiNetworkSuggestion 一次授权——进范围自动连）+ scanCars JNI
         （mDNS 发现直填地址、空地址自动扫）。W1 BLE 协商（0x5703 全零
