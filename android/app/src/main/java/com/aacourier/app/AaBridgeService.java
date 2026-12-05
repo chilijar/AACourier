@@ -18,6 +18,7 @@ import android.os.IBinder;
 public class AaBridgeService extends Service {
 
     public static final String EXTRA_CAR = "car";
+    public static final String EXTRA_AA = "aa";
     public static final String EXTRA_RUN_SECS = "runSecs";
     private static final String CHANNEL = "aacourier_bridge";
     private volatile boolean started = false;
@@ -46,18 +47,24 @@ public class AaBridgeService extends Service {
         started = true;
 
         String car = intent == null ? "" : intent.getStringExtra(EXTRA_CAR);
+        String aaRemote = intent == null ? "" : intent.getStringExtra(EXTRA_AA);
         int runSecs = intent == null ? 3600 : intent.getIntExtra(EXTRA_RUN_SECS, 3600);
         String storage = getFilesDir().getAbsolutePath() + "/homekit.bin";
         startForeground(2, buildNotification("启动中（车机 " + car + "）"));
+        // 盒形态（EXTRA_AA 非空）：AA 源是远程手机（同网段 5277），无 Shizuku/
+        // 中继/无障碍那些手机形态组件——全部跳过
+        final boolean boxMode = aaRemote != null && !aaRemote.isEmpty();
         // AA 入口地址：Shizuku 中继（5280，shell uid——AA 18.1+ uid 墙的桥）
         // 优先；不可用回退直连（AA ≤17.8 形态）
-        boolean needsPerm = ShizukuRelay.needsPermission();
-        if (needsPerm) {
-            updateNotification("Shizuku 未授权——弹授权（一次）");
-            ShizukuRelay.requestPermission();
-            // 等授权结果（用户点允许）
-            for (int i = 0; i < 20 && !ShizukuRelay.available(); i++) {
-                try { Thread.sleep(500); } catch (InterruptedException e) { return START_NOT_STICKY; }
+        if (!boxMode) {
+            boolean needsPerm = ShizukuRelay.needsPermission();
+            if (needsPerm) {
+                updateNotification("Shizuku 未授权——弹授权（一次）");
+                ShizukuRelay.requestPermission();
+                // 等授权结果（用户点允许）
+                for (int i = 0; i < 20 && !ShizukuRelay.available(); i++) {
+                    try { Thread.sleep(500); } catch (InterruptedException e) { return START_NOT_STICKY; }
+                }
             }
         }
         // relay 地址决策挪到桥线程（portAlive 网络调用不能在主线程——
@@ -66,12 +73,18 @@ public class AaBridgeService extends Service {
 
         // 桥线程（JNI 全局状态——Activity 与 Service 共用）
         new Thread(() -> {
-            // relay 决策（离主线程）：5280 活着走 shell 通道；否则直连
-            String aaAddr = "127.0.0.1:" + ShizukuRelay.AA_SERVER_PORT;
-            if (ShizukuRelay.portAlive(ShizukuRelay.AA_RELAY_PORT)) {
+            String aaAddr;
+            if (boxMode) {
+                // 盒形态：直连远程手机（AA 18.1 的 uid 墙只管本机连接——
+                // 远程连接是本形态的关键实证点）
+                aaAddr = aaRemote;
+                android.util.Log.i("AACourier", "盒形态：AA 源 " + aaAddr + "（远程直连）");
+            } else if (ShizukuRelay.portAlive(ShizukuRelay.AA_RELAY_PORT)) {
+                // relay 决策（离主线程）：5280 活着走 shell 通道；否则直连
                 aaAddr = "127.0.0.1:" + ShizukuRelay.AA_RELAY_PORT;
                 android.util.Log.i("AACourier", "中继在线（5280）——shell 通道");
             } else {
+                aaAddr = "127.0.0.1:" + ShizukuRelay.AA_SERVER_PORT;
                 android.util.Log.i("AACourier", "中继不在线——直连 5277（17.8 形态）");
             }
             try {

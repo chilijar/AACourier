@@ -11,6 +11,7 @@ catplay_bonjour = { path = "../../vendor/catplay/core/catplay_bonjour" }
 catplay_csm = { path = "../../vendor/catplay/core/catplay_csm" }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 catplay_iap2_client = { path = "../../vendor/catplay/async/catplay_iap2_client" }
+catplay_mfi = { path = "../../vendor/catplay/core/catplay_mfi", features = ["local"] }
 catplay_plist = { path = "../../vendor/catplay/core/catplay_plist" }
 catplay_tokio = { path = "../../vendor/catplay/async/catplay_tokio" }
 catplay_util = { path = "../../vendor/catplay/core/catplay_util" }

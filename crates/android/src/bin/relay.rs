@@ -25,23 +25,22 @@ fn main() {
     };
     eprintln!("[relay] shell-uid 中继已就绪 127.0.0.1:{listen_port} → 127.0.0.1:{target_port}");
 
-    // 预连模式：先占 5277 的槽（AA server 只服务第一个连接——后续的
-    // 全进 CLOSE-WAIT 黑洞；必须抢在一切之前），然后等 aahost 接入 5280。
-    eprintln!("[relay] 预连 127.0.0.1:{target_port}…");
+    // 先听后连：5280 立即可连（TCP backlog 缓存 aahost 数据），同时
+    // 预连 5277（AA server 单槽——relay 的连接须是 server 起来后的第一个）
+    eprintln!("[relay] 5280 已监听，预连 127.0.0.1:{target_port}…");
     let server = loop {
         match TcpStream::connect(("127.0.0.1", target_port)) {
             Ok(s) => {
-                eprintln!("[relay] 预连成功（槽已占）");
+                eprintln!("[relay] 预连成功（槽已占）——等 aahost");
                 break s;
             }
-            Err(e) => {
-                eprintln!("[relay] 预连重试: {e}");
-                std::thread::sleep(std::time::Duration::from_secs(2));
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     };
 
-    // 等 aahost 接入（一个客户端）
+    // 等 aahost 接入（可能在 backlog 里已经等着了）
     let client = match listener.accept() {
         Ok((s, _)) => {
             eprintln!("[relay] aahost 已接入——全双工转发");

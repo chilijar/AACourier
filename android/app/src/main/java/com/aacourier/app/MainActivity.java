@@ -85,6 +85,7 @@ public class MainActivity extends Activity {
         android.content.SharedPreferences prefs =
                 getSharedPreferences("aacourier", MODE_PRIVATE);
         String savedCar = prefs.getString("car", "");
+        String savedAa = prefs.getString("aaaddr", "");
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -106,6 +107,17 @@ public class MainActivity extends Activity {
         carAddr.setInputType(InputType.TYPE_CLASS_TEXT);
         carAddr.setSingleLine();
         root.addView(carAddr);
+
+        // 盒形态（方案B）：courier 装在盒子上，AA 源 = 手机（同一 WiFi 内的
+        // 手机 IP:5277）。留空 = 手机形态（本机 AA App，走中继/直连决策）。
+        final EditText aaAddrField = new EditText(this);
+        if (savedAa != null && !savedAa.isEmpty()) {
+            aaAddrField.setText(savedAa);
+        }
+        aaAddrField.setHint("AA 源地址（盒形态填手机 IP:5277，本机形态留空）");
+        aaAddrField.setInputType(InputType.TYPE_CLASS_TEXT);
+        aaAddrField.setSingleLine();
+        root.addView(aaAddrField);
 
         // W2-lite：车机 WiFi 自动入网（SSID/PSK 配一次——真车凭据通常固定；
         // BLE 协商 0x5703 全自动形态见 docs/wireless-protocol.md W1 待办）
@@ -163,6 +175,17 @@ public class MainActivity extends Activity {
                         .edit().putString("car", car).apply();
             } catch (Throwable ignored) {
             }
+            // 盒形态：AA 源地址（远程手机 IP）——持久化并传给桥服务
+            String aaRemote = aaAddrField.getText().toString().trim()
+                    .replace('\uFF1A', ':').replace(" ", "");
+            if (!aaRemote.isEmpty() && !aaRemote.contains(":")) {
+                aaRemote = aaRemote + ":5277";
+            }
+            try {
+                getSharedPreferences("aacourier", MODE_PRIVATE)
+                        .edit().putString("aaaddr", aaRemote).apply();
+            } catch (Throwable ignored) {
+            }
             // 地址为空/无端口 → 先自动扫一轮 mDNS（发现即填入）
             if (!car.contains(":")) {
                 statusView.setText("车机地址为空——自动 mDNS 扫描…");
@@ -174,6 +197,7 @@ public class MainActivity extends Activity {
             try {
                 startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
                         .putExtra(AaBridgeService.EXTRA_CAR, car)
+                        .putExtra(AaBridgeService.EXTRA_AA, aaRemote)
                         .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
                 AaWatcherService.start(MainActivity.this);
                 statusView.setText("桥已在后台服务启动 ✓——可锁屏/切走（通知栏看状态与停止）");
@@ -194,7 +218,11 @@ public class MainActivity extends Activity {
         root.addView(scroll, lp);
 
         // Shizuku binder 注册（收 binder 后 API 可用——pingBinder 等）
-        ShizukuRelay.init(this);
+        // 盒子上无 Shizuku——异常吞掉（盒形态不走这路径）
+        try {
+            ShizukuRelay.init(this);
+        } catch (Throwable ignored) {
+        }
 
         setContentView(root);
 

@@ -33,9 +33,16 @@ async fn main() {
         "prepaired" => LabMode::PrePaired,
         _ => LabMode::Lenient,
     };
+    // HomeKit 存储：LABCAR_HOMEKIT=path → 文件（配对记录跨重启保留——
+    // 真机/盒子形态必备）；默认 memory（实验室一次性）
+    let homekit = match std::env::var("LABCAR_HOMEKIT") {
+        Ok(p) => catplay_hap::HomekitStorageFile::file(&p)
+            .unwrap_or_else(|e| panic!("labcar: homekit 存储 {p} 打不开: {e}")),
+        Err(_) => catplay_hap::HomekitStorageFile::memory(),
+    };
     let mut car = LabCar::spawn_full(
         mode,
-        catplay_hap::HomekitStorageFile::memory(),
+        homekit.clone(),
         Default::default(),
         if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::SingleLetter },
     )
@@ -46,7 +53,16 @@ async fn main() {
         car.addr()
     );
 
+    // mDNS 自播（LABCAR_ANNOUNCE=iface[,ip]）：把 labcar 广播成 _airplay._tcp
+    // 端点——真机/盒子形态靠发现机制找到接收端（WSL2 NAT 组播出不去，须
+    // mirrored 网络或真机环境；失败仅告警不致命）
+    if let Ok(spec) = std::env::var("LABCAR_ANNOUNCE") {
+        announce(car.addr(), &homekit, &spec);
+    }
+
     let deadline = Instant::now() + Duration::from_secs(60);
+    // LABCAR_FOREVER：无 60s 死线（等真机/盒子形态的长会话）
+    let forever = std::env::var("LABCAR_FOREVER").is_ok();
     let mut seen_info = false;
     // 完成条件：隧道停订（两种隧道模式都以车机 0x5203 收尾）；仅握手无隧道时
     // 退化为 info_served + 宽限（如 courier-air-demo 未跑隧道的场景）。
@@ -63,7 +79,7 @@ async fn main() {
         if report.setup_rejected > 0 {
             println!("[labcar] 已拒绝未配对 SETUP ×{}（等配对升级）", report.setup_rejected);
         }
-        if Instant::now() > deadline {
+        if !forever && Instant::now() > deadline {
             println!("[labcar] 60s 内未完成，收尾");
             break;
         }
@@ -84,5 +100,88 @@ async fn main() {
     } else {
         println!("[labcar] 握手未完成或信件校验失败: {:?}", tunnel_report.failures());
         std::process::exit(1);
+    }
+}
+
+/// mDNS 自播：`spec` = "iface[,ip]"（如 "eth0,192.168.0.5"；ip 缺省用 UDP
+/// local_addr 探测）。播成 `_airplay._tcp` 端点（CarPlay 车机特征位），
+/// 带 homekit 的 pk/pi（客户端快路径配对用）。失败仅告警。
+fn announce(addr: std::net::SocketAddr, homekit: &catplay_hap::HomekitStorageRef, spec: &str) {
+    use catplay_bonjour::{Bonjour, BonjourType};
+    use catplay_hap::HomekitIdentity;
+
+    let (iface, ip_opt) = match spec.split_once(',') {
+        Some((i, p)) => (i.trim().to_string(), p.trim().to_string()),
+        None => (spec.trim().to_string(), String::new()),
+    };
+    let ip: std::net::IpAddr = if !ip_opt.is_empty() {
+        match ip_opt.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("[labcar] LABCAR_ANNOUNCE IP 解析失败（{ip_opt}: {e}）——不播报");
+                return;
+            }
+        }
+    } else {
+        // UDP connect 探测本机出口 IP（不发包）
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect("8.8.8.8:80").map(|_| s))
+            .and_then(|s| s.local_addr());
+        match probe {
+            Ok(a) => a.ip(),
+            Err(e) => {
+                eprintln!("[labcar] 本机 IP 探测失败（{e}）——不播报");
+                return;
+            }
+        }
+    };
+    let port = addr.port();
+
+    let bonjour = match Bonjour::with_iface(&iface, BonjourType::Ipv4) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[labcar] mDNS 后端不可用（iface {iface}: {e}）——不播报（WSL2 NAT 形态常见）");
+            return;
+        }
+    };
+    let entry = catplay_carplay::common::AirPlayBonjourEntry {
+        srcvers: "540.2".into(),
+        pi: Some(homekit.device_id()),
+        pk: homekit.public_key_as_hex(),
+        protovers: "1.1".into(),
+        model: "AACourier-LabCar".into(),
+        flags: catplay_carplay::common::AirPlayStatus::empty(),
+        features: catplay_carplay::common::AirPlayFeature::SCREEN
+            | catplay_carplay::common::AirPlayFeature::AUDIO
+            | catplay_carplay::common::AirPlayFeature::AUDIO_PCM
+            | catplay_carplay::common::AirPlayFeature::AUDIO_UNENCRYPTED
+            | catplay_carplay::common::AirPlayFeature::PAIRING
+            | catplay_carplay::common::AirPlayFeature::UNIFIED_BONJOUR
+            | catplay_carplay::common::AirPlayFeature::UNIFIED_METADATA
+            | catplay_carplay::common::AirPlayFeature::CAR
+            | catplay_carplay::common::AirPlayFeature::CARPLAY_CONTROL
+            | catplay_carplay::common::AirPlayFeature::HK_PAIRING_AND_ENCRYPT
+            | catplay_carplay::common::AirPlayFeature::SYSTEM_PAIRING
+            | catplay_carplay::common::AirPlayFeature::SUPPORTS_1588_CLOCK
+            | catplay_carplay::common::AirPlayFeature::SUPPORTS_HK_PAIRING_AND_ACCESS_CONTROL,
+        deviceid: "AA:CC:0C:AA:CC:01".into(),
+        vv: "2".into(),
+        pw: "false".into(),
+    };
+    match bonjour.register::<catplay_carplay::common::AirPlayBonjourEntry>(
+        entry,
+        "aacourier-labcar.local",
+        "AACourier LabCar",
+        port,
+        &[ip],
+    ) {
+        Ok(handle) => {
+            // 播报生命周期 = Bonjour + handle 双对象（真机实证：任一 Drop
+            // 播报即停）。labcar 是常驻 rig——两个都 leak，进程退出即释放
+            std::mem::forget(bonjour);
+            std::mem::forget(handle);
+            println!("[labcar] mDNS 播报中：_airplay._tcp AACourier-LabCar @ {ip}:{port}（iface {iface}）");
+        }
+        Err(e) => eprintln!("[labcar] mDNS 注册失败: {e}"),
     }
 }
