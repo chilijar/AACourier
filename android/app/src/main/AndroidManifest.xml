@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 车机蓝牙触发（上车无感：BT 回连 → 拉起 courier；ACL_CONNECTED
+         在 Android 12+ 前台服务后台启动白名单内） -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
     <!-- 开机自启链（head unit server 重启必死——通知引导自动重启） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -19,6 +24,11 @@
         android:allowBackup="true">
         <!-- 开机自启链：BOOT_COMPLETED → 前台服务 + 就绪通知 → 通知点击
              自动跑全套（Activity 若能后台直启则零点） -->
+        <receiver android:name=".BtTriggerReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

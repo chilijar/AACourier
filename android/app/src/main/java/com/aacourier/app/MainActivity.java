@@ -125,6 +125,14 @@ public class MainActivity extends Activity {
                 psk.getText().toString()));
         root.addView(suggestWifi);
 
+        // 无感触发（上车即自动）：选车机蓝牙——手机与车机 BT 自动回连时
+        // 拉起 courier（ACL_CONNECTED 官方豁免前台服务；BT 比 WiFi 早，
+        // 正好预热 AA server，随后 WiFi 回调接桥）
+        Button pickBt = new Button(this);
+        pickBt.setText("选择车机蓝牙（上车自动触发——推荐）");
+        pickBt.setOnClickListener(v -> pickCarBluetooth());
+        root.addView(pickBt);
+
         Button scan = new Button(this);
         scan.setText("扫描车机（mDNS 自动发现——连上车 WiFi 后用）");
         scan.setOnClickListener(v -> scanCars());
@@ -376,6 +384,57 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable t) {
             statusView.setText("入网建议异常: " + t + "（回退手动连车 WiFi）");
+        }
+    }
+
+    /// 选车机蓝牙：请求 BLUETOOTH_CONNECT → 列已配对设备 → 存 MAC。
+    private void pickCarBluetooth() {
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission("android.permission.BLUETOOTH_CONNECT")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, 2);
+                statusView.setText("请先允许「附近的设备」权限，再点一次选择车机蓝牙");
+                return;
+            }
+        }
+        try {
+            android.bluetooth.BluetoothAdapter ba =
+                    android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+            java.util.Set<android.bluetooth.BluetoothDevice> bonded = ba.getBondedDevices();
+            if (bonded == null || bonded.isEmpty()) {
+                // 无已配对设备：仍给测试触发（配对前可验证链路）+ 引导
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("暂无已配对蓝牙")
+                        .setMessage("先在系统蓝牙设置里与车机配对（通常已配过——车机电话/音频），"
+                                + "再回来这里选择它作为触发源。现在可先测试触发链路。")
+                        .setNeutralButton("测试触发", (dlg, which) -> {
+                            AaWatcherService.trigger(MainActivity.this);
+                            statusView.setText("已模拟 BT 触发——看通知栏（预热 server + 待命）");
+                        })
+                        .setPositiveButton("好", null)
+                        .show();
+                return;
+            }
+            final String[] items = new java.util.ArrayList<>(bonded).stream()
+                    .map(d -> d.getName() + "\n" + d.getAddress())
+                    .toArray(String[]::new);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("选择车机蓝牙（触发源）")
+                    .setItems(items, (dlg, which) -> {
+                        String picked = items[which];
+                        String mac = picked.substring(picked.lastIndexOf("\n") + 1).trim();
+                        getSharedPreferences("aacourier", MODE_PRIVATE)
+                                .edit().putString("btmac", mac).apply();
+                        statusView.setText("车机蓝牙已设: " + picked.replace("\n", " ")
+                                + "\n（上车 BT 自动回连即全链自动——server 预热 + WiFi 回调接桥）");
+                    })
+                    .setNeutralButton("测试触发", (dlg, which) -> {
+                        AaWatcherService.trigger(MainActivity.this);
+                        statusView.setText("已模拟 BT 触发——看通知栏（预热 server + 待命）");
+                    })
+                    .show();
+        } catch (Throwable t) {
+            statusView.setText("蓝牙枚举失败: " + t);
         }
     }
 

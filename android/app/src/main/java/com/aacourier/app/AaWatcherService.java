@@ -39,6 +39,17 @@ public class AaWatcherService extends Service {
         }
     }
 
+    /// 车机 BT 触发（BtTriggerReceiver / 手动测试）：warm = 预热 AA server
+    /// （BT 比 WiFi 早——server 自动化先行，WiFi 加入后网络回调接桥）。
+    public static void trigger(Context ctx) {
+        try {
+            ctx.startForegroundService(new Intent(ctx, AaWatcherService.class)
+                    .putExtra("warm", true));
+        } catch (Throwable t) {
+            android.util.Log.e("AACourier", "BT 触发启动失败", t);
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -74,8 +85,23 @@ public class AaWatcherService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         startForeground(NOTI_ID, noti("待命中——等待车机网络"));
         registerCallback();
+        boolean warm = intent != null && intent.getBooleanExtra("warm", false);
         // 启动即查一轮（也供手动 CHECK 测试路径）
-        checkNow("服务启动");
+        checkNow(warm ? "蓝牙触发" : "服务启动");
+        if (warm) {
+            // 预热 AA server（BT 时刻 WiFi 多半未连——server 自动化先行；
+            // WiFi 加入后网络回调的 checkNow 直接可用）
+            updateNoti("BT 触发——预热 AA server…");
+            new Thread(() -> {
+                if (!probeAa()) {
+                    boolean ok = ensureAaServer();
+                    updateNoti(ok ? "server 预热完成 ✓——等车机网络"
+                            : "server 预热未成（等网络回调再试/通知兜底）");
+                } else {
+                    updateNoti("server 已在跑 ✓——等车机网络");
+                }
+            }, "aacourier-warm").start();
+        }
         selfHeal.removeCallbacks(healLoop);
         selfHeal.postDelayed(healLoop, 60000);
         return START_STICKY;
