@@ -415,8 +415,15 @@ public class MainActivity extends Activity {
                         .show();
                 return;
             }
-            final String[] items = new java.util.ArrayList<>(bonded).stream()
-                    .map(d -> d.getName() + "\n" + d.getAddress())
+            // 车机指纹：PBAP（电话本）+ HFP（免提）——手表/耳机无 PBAP。
+            // 疑似车机排前 + 标注；选错不致命（WiFi 回调兜底，只晚几秒）。
+            final java.util.List<android.bluetooth.BluetoothDevice> ordered =
+                    new java.util.ArrayList<>(bonded);
+            java.util.Collections.sort(ordered, (a, b) ->
+                    Boolean.compare(!looksLikeCarKit(b), !looksLikeCarKit(a)));
+            final String[] items = ordered.stream()
+                    .map(d -> (looksLikeCarKit(d) ? "【疑似车机】" : "")
+                            + d.getName() + "\n" + d.getAddress())
                     .toArray(String[]::new);
             new android.app.AlertDialog.Builder(this)
                     .setTitle("选择车机蓝牙（触发源）")
@@ -435,6 +442,27 @@ public class MainActivity extends Activity {
                     .show();
         } catch (Throwable t) {
             statusView.setText("蓝牙枚举失败: " + t);
+        }
+    }
+
+    /// 车机判别指纹：含 PBAP（电话本访问——车机来电显要通讯录；手表/
+    /// 耳机没有）即视为车机候选。
+    private static boolean looksLikeCarKit(android.bluetooth.BluetoothDevice d) {
+        try {
+            android.os.ParcelUuid[] uuids = d.getUuids();
+            if (uuids == null) {
+                return false;
+            }
+            boolean pbap = false;
+            for (android.os.ParcelUuid u : uuids) {
+                String s = u.toString();
+                if (s.startsWith("0000112f")) { // PBAP
+                    pbap = true;
+                }
+            }
+            return pbap;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
