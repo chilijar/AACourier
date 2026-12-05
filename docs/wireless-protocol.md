@@ -493,3 +493,42 @@ app-debug.apk`（aarch64，含 libcourier.so ~19MB）。
   为 CI 判据。
 - **Kotlin 终态复位**：状态含 失败/收尾/结束 时自动复位运行旗（可直接
   再点开始——aahost 线程按 run_secs 自然收尾不等清旗）。
+
+### 8.14 真机实战与 AA 18.1 uid 墙（2026-12-05，Samsung S22/Android 16）
+
+**真机链路验证**（SM-S9010，AA 18.1.664444）：
+- aahost 对真机 AA 18.1 完整握手 ✓（版本交换/TLS/AUTH——经 adb forward，
+  与 17.8 协议同构）
+- 真手机 App 全链：桥服务/JNI/AirPlay 会话/屏幕流 SETUP 全通 ✓（经
+  adb reverse 至桌面 labcar——屏幕流 RTSP 往返比模拟器走得更远）
+- 开机链/BT 触发/watcher 自愈/无障碍一键启动在真机 Android 16 全部实
+  测通过
+
+**三坑修复（真机实证）**：
+1. **裸 TCP probe 楔死单连接槽**（probe 被当成"车机连上"，槽位永不释放
+   ——干净关闭才释放，错 flag 的协议帧同样楔死）→ 全链去 probe 化：AA
+   server 状态只信无障碍自动化结果（菜单显示 Stop = 已在跑）
+2. **自动化点 Stop 自杀 bug**：服务器在跑时菜单显示 "Stop head unit
+   server"，旧逻辑把 Stop 也当点击目标（一点就把服务器关了）→ Stop 只
+   检测不点击
+3. **中文 IME 全角冒号**：`192.168.0.104：1` 解析失败 → 输入归一化
+   （`：`→`:`）
+
+**AA 18.1 uid 墙（本会话最重要发现，同手机形态的死刑判决）**：
+| 连接方 | 18.1 的 5277 |
+|---|---|
+| shell（nc） | ✅ 秒回 VERSION_RESPONSE |
+| **app uid（run-as 同款字节）** | ❌ accept 但永不读 |
+| adbd/root（forward） | ✅ 全握手 |
+
+结论：**18.1 给 head unit server 加了按 uid 的静默过滤**（只伺候调试
+身份）。同手机 App 的 aahost 在 18.1+ 上无法连通本机 AA——出路：
+- **盒子形态（Phase 3 升为主路径）**：标准无线 AA 传输（BT 配对→WiFi
+  →TCP），不经 5277、无 uid 问题——AA 协议栈/四流转发/全部现有资产
+  平移
+- 或锁 AA ≤17.8（模拟器实证 app 直连可通；Play 关自动更新——用户
+  自选，17.8 APK 已提取存 ~/tmp/aa17）
+
+**顺带实证**：AA server 单连接槽 + probe 楔死行为在 force-stop 重启后
+**不重置**（状态毒化跨重启）；WiFi 自动入网/mDNS 在真机网络待验证
+（模拟器无真实 WiFi L2）。

@@ -151,7 +151,8 @@ public class MainActivity extends Activity {
                 statusView.setText("已在运行——先等收尾或退出 App");
                 return;
             }
-            String car = carAddr.getText().toString().trim();
+            String car = carAddr.getText().toString().trim()
+                    .replace('\uFF1A', ':').replace('\uFF0C', ',').replace(" ", "");
             if (car.isEmpty()) {
                 statusView.setText("先填车机地址");
                 return;
@@ -236,20 +237,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    /// 一键启动 AA head unit server：
-    /// 已在跑 → 完成；未跑 → 无障碍自动化点开 ⋮ → Start（用户一次性授权）。
+    /// 一键启动 AA head unit server——**零网络探测**（AA server 单连接槽：
+    /// probe 占槽且与真连接赛跑，真机实证。状态只信无障碍自动化的结果——
+    /// 菜单显示 Stop = 已在跑；lastActionAt = 本轮出结果时刻）。
     private void ensureAaServer() {
         new Thread(() -> {
-            // 记住车机地址（开机自动链用）
-            try {
-                getSharedPreferences("aacourier", MODE_PRIVATE)
-                        .edit().putString("car", carAddrField.getText().toString().trim()).apply();
-            } catch (Throwable ignored) {
-            }
-            if (probeAaServer()) {
-                runOnUiThread(() -> statusView.setText("AA server 已在运行 ✓（直接点「② 开始」）"));
-                return;
-            }
             if (!isAccessibilityEnabled(this)) {
                 runOnUiThread(() -> {
                     try {
@@ -260,7 +252,7 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
-            // 装弹 + 打开 AA 设置页（无障碍服务自动完成两步点击）
+            long since = System.currentTimeMillis();
             AaAutoService.armed = true;
             runOnUiThread(() -> {
                 try {
@@ -271,30 +263,40 @@ public class MainActivity extends Activity {
                     statusView.setText("AA 设置打开失败: " + t);
                 }
             });
-            // 等 5277（最多 20s）——成功即回本 App
+            // 等本轮自动化出结果（lastActionAt > since，最多 20s）
             for (int i = 0; i < 20; i++) {
                 try { Thread.sleep(1000); } catch (InterruptedException ignored) { return; }
-                if (probeAaServer()) {
-                    AaAutoService.armed = false;
+                if (AaAutoService.lastActionAt > since) {
+                    String last = AaAutoService.lastAction;
+                    boolean ok = last.contains("已点击") || last.contains("已运行");
                     runOnUiThread(() -> {
-                        statusView.setText("AA server 已启动 ✓（自动点菜单: " + AaAutoService.lastAction + "）——点「② 开始」");
+                        statusView.setText(ok
+                                ? "AA server 处理完成: " + last + "——点「② 开始」"
+                                : "自动化未确认（" + last + "）——手动看 AA 设置 ⋮ 菜单");
                         startActivity(new Intent(MainActivity.this, MainActivity.class)
                                 .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                     });
                     return;
                 }
             }
-            String last = AaAutoService.lastAction;
             AaAutoService.armed = false;
-            runOnUiThread(() -> statusView.setText("自动启动超时（最后动作: " + last + "）——请手动点开 AA 设置的 ⋮ 菜单 Start head unit server"));
+            runOnUiThread(() -> statusView.setText("自动启动超时——请手动点开 AA 设置的 ⋮ 菜单 Start head unit server"));
         }).start();
     }
 
-    /// 127.0.0.1:5277 快探测（AA head unit server 监听即活）。
-    private static boolean probeAaServer() {
+    /// AA head unit server 探测——**协议级**（裸 TCP connect 会楔死服务器
+    /// 的单连接槽：被当成"车机连上"后永不再 accept——真机实证）。
+    /// 发 VERSION_REQUEST 读到应答即活；干净关闭释放槽位（实证两轮可连）。
+    public static boolean probeAaServer() {
         try (java.net.Socket s = new java.net.Socket()) {
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", 5277), 250);
-            return true;
+            s.setSoTimeout(600);
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 5277), 600);
+            // VERSION_REQUEST 帧——对齐 aahost wire::build_bulk_frame(ch0, 0)：
+            // [ch=0][flags=0|BULK(3)=0x03][len BE16=6][0001(major1) 0007(minor7)]
+            byte[] frame = {0x00, 0x03, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x00, 0x07};
+            s.getOutputStream().write(frame);
+            s.getOutputStream().flush();
+            return s.getInputStream().read() >= 0; // 任意应答字节即活
         } catch (Throwable t) {
             return false;
         }

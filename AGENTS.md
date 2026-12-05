@@ -81,6 +81,14 @@ crates/
   自构造 SDR 是待办。
 - 手机服务器失败会话后**楔死**——重连前必须 force-stop AA App 重开 head
   unit server。
+- **AA 18.1+ 本地连接 uid 过滤（2026-12-05 真机实证，硬墙）**：head unit
+  server 只伺候 shell/root uid 的本地连接——app uid 的连接被 accept 但
+  永不读（字节躺 Recv-Q）。实证矩阵：shell nc ✅ / app(run-as) ❌ /
+  adbd 转发 ✅ / 模拟器 17.8 app 直连 ✅（17.8 无此检查）。**含义**：
+  同手机 App 形态在 18.1+ 被封死（aahost 连不上本机 AA）；出路 = 盒子
+  形态（Phase 3——标准无线 AA 传输，不经 5277）或锁 AA 17.8（Play 关
+  自动更新）。另：probe（裸 TCP 或错 flag 的协议帧）会占死单连接槽，
+  全部探测须为真实会话形态。
 
 ### iAP2/RGI 侧
 

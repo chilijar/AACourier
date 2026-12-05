@@ -24,6 +24,9 @@ public class AaAutoService extends AccessibilityService {
     public static volatile boolean armed = false;
     /** 最近一次自动点击描述（状态展示/排障）。 */
     public static volatile String lastAction = "无";
+    /** 最近一次出结果的时间戳（等待方判"本轮已完结"——AA server 单连接槽
+     *  不容 probe，状态只信本服务的点击结果：菜单显示 Stop = 已在跑）。 */
+    public static volatile long lastActionAt = 0;
 
     private static final long ARM_TIMEOUT_MS = 15000;
     private static final long MENU_TIMEOUT_MS = 5000;
@@ -55,10 +58,10 @@ public class AaAutoService extends AccessibilityService {
             return;
         }
 
-        // 步骤 ②：菜单已开 → 点 "Start head unit server"（若显示 Stop 则
-        // 服务器已在跑——直接收工）
+        // 步骤 ②：菜单已开 → 若显示 Stop 则服务器已在跑——**只检测不点击**
+        // （点击 Stop 会把服务器关掉——真机实证的自杀 bug）；点 Start 才启
         if (menuClickedAt > 0 && now - menuClickedAt > 300) {
-            if (clickNodeMatching(root, true, "Stop head unit server", "停止 head unit server")) {
+            if (findNodeMatching(root, "Stop head unit server", "停止 head unit server")) {
                 disarm("server 已在运行（菜单显示 Stop）");
                 return;
             }
@@ -86,6 +89,33 @@ public class AaAutoService extends AccessibilityService {
         armedAt = 0;
         menuClickedAt = 0;
         lastAction = what;
+        lastActionAt = System.currentTimeMillis();
+    }
+
+    /** 只找不点（Stop 检测——防把服务器点关）。 */
+    private boolean findNodeMatching(AccessibilityNodeInfo root, String... patterns) {
+        Deque<AccessibilityNodeInfo> stack = new ArrayDeque<>();
+        stack.push(root);
+        while (!stack.isEmpty()) {
+            AccessibilityNodeInfo n = stack.pop();
+            if (n == null) {
+                continue;
+            }
+            CharSequence text = n.getText();
+            CharSequence desc = n.getContentDescription();
+            for (String p : patterns) {
+                if (eq(text, p) || eq(desc, p)) {
+                    return true;
+                }
+            }
+            for (int i = 0; i < n.getChildCount(); i++) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) {
+                    stack.push(c);
+                }
+            }
+        }
+        return false;
     }
 
     /** 深度优先找文本/描述匹配的节点并点击（clickable 不满足则找可点击祖先）。 */
@@ -161,6 +191,7 @@ public class AaAutoService extends AccessibilityService {
         for (int i = 0; i < 4 && cur != null; i++) {
             if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 lastAction = "已点击: " + firstNonEmpty(node.getText(), node.getContentDescription(), "?");
+                lastActionAt = System.currentTimeMillis();
                 return true;
             }
             cur = cur.getParent();

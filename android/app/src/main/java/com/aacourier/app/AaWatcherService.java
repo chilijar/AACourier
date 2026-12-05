@@ -70,9 +70,13 @@ public class AaWatcherService extends Service {
         public void run() {
             selfHeal.postDelayed(this, 60000);
             if (bridgeRunning) {
-                if (!probeAa()) {
-                    updateNoti("server 失联——自愈重拉…");
-                    checkNow("自愈");
+                try {
+                    String st = MainActivity.bridgeStatus();
+                    if (st != null && st.contains("AA 连接失败")) {
+                        updateNoti("AA server 失联——自愈重拉…");
+                        checkNow("自愈");
+                    }
+                } catch (Throwable ignored) {
                 }
                 return;
             }
@@ -218,12 +222,11 @@ public class AaWatcherService extends Service {
         }
     }
 
-    /// 确保 AA server：在跑→true；不在→无障碍自动化（后台直启 AA 设置
-    /// 页——FGS 语境多数可行；被拒则本调用返回 false 走通知兜底）。
+    /// 确保 AA server——**零网络探测**（单连接槽真机实证）：触发无障碍
+    /// 自动化（幂等——菜单显示 Stop 即已在跑），等 lastActionAt 出结果。
+    /// 后台直启被 BAL 拒时返回 false（走通知兜底）。
     private boolean ensureAaServer() {
-        if (probeAa()) {
-            return true;
-        }
+        long since = System.currentTimeMillis();
         AaAutoService.armed = true;
         try {
             startActivity(new Intent("com.google.android.projection.gearhead.SETTINGS")
@@ -235,21 +238,18 @@ public class AaWatcherService extends Service {
         }
         for (int i = 0; i < 15; i++) {
             try { Thread.sleep(1000); } catch (InterruptedException e) { return false; }
-            if (probeAa()) {
-                return true;
+            if (AaAutoService.lastActionAt > since) {
+                String last = AaAutoService.lastAction;
+                return last.contains("已点击") || last.contains("已运行");
             }
         }
         AaAutoService.armed = false;
         return false;
     }
 
+    /// 协议级探测（裸 TCP 会楔死单连接槽——见 MainActivity.probeAaServer 注）。
     private boolean probeAa() {
-        try (java.net.Socket s = new java.net.Socket()) {
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", 5277), 250);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
+        return MainActivity.probeAaServer();
     }
 
     /// server 一次点击兜底：高优通知（点了走 MainActivity autostart 全自动）。

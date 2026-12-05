@@ -140,6 +140,12 @@
         （mDNS 发现直填地址、空地址自动扫）。W1 BLE 协商（0x5703 全零
         配置）仍待——iAP2/BLE 传输层是主要缺口（协议侧 0x5702/0x5703
         已在 iap2::wifi）
+- **决策（2026-12-05 真机实证后）**：AA 18.1+ 对 head unit server 加了
+      uid 过滤（app 连本机 5277 被静默丢弃）——**同手机 App 形态在
+      18.1+ 被封死**。主路径转盒子形态（Phase 3 提前）；备选 = 用户锁
+      AA 17.8（Play 关自动更新）。真机验证资产：aahost 对 18.1 握手 ✓、
+      桥/JNI/AirPlay/屏幕流 SETUP ✓、开机链/BT 触发/无障碍自动化 ✓
+      （全部在 S22/Android 16 实测）。详见 docs §8.14
 - [x] **APK 交付（2026-12-05）**：`android/`（JNI cdylib + 单 Activity，
   `build-apk.sh` 一键）——手机直装连真车（v2 手动 IP 形态）。aahost 连
   本机 AA App，AirPlay 连车机，配对落盘。模拟器冒烟到 UDP 回程被
