@@ -22,8 +22,24 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl true
+    }
+
+    // librelay.so（Shizuku 中继二进制）需落盘可执行——legacy 打包
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // AA 18.1 uid 墙的 Shizuku 桥（shell 特权中继）
+    implementation "dev.rikka.shizuku:api:13.1.5"
 }

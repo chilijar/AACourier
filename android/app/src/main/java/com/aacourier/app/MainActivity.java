@@ -169,28 +169,17 @@ public class MainActivity extends Activity {
                 scanCars();
                 return;
             }
-            // 网络探测须离主线程（NetworkOnMainThreadException）
-            statusView.setText("检查 AA server…");
-            new Thread(() -> {
-                if (!probeAaServer()) {
-                    runOnUiThread(() -> statusView.setText(
-                            "AA server 未启动——先点「①」（一次性开通无障碍授权后全自动）"));
-                    return;
-                }
-                runOnUiThread(() -> {
-                    // 桥交给前台服务：锁屏/切走/划掉 App 均不断流（状态看通知）
-                    try {
-                        startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
-                                .putExtra(AaBridgeService.EXTRA_CAR, car)
-                                .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
-                        // 待命服务随行（桥收尾后继续无感待命）
-                        AaWatcherService.start(MainActivity.this);
-                        statusView.setText("桥已在后台服务启动 ✓——可锁屏/切走（通知栏看状态与停止）");
-                    } catch (Throwable t) {
-                        statusView.setText("后台服务启动失败: " + t);
-                    }
-                });
-            }).start();
+            // 直接起桥——探测交给桥服务（probe 会占 AA server 单连接槽
+            // 且 18.1 uid 墙下恒 fail——全部去 probe 化）
+            try {
+                startForegroundService(new Intent(MainActivity.this, AaBridgeService.class)
+                        .putExtra(AaBridgeService.EXTRA_CAR, car)
+                        .putExtra(AaBridgeService.EXTRA_RUN_SECS, 3600));
+                AaWatcherService.start(MainActivity.this);
+                statusView.setText("桥已在后台服务启动 ✓——可锁屏/切走（通知栏看状态与停止）");
+            } catch (Throwable t) {
+                statusView.setText("后台服务启动失败: " + t);
+            }
         });
         root.addView(start);
 
@@ -203,6 +192,9 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT);
         root.addView(scroll, lp);
+
+        // Shizuku binder 注册（收 binder 后 API 可用——pingBinder 等）
+        ShizukuRelay.init(this);
 
         setContentView(root);
 

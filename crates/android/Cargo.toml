@@ -9,6 +9,12 @@ description = "AACourier 的 Android 桥（JNI cdylib——libcourier.so）：aa
 name = "courier"
 crate-type = ["cdylib"]
 
+# AA 18.1+ uid 墙的 shell 中继（Shizuku 以 shell uid 执行——打到
+# jniLibs/librelay.so 随 APK 分发）
+[[bin]]
+name = "relay"
+path = "src/bin/relay.rs"
+
 [dependencies]
 airplay = { path = "../airplay" }
 aahost = { path = "../aahost" }

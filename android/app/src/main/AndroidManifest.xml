@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- AA 18.1 uid 墙的 Shizuku 桥 -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- 车机蓝牙触发（上车无感：BT 回连 → 拉起 courier；ACL_CONNECTED
          在 Android 12+ 前台服务后台启动白名单内） -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />

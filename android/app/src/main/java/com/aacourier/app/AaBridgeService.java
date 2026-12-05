@@ -49,11 +49,33 @@ public class AaBridgeService extends Service {
         int runSecs = intent == null ? 3600 : intent.getIntExtra(EXTRA_RUN_SECS, 3600);
         String storage = getFilesDir().getAbsolutePath() + "/homekit.bin";
         startForeground(2, buildNotification("启动中（车机 " + car + "）"));
+        // AA 入口地址：Shizuku 中继（5280，shell uid——AA 18.1+ uid 墙的桥）
+        // 优先；不可用回退直连（AA ≤17.8 形态）
+        boolean needsPerm = ShizukuRelay.needsPermission();
+        if (needsPerm) {
+            updateNotification("Shizuku 未授权——弹授权（一次）");
+            ShizukuRelay.requestPermission();
+            // 等授权结果（用户点允许）
+            for (int i = 0; i < 20 && !ShizukuRelay.available(); i++) {
+                try { Thread.sleep(500); } catch (InterruptedException e) { return START_NOT_STICKY; }
+            }
+        }
+        // relay 地址决策挪到桥线程（portAlive 网络调用不能在主线程——
+        // NetworkOnMainThreadException 被吞 → 恒走直连，真机实证）
+        // （决策已内联到下方桥线程）
 
         // 桥线程（JNI 全局状态——Activity 与 Service 共用）
         new Thread(() -> {
+            // relay 决策（离主线程）：5280 活着走 shell 通道；否则直连
+            String aaAddr = "127.0.0.1:" + ShizukuRelay.AA_SERVER_PORT;
+            if (ShizukuRelay.portAlive(ShizukuRelay.AA_RELAY_PORT)) {
+                aaAddr = "127.0.0.1:" + ShizukuRelay.AA_RELAY_PORT;
+                android.util.Log.i("AACourier", "中继在线（5280）——shell 通道");
+            } else {
+                android.util.Log.i("AACourier", "中继不在线——直连 5277（17.8 形态）");
+            }
             try {
-                MainActivity.startBridge("127.0.0.1:5277", car, storage, runSecs);
+                MainActivity.startBridge(aaAddr, car, storage, runSecs);
             } catch (Throwable t) {
                 android.util.Log.e("AACourier", "桥启动异常", t);
                 updateNotification("启动失败: " + t);
@@ -77,12 +99,23 @@ public class AaBridgeService extends Service {
 
     @Override
     public void onDestroy() {
+        ShizukuRelay.stopRelay();
         try {
             MainActivity.stopBridge();
         } catch (Throwable ignored) {
         }
         started = false;
         super.onDestroy();
+    }
+
+    private boolean ShizukuBinderAliveButNoGrant() {
+        try {
+            return rikka.shizuku.Shizuku.pingBinder()
+                    && rikka.shizuku.Shizuku.checkSelfPermission()
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     @Override
