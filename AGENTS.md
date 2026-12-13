@@ -164,6 +164,11 @@ crates/
   `/info` 里有 uuid 不同于主屏的显示、且启用了 `altScreen` 时才建立 stream 111
   （会话建立时我方请求 `altScreen`，车机不支持就不会启用，不影响会话）。
   实验室车机用 `LABCAR_ALT=1`（或 `LABCAR_ALT=1440x540`）声明一块仪表屏。
+- **导航信件是增量的，车机中途接入要先补一封完整的**（2026-12-13，模拟器 +
+  实验室车机）：`0x5202` 只在机动列表变化时发，`0x5201` 里的 RouteSet 只在导航
+  开始时发一次。车机会话开始转发时，经 `SessionControl::ResendNavigation` 让手机
+  会话按当前快照重发一封完整的（RouteSet + 全部机动，机动换用新的索引）；车机
+  订阅之前到达的信件留在通道里，订阅生效后按序送出。
 - **导航数据里没有车道**（2026-12-13 模拟器实测，AA 17.8）：amapilot 的行程
   带车道（其日志 `lanes=2 +img`），但手机发来的 NavigationState 每步只有
   `maneuver.type`、`road.name`、`cue.alternate_text`（约 47 字节），没有
@@ -228,7 +233,7 @@ crates/
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
 scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-cargo test --workspace            # 全仓测试（当前 270 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 272 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -304,9 +309,9 @@ Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git �
 11. **转发遇到慢车机时会丢事件**：AA 侧到车机会话的通道有容量上限（64），
     满了就丢弃（画面跳帧、声音断续），不让数据在内存里堆积。真实车机上的
     表现未测。
-12. **车机在导航进行中接入时，收到的第一封导航信件不是"路线开始"那一封**：
-    信件是按手机发来的导航数据逐封生成的，车机中途接入只能收到之后的。
-    真车是否接受没有测过。
+12. **车机中途接入时补发的完整路线信件只在实验室车机上验证过**：车机会话一开始
+    转发就请手机会话重发一封完整的（见「AA 侧」），实验室车机在导航进行中接入时
+    收到的第一封就是它。真车收到这样一封时会不会正常显示，没有测过。
 
 ## 构建与调试环境
 
