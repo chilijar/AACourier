@@ -441,3 +441,37 @@ fn reconfigure_rebuilds_the_session_with_a_new_cluster_declaration() {
     assert_eq!(cluster.video_configs[0].codec_resolution, Some(2), "VIDEO_1280x720");
     assert_eq!(force_stops(&calls.lock().unwrap()), 0, "重建不需要回收对端");
 }
+
+/// 车机在导航进行中才接入：控制入口的 `ResendNavigation` 让会话按当前快照再出一封
+/// 完整的导航信件（RouteSet + 机动列表），与导航开始时的那封同样完整，投到信件出口。
+#[test]
+fn resend_navigation_re_emits_the_full_route_letter() {
+    use aahost::session::SessionControl;
+    use rgi::types::RouteGuidanceState;
+
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let (mut sup, _) = adb_supervisor(adb);
+    let mut session = sup.acquire(IO).expect("acquire");
+    let taps = tap(&mut session);
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    session.set_control_rx(control_rx);
+
+    // 导航数据的回放已到：导航开始时的信件分三封——RouteSet、机动列表、距离
+    let report = session.run(Duration::from_millis(1500));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    let before = taps.drain().2;
+    assert!(before.iter().any(|l| l.route.state == Some(RouteGuidanceState::RouteSet)), "{before:?}");
+    assert!(before.iter().any(|l| !l.maneuvers.is_empty()), "{before:?}");
+
+    // 车机此时接入：请它重发，信件出口再收到一封完整的（RouteSet 与机动列表在同一封里）
+    control_tx.send(SessionControl::ResendNavigation).expect("会话在收");
+    let report = session.run(Duration::from_millis(800));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    let after = taps.drain().2;
+    let full = after
+        .iter()
+        .filter(|l| l.route.state == Some(RouteGuidanceState::RouteSet) && !l.maneuvers.is_empty())
+        .count();
+    assert_eq!(full, 1, "应重发一封完整的信件：{after:?}");
+}

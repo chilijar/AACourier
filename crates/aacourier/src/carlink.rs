@@ -365,6 +365,9 @@ async fn hold_forward(
     loop {
         // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
         let feed = hub.open();
+        // 车机在导航进行中才接入时，之后到达的导航信件只有距离更新：请手机会话先把
+        // 当前路线完整地重发一遍（车机订阅之前的信件会在通道里等它）
+        hub.request_navigation_resend();
         let bridge = feed.input_rx;
         let hub_for_input = Arc::clone(hub);
         std::thread::spawn(move || {

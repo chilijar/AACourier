@@ -115,6 +115,9 @@ pub enum SessionControl {
     /// 结束当前会话并立即重建。向手机声明的仪表屏要变时用——声明只能在建链时
     /// 做（见 [`ClusterResolution`]）。
     Reconfigure,
+    /// 把当前的导航路线重新发一遍完整的到信件出口（车机在导航进行中接入时用，
+    /// 见 [`crate::nav_pipeline::NavPipeline::resync`]）。
+    ResendNavigation,
 }
 
 /// 会话控制指令的执行结果。
@@ -893,6 +896,12 @@ impl AaHostSession {
                 }
             }
             SessionControl::Reconfigure => return Ok(ControlOutcome::Reconfigure),
+            SessionControl::ResendNavigation => {
+                if let Some(letter) = self.nav_pipeline.resync() {
+                    self.nav_flush_letter = Some(letter);
+                    self.flush_nav_snapshot();
+                }
+            }
         }
         Ok(ControlOutcome::Continue)
     }

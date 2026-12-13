@@ -236,6 +236,25 @@ impl AaTripToRgi {
         letter
     }
 
+    /// 车机中途接入时用：按当前快照重发一份完整的路线状态。
+    ///
+    /// 平时的信件是增量的——`0x5202` 只在机动列表变化时发，`0x5201` 里的 RouteSet
+    /// 只在导航开始时发一次。车机在导航进行中才接入的话，之后收到的只有距离更新，
+    /// 没有当前路线和机动列表。这里让映射器像导航刚开始时那样再出一封：RouteSet、
+    /// 全部机动（换用新的索引）与车道、当前距离和时间。没有进行中的导航时返回 `None`。
+    pub fn resync(&mut self, snap: &NavSnapshot) -> Option<Letter> {
+        if !self.guiding {
+            return None;
+        }
+        self.guiding = false;
+        self.last_steps_sig.clear();
+        self.current_lane_index = None;
+        let letter = self.letters_for(snap);
+        // 导航仍在进行：之后的状态变化照常按增量发
+        self.guiding = true;
+        Some(letter)
+    }
+
     /// 为带车道的机动追加一条 0x5204，返回其窗口索引（无车道则不发、返回 None）。
     fn push_lane_window(&mut self, letter: &mut Letter, step: &NavStep) -> Option<u16> {
         if step.lanes.is_empty() {
@@ -289,6 +308,50 @@ mod tests {
         assert_eq!(letter.route.state, Some(RouteGuidanceState::RouteSet));
         assert_eq!(letter.route.source_name.as_deref(), Some("Amapilot"));
         assert!(letter.route.source_supports_rg);
+    }
+
+    /// 车机在导航进行中接入：重发的一封与导航开始时同样完整——RouteSet、全部机动
+    /// （换用新的索引）、当前距离；之后恢复增量。没有进行中的导航时不发。
+    #[test]
+    fn resync_re_emits_the_full_route_for_a_car_joining_mid_trip() {
+        let snap = NavSnapshot {
+            status: Some(NavStatus::Active),
+            steps: vec![NavStep { maneuver_type: 8, road: Some("新业路".into()), cue: Some("右转".into()), lanes: vec![] },
+                        NavStep { maneuver_type: 7, road: Some("富城路".into()), cue: Some("左转".into()), lanes: vec![] }],
+            distance_to_next_m: Some(379),
+            time_to_step_s: Some(60),
+            ..Default::default()
+        };
+        let mut m = AaTripToRgi::new(0x001E);
+        let start = m.letters_for(&snap);
+        assert_eq!(start.route.state, Some(RouteGuidanceState::RouteSet));
+        assert_eq!(start.maneuvers.iter().map(|x| x.index).collect::<Vec<_>>(), vec![0, 1]);
+
+        // 导航进行中：只有距离更新
+        let mut far = snap.clone();
+        far.distance_to_next_m = Some(279);
+        let delta = m.letters_for(&far);
+        assert_eq!(delta.route.state, None);
+        assert!(delta.maneuvers.is_empty());
+
+        // 车机此时接入：重发完整的一封
+        let again = m.resync(&far).expect("导航进行中应重发");
+        assert_eq!(again.route.state, Some(RouteGuidanceState::RouteSet));
+        assert_eq!(again.route.source_name.as_deref(), Some("Amapilot"));
+        assert_eq!(again.route.distance_to_next_maneuver_m, Some(279));
+        let kinds: Vec<_> = again.maneuvers.iter().map(|x| x.maneuver_type).collect();
+        assert_eq!(kinds, vec![ManeuverType::RightTurn, ManeuverType::LeftTurn]);
+        assert_eq!(again.maneuvers.iter().map(|x| x.index).collect::<Vec<_>>(), vec![2, 3], "机动索引不复用");
+        assert_eq!(again.route.maneuver_current_list.as_deref(), Some(&[2u16, 3][..]));
+
+        // 之后照常增量：距离更新不再带机动
+        let mut nearer = far.clone();
+        nearer.distance_to_next_m = Some(179);
+        let after = m.letters_for(&nearer);
+        assert!(after.maneuvers.is_empty());
+
+        // 没有进行中的导航：不发
+        assert!(AaTripToRgi::new(0).resync(&snap).is_none());
     }
 
     /// 实测：REROUTING（GPS 跳变触发，`0803`）→ 0x5201 state = Rerouting(5)。

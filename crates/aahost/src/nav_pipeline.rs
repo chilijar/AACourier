@@ -113,6 +113,12 @@ impl NavPipeline {
         }
     }
 
+    /// 按当前快照重发一份完整的路线状态（车机在导航进行中接入时用，见
+    /// [`rgi::AaTripToRgi::resync`]）。没有进行中的导航时为 `None`。
+    pub fn resync(&mut self) -> Option<Letter> {
+        self.mapper.resync(&self.snap)
+    }
+
     /// 把信件转 (msg_id, payload) 编码对（隧道投递形态）。
     pub fn encode(letter: &Letter) -> Vec<(u16, Vec<u8>)> {
         letter.encode().into_iter().map(|m| (m.msg_id, m.payload)).collect()

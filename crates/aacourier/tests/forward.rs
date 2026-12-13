@@ -176,18 +176,22 @@ async fn car_joining_a_running_phone_stream_gets_a_picture() {
         cluster: None,
     });
 
-    // 转发泵拿到补发的编码配置后，发现自己在等关键帧 → 请手机补发
+    // 车机会话一开始转发，先请手机会话把导航路线完整地重发一遍（车机可能在导航
+    // 进行中才接入）；随后转发泵拿到补发的编码配置，发现自己在等关键帧 → 请手机补发
     let mut requests = Vec::new();
     let asked = wait_until(Duration::from_secs(30), || {
         while let Ok(cmd) = control_rx.try_recv() {
             requests.push(cmd);
         }
-        !requests.is_empty()
+        requests.iter().any(|c| matches!(c, SessionControl::VideoKeyframe { channel: 2 }))
     })
     .await;
     assert!(asked, "转发泵应请手机补发关键帧");
+    assert!(requests.contains(&SessionControl::ResendNavigation), "{requests:?}");
     assert!(
-        requests.iter().all(|c| matches!(c, SessionControl::VideoKeyframe { channel: 2 })),
+        requests
+            .iter()
+            .all(|c| matches!(c, SessionControl::VideoKeyframe { channel: 2 } | SessionControl::ResendNavigation)),
         "{requests:?}"
     );
 

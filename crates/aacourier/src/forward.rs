@@ -150,6 +150,12 @@ impl ForwardHub {
         lock(&self.control).as_ref().is_some_and(|tx| tx.send(SessionControl::Reconfigure).is_ok())
     }
 
+    /// 请 AA 会话把当前的导航路线重新发一遍完整的（车机在导航进行中接入时用——
+    /// 平时的导航信件是增量的）。返回请求是否送达；没有进行中的导航时不会有信件。
+    pub fn request_navigation_resend(&self) -> bool {
+        lock(&self.control).as_ref().is_some_and(|tx| tx.send(SessionControl::ResendNavigation).is_ok())
+    }
+
     /// 请手机补发一个仪表显示屏的关键帧；返回是否有 AA 会话收下了请求。
     pub fn request_cluster_keyframe(&self) -> bool {
         self.request_keyframe(CLUSTER_VIDEO_CHANNEL)
