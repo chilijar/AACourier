@@ -29,7 +29,8 @@ CarPlay 侧。1a/1b/1c 的实验室闭环
 - prost（protobuf 编译，aahost 的 AA 控制消息）
 - openssl（aahost TLS 隧道，vendored——pi 交叉编译免系统依赖；aasdk 开发证书）
 - 部署形态：**pi 类 Linux 开发板上的原生守护进程**（`crates/aacourier`，
-  无外部运行时依赖）。同手机 APK 形态已移除（2026-12-13，见 git 历史）；
+  除 glibc 外无外部运行时依赖——libopus 静态链接，由仓库的
+  `.cargo/config.toml` 设 `OPUS_STATIC=1`）。同手机 APK 形态已移除（2026-12-13，见 git 历史）；
   开发验证走模拟器 + adb（见「AA 侧」）
 
 ## 项目结构
@@ -207,6 +208,7 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
+scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
 cargo test --workspace            # 全仓测试（当前 257 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
@@ -236,15 +238,25 @@ cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信
 
 ### vendor 偏差
 
-无——`vendor/catplay` 与引入时的上游原样一致（2026-12-13：随 APK 形态移除，
-曾为 Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git 历史）。
+vendor 代码与引入时的上游原样一致（2026-12-13：随 APK 形态移除，曾为
+Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git 历史）。发现的上游
+问题一律在调用侧绕开并记在这里：
+
+- **`catplay_hap` 在 Linux/aarch64 下编译不过**：它的构建脚本生成的
+  `openssl/asm_base.h` 只定义了 `_CET_ENDBR`，而 `chacha20_poly1305_armv8-linux.S`
+  还用到 `AARCH64_SIGN_LINK_REGISTER` / `AARCH64_VALIDATE_LINK_REGISTER`
+  （上游没有跑过这个目标的构建；Android 目标不走这段汇编）。
+  `scripts/cross-aarch64.sh` 用 `CFLAGS_aarch64_unknown_linux_gnu` 给这两个宏
+  补上空定义——与 BoringSSL 不带指针认证和分支保护时的定义一致。
 
 1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
    （`ALLOW_PAIR_SETUP_DOWNGRADE`）vs 等上游修锁语义，决策待做。
 2. **盒子的真实建链承载未实现**：守护进程的 `tcp` / `listen` 形态已可用并
    有 mock 回归，但 pi 板上让手机连进来（蓝牙 + WiFi 引导，或 USB 配件
    模式）还没写——模拟器没有可达主机的蓝牙 / USB，只能先做可验证部分。
-3. **aarch64 交叉编译未验证**：守护进程目前只在 x86_64 上构建运行。
+3. **aarch64 只验证到用户态模拟运行**：守护进程可以交叉编译成 aarch64
+   （`scripts/cross-aarch64.sh`），全仓测试编译成 aarch64 后经 qemu 用户态模拟
+   全部通过；还没有在真实的 aarch64 板子上运行过。
 4. **首连授权的自动点击只在 mock 上验证过正向路径**（用真机抓到的界面树
    做向量）：今天用到的两个车机身份都已手动授权，真机上无法重现授权页。
 5. **注入到 amapilot 自绘界面的点击未生效**：车机桌面（AA 绘制）上的点击
