@@ -1,0 +1,590 @@
+//! CarPlay 连线：守护进程以手机角色（AirPlay 发送方）连车机、握手、保持、断线重连。
+//!
+//! pi 板形态**第二步的第一段**：只建立连接，不向车机发送任何媒体或信件。
+//!
+//! ```text
+//! 打开配对记录 ─▶ 连车机：已知车机走 /pair-verify 快路径；否则完整引导
+//!                 （明文 SETUP → 被拒则 /pair-setup 配对 → /info → 事件 / 保活通道）
+//!            ─▶ iAP2 控制隧道握手（车机在会话建立后立刻发起链路握手并等待
+//!               识别与认证——不应答它会一直重发）：识别 → 认证 → 保持
+//!            ─▶ 关闭 ─▶ 退避 ─▶ 重连（连上后退避复位）
+//! ```
+//!
+//! 视频 / 音频 / 信件 / 反向输入四路出口接到这条会话上是第二步的后续工作。
+//! 对端可以是实验室车机（[`airplay::labcar`]）或真实车机，本模块不区分；
+//! 会话引导由 [`airplay::client`] 完成，隧道握手由 [`airplay::tunnel::run_idle`]
+//! 完成（与信件隧道同一套引擎）。
+//!
+//! 收尾只用 drop，不调 catplay 的 `shutdown()`（其 abort→await().unwrap()
+//! 会因 JoinError::Cancelled 恐慌——vendor 已知问题，零改动原则下绕开）。
+
+use std::collections::HashSet;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use airplay::client::{self, Session, SessionSummary};
+use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
+use uuid::Uuid;
+
+/// 停止请求的轮询间隔（会话关闭由 catplay 的事件通道推送，只有停止请求需要轮询）。
+const STOP_POLL: Duration = Duration::from_millis(200);
+/// iAP2 隧道的运行上限（"一直保持"用足够大的值；真正的结束条件是会话关闭）。
+const TUNNEL_FOREVER: Duration = Duration::from_secs(3600 * 24 * 365);
+/// 退避倍增的封顶指数（再往上直接取上限）。
+const BACKOFF_STEPS: u32 = 6;
+
+/// 车机定位方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarTarget {
+    /// 固定地址（AirPlay RTSP 端口，CarPlay 车机通常是 7000）。
+    Address(SocketAddr),
+    /// mDNS 发现：每次连接前扫描 `_airplay._tcp`，取第一个可投屏端点。
+    Discover { iface: String },
+}
+
+/// 连线配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarLinkConfig {
+    /// 车机定位方式。
+    pub target: CarTarget,
+    /// HomeKit 配对记录文件：本机身份 + 已配对的车机。`None` = 仅内存，
+    /// 进程重启后配对关系丢失。
+    pub pairing_file: Option<PathBuf>,
+    /// 单次连接（含可能的配对）的时限。
+    pub connect_timeout: Duration,
+    /// mDNS 发现的扫描窗口。
+    pub discover_timeout: Duration,
+    /// 重连退避的起点与上限（逐次倍增）。
+    pub retry_min: Duration,
+    pub retry_max: Duration,
+}
+
+impl CarTarget {
+    /// 用法说明里的一行描述。
+    pub fn describe(&self) -> String {
+        match self {
+            CarTarget::Address(addr) => format!("固定地址 {addr}"),
+            CarTarget::Discover { iface } => format!("mDNS 发现（接口 {iface}）"),
+        }
+    }
+}
+
+/// iAP2 控制隧道的握手进度（按推进顺序排列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TunnelStage {
+    /// 链路握手进行中：车机尚未回应识别声明。
+    Handshaking,
+    /// 车机已回应识别声明（0x1D01），认证尚未完成。
+    Identified,
+    /// 认证完成——车机把本机当作已识别、已认证的设备。
+    Authenticated,
+}
+
+/// 连线状态快照（心跳与测试读取）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarStatus {
+    /// 正在建立会话（第 n 次尝试，从 1 起）。
+    Connecting { attempt: u32 },
+    /// 会话在线。`subscribed` = 车机已订阅导航信件（本段不投递，仅记录）。
+    Connected {
+        since: Instant,
+        summary: SessionSummary,
+        endpoint: String,
+        stage: TunnelStage,
+        subscribed: bool,
+    },
+    /// 会话断开（或从未连上），等待重连。
+    Retrying { attempt: u32, wait: Duration, reason: String },
+}
+
+/// 守护进程的 CarPlay 连线（独立线程 + 单线程 tokio 运行时）。
+///
+/// 与 AA 侧的建链互不影响：手机没连上时车机会话照常保持，车机不在时
+/// AA 侧照常接收。
+pub struct CarLink {
+    status: Arc<Mutex<CarStatus>>,
+    stop: Arc<AtomicBool>,
+    /// 建立成功的车机会话数（跨重连累计）。
+    sessions: Arc<AtomicU32>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// 连线状态的只读把手（心跳线程用；不持有线程，不负责停止）。
+#[derive(Clone)]
+pub struct CarLinkHandle {
+    status: Arc<Mutex<CarStatus>>,
+}
+
+impl CarLinkHandle {
+    /// 心跳里的一行摘要。
+    pub fn snapshot(&self) -> String {
+        snapshot_of(&self.status.lock().unwrap())
+    }
+}
+
+impl CarLink {
+    /// 启动连线线程。返回后状态即刻可读（首次连接在后台进行）。
+    pub fn spawn(cfg: CarLinkConfig) -> Self {
+        let status = Arc::new(Mutex::new(CarStatus::Connecting { attempt: 0 }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sessions = Arc::new(AtomicU32::new(0));
+        let thread = std::thread::Builder::new()
+            .name("carlink".into())
+            .spawn({
+                let status = Arc::clone(&status);
+                let stop = Arc::clone(&stop);
+                let sessions = Arc::clone(&sessions);
+                move || run(cfg, status, stop, sessions)
+            })
+            .expect("spawn carlink");
+        Self { status, stop, sessions, thread: Some(thread) }
+    }
+
+    /// 当前状态。
+    pub fn status(&self) -> CarStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    /// 建立成功的车机会话数。
+    pub fn sessions(&self) -> u32 {
+        self.sessions.load(Ordering::Relaxed)
+    }
+
+    /// 心跳用的只读把手。
+    pub fn handle(&self) -> CarLinkHandle {
+        CarLinkHandle { status: Arc::clone(&self.status) }
+    }
+
+    /// 停止连线线程并等它退出。
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CarLink {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 主循环：连接 → 保持 → 退避重连，直到收到停止请求。
+fn run(
+    cfg: CarLinkConfig,
+    status: Arc<Mutex<CarStatus>>,
+    stop: Arc<AtomicBool>,
+    sessions: Arc<AtomicU32>,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async move {
+        let mut attempt: u32 = 0;
+        while !stopped(&stop) {
+            attempt += 1;
+            set(&status, CarStatus::Connecting { attempt });
+            let outcome = tokio::select! {
+                result = connect_once(&cfg) => Some(result),
+                _ = wait_stop(&stop) => None,
+            };
+            let Some(result) = outcome else { break };
+            let reason = match result {
+                Ok((session, summary, endpoint)) => {
+                    attempt = 0;
+                    sessions.fetch_add(1, Ordering::Relaxed);
+                    set(
+                        &status,
+                        CarStatus::Connected {
+                            since: Instant::now(),
+                            summary: summary.clone(),
+                            endpoint: endpoint.clone(),
+                            stage: TunnelStage::Handshaking,
+                            subscribed: false,
+                        },
+                    );
+                    eprintln!(
+                        "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
+                        summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
+                    );
+                    hold(&session, &stop, &status).await
+                }
+                Err(error) => {
+                    eprintln!("[aacourier] 车机连接未成：{}", clip(&error));
+                    HoldEnd::Closed(error)
+                }
+            };
+            if let HoldEnd::Stopped = reason {
+                break;
+            }
+            let wait = backoff(&cfg, attempt);
+            set(&status, CarStatus::Retrying {
+                attempt: attempt + 1,
+                wait,
+                reason: match &reason {
+                    HoldEnd::Closed(text) => clip(text),
+                    HoldEnd::Stopped => String::new(),
+                },
+            });
+            eprintln!("[aacourier] 车机会话结束：{}｜{}s 后重连", clip(&reason.to_string()), wait.as_secs());
+            wait_stop_for(&stop, wait).await;
+        }
+    });
+}
+
+/// 在线保持的结束方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HoldEnd {
+    /// 会话被对端或网络关闭（或出错）。
+    Closed(String),
+    /// 本端请求停止。
+    Stopped,
+}
+
+impl std::fmt::Display for HoldEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HoldEnd::Closed(text) => write!(f, "{text}"),
+            HoldEnd::Stopped => write!(f, "本端停止"),
+        }
+    }
+}
+
+/// 在线保持：跑 iAP2 控制隧道（只握手），直到会话关闭或收到停止请求。
+async fn hold(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarStatus>>) -> HoldEnd {
+    let tunnel = airplay::tunnel::run_idle(session, TUNNEL_FOREVER, |report| on_tunnel_progress(status, report));
+    tokio::pin!(tunnel);
+    let result = tokio::select! {
+        result = &mut tunnel => result,
+        _ = wait_stop(stop) => return HoldEnd::Stopped,
+    };
+    match result {
+        Err(airplay::tunnel::TunnelError::Closed) => HoldEnd::Closed("车机端会话关闭".into()),
+        Err(error) => HoldEnd::Closed(error.to_string()),
+        // run_idle 的循环只经错误出口离开；走到这里意味着上游改了语义
+        Ok(_) => HoldEnd::Closed("iAP2 隧道结束".into()),
+    }
+}
+
+/// 隧道握手的里程碑（识别 / 认证 / 订阅各报一次）：更新状态并记日志。
+fn on_tunnel_progress(status: &Arc<Mutex<CarStatus>>, report: &airplay::tunnel::TunnelReport) {
+    let mut guard = status.lock().unwrap();
+    let CarStatus::Connected { stage, subscribed, .. } = &mut *guard else { return };
+    let before = (*stage, *subscribed);
+    *stage = if report.authenticated {
+        TunnelStage::Authenticated
+    } else if report.identified {
+        TunnelStage::Identified
+    } else {
+        *stage
+    };
+    *subscribed |= report.subscribed;
+    // 每个里程碑只在跨过的那一刻记一次日志（订阅到达时认证早已完成）
+    if before.0 < TunnelStage::Identified && *stage == TunnelStage::Identified {
+        eprintln!(
+            "[aacourier] iAP2 隧道：车机已回应识别（车机侧导航信件能力：{}，声明接收 {} 种消息）",
+            if report.car_rgi_supported { "有" } else { "无" },
+            report.recv_msgs.len()
+        );
+    }
+    if before.0 < TunnelStage::Authenticated && *stage == TunnelStage::Authenticated {
+        eprintln!("[aacourier] iAP2 隧道：认证完成");
+    }
+    if !before.1 && *subscribed {
+        eprintln!("[aacourier] iAP2 隧道：车机已订阅导航信件（本段不投递）");
+    }
+}
+
+/// 一次连接尝试：定位车机 → 打开配对记录 → 建会话 → 记下新配对的车机身份。
+async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String), String> {
+    let peer = resolve(&cfg.target, cfg.discover_timeout).await?;
+    let storage = open_storage(cfg.pairing_file.as_deref())?;
+    let note_path = cfg.pairing_file.as_deref().map(cars_note_path);
+    let mut note = note_path.as_deref().map(|path| PairingNote::load(path)).unwrap_or_default();
+    let paired: HashSet<Uuid> = storage.paired_ids().into_iter().collect();
+    // 已配对的车机：带它的 HomeKit 身份走 /pair-verify 快路径。地址与身份的
+    // 对应关系由本模块记备忘；只配对过一台车时不必记。
+    let known = note
+        .lookup(&peer.key)
+        .filter(|id| paired.contains(id))
+        .or_else(|| (paired.len() == 1).then(|| paired.iter().next().copied()).flatten());
+    let result = match known {
+        Some(id) => client::connect_known(peer.addr, storage.clone(), id, cfg.connect_timeout).await,
+        None => client::connect(peer.addr, storage.clone(), cfg.connect_timeout).await,
+    };
+    let session = result.map_err(|error| error.to_string())?;
+    // 首次配对成功（/pair-setup 在本地落库）：把这个新身份记到该车机名下。
+    if let (Some(path), Some(new)) = (
+        note_path.as_deref(),
+        storage.paired_ids().into_iter().find(|id| !paired.contains(id)),
+    ) {
+        note.record(path, &peer.key, new);
+        eprintln!("[aacourier] 车机首次配对完成：{} ↔ {}", peer.endpoint, new);
+    }
+    let summary = client::summarize(&session);
+    Ok((session, summary, peer.endpoint))
+}
+
+/// 定位到的车机。
+struct Peer {
+    /// 配对备忘里的键：固定地址用地址串，发现的车机用实例名（地址会变）。
+    key: String,
+    /// 日志里的端点描述。
+    endpoint: String,
+    addr: SocketAddr,
+}
+
+/// 按定位方式找出车机地址。
+async fn resolve(target: &CarTarget, discover_timeout: Duration) -> Result<Peer, String> {
+    match target {
+        CarTarget::Address(addr) => Ok(Peer {
+            key: addr.to_string(),
+            endpoint: addr.to_string(),
+            addr: *addr,
+        }),
+        CarTarget::Discover { iface } => {
+            let cars = airplay::discover::scan_airplay(iface, discover_timeout)
+                .await
+                .map_err(|error| error.to_string())?;
+            let pick = cars
+                .iter()
+                .find(|car| car.features.contains(catplay_carplay::common::AirPlayFeature::SCREEN))
+                .ok_or_else(|| format!("发现的 {} 个 AirPlay 端点都不能投屏", cars.len()))?;
+            eprintln!("[aacourier] 发现 {} 个 AirPlay 端点，选用 {}", cars.len(), pick.instance);
+            Ok(Peer {
+                key: pick.instance.clone(),
+                endpoint: format!("{} @ {}", pick.instance, pick.addr),
+                addr: pick.addr,
+            })
+        }
+    }
+}
+
+/// 打开配对记录：文件（不存在则新建身份）或内存。
+fn open_storage(path: Option<&Path>) -> Result<HomekitStorageRef, String> {
+    match path {
+        Some(path) => HomekitStorageFile::file(&path.to_string_lossy())
+            .map_err(|error| format!("配对记录 {} 打不开：{error}", path.display())),
+        None => Ok(HomekitStorageFile::memory()),
+    }
+}
+
+/// 第 n 次失败后的等待：从 `retry_min` 起逐次倍增，封顶 `retry_max`。
+fn backoff(cfg: &CarLinkConfig, failures: u32) -> Duration {
+    let factor = 1u32 << failures.saturating_sub(1).min(BACKOFF_STEPS);
+    cfg.retry_min.saturating_mul(factor).min(cfg.retry_max)
+}
+
+/// 配对备忘文件：配对记录文件旁的 `<文件名>.cars`。
+fn cars_note_path(pairing_file: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.cars", pairing_file.to_string_lossy()))
+}
+
+/// "哪台车机对应哪个 HomeKit 身份"的备忘。
+///
+/// 重连已配对的车机必须带它的 HomeKit UUID 才能走 `/pair-verify` 快路径，
+/// 而 `/info` 应答里没有这个 UUID，所以首次配对成功后由本模块记下来。
+/// 每行 `<键><制表符><UUID>`；同一键再次记录时覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PairingNote {
+    entries: Vec<(String, Uuid)>,
+}
+
+impl PairingNote {
+    /// 读入备忘；文件不存在或某行无法解析时跳过该行。
+    fn load(path: &Path) -> Self {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let entries = text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(key, id)| Some((key.to_string(), Uuid::parse_str(id).ok()?)))
+            .collect();
+        Self { entries }
+    }
+
+    fn lookup(&self, key: &str) -> Option<Uuid> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, id)| *id)
+    }
+
+    /// 记录并写回文件（写失败只影响下次是否走快路径，不视为错误）。
+    fn record(&mut self, path: &Path, key: &str, id: Uuid) {
+        self.entries.retain(|(k, _)| k != key);
+        self.entries.push((key.to_string(), id));
+        let text: String = self
+            .entries
+            .iter()
+            .map(|(k, id)| format!("{k}\t{id}\n"))
+            .collect();
+        if let Err(error) = fs::write(path, text) {
+            eprintln!("[aacourier] 配对备忘 {} 写入失败：{error}", path.display());
+        }
+    }
+}
+
+/// 状态的一行摘要。
+fn snapshot_of(status: &CarStatus) -> String {
+    match status {
+        CarStatus::Connecting { attempt } => format!("车机 连接中（第 {attempt} 次）"),
+        CarStatus::Connected { since, summary, stage, subscribed, .. } => {
+            let tunnel = match stage {
+                TunnelStage::Handshaking => "iAP2 握手中".to_string(),
+                TunnelStage::Identified => "iAP2 已识别".to_string(),
+                TunnelStage::Authenticated if *subscribed => "iAP2 已认证，车机已订阅导航".to_string(),
+                TunnelStage::Authenticated => "iAP2 已认证".to_string(),
+            };
+            format!(
+                "车机 已在线 {}s（{} {}，{} 个显示，{tunnel}）",
+                since.elapsed().as_secs(),
+                summary.car_manufacturer,
+                summary.car_model,
+                summary.displays
+            )
+        }
+        CarStatus::Retrying { attempt, wait, reason } => {
+            format!("车机 未连接（{}），{}s 后重连（第 {attempt} 次）", clip(reason), wait.as_secs())
+        }
+    }
+}
+
+fn set(status: &Arc<Mutex<CarStatus>>, next: CarStatus) {
+    *status.lock().unwrap() = next;
+}
+
+fn stopped(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed)
+}
+
+/// 等到停止请求出现（供 `select!` 取消进行中的连接）。
+async fn wait_stop(stop: &AtomicBool) {
+    while !stopped(stop) {
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+/// 等待一段时间，但停止请求出现时提前返回。
+async fn wait_stop_for(stop: &AtomicBool, duration: Duration) {
+    let start = Instant::now();
+    while !stopped(stop) && start.elapsed() < duration {
+        tokio::time::sleep(STOP_POLL.min(duration.saturating_sub(start.elapsed()))).await;
+    }
+}
+
+/// 错误文本压到一行、限长（心跳与日志用）。
+fn clip(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= 200 {
+        flat
+    } else {
+        flat.chars().take(199).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> CarLinkConfig {
+        CarLinkConfig {
+            target: CarTarget::Address("127.0.0.1:7000".parse().unwrap()),
+            pairing_file: None,
+            connect_timeout: Duration::from_secs(30),
+            discover_timeout: Duration::from_secs(5),
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(20),
+        }
+    }
+
+    /// 退避：从起点倍增到上限后不再增长；第 0 次（连上过）不等待。
+    #[test]
+    fn backoff_doubles_until_cap() {
+        assert_eq!(backoff(&cfg(), 0), Duration::from_secs(1));
+        assert_eq!(backoff(&cfg(), 1), Duration::from_secs(1));
+        assert_eq!(backoff(&cfg(), 3), Duration::from_secs(4));
+        assert_eq!(backoff(&cfg(), 5), Duration::from_secs(16));
+        assert_eq!(backoff(&cfg(), 6), Duration::from_secs(20));
+        assert_eq!(backoff(&cfg(), 40), Duration::from_secs(20));
+    }
+
+    /// 配对备忘：按键查找、同键覆盖、坏行跳过。
+    #[test]
+    fn pairing_note_round_trips_and_overrides() {
+        let dir = std::env::temp_dir().join(format!("aacourier-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairing.cars");
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        let mut note = PairingNote::default();
+        note.record(&path, "car one", first);
+        note.record(&path, "10.0.0.5:7000", other);
+        assert_eq!(note.lookup("car one"), Some(first));
+        assert_eq!(note.lookup("missing"), None);
+
+        note.record(&path, "car one", second);
+        let loaded = PairingNote::load(&path);
+        assert_eq!(loaded.lookup("car one"), Some(second), "同键覆盖后写回");
+        assert_eq!(loaded.lookup("10.0.0.5:7000"), Some(other));
+        assert_eq!(loaded.entries.len(), 2);
+
+        std::fs::write(&path, "garbage\nalso garbage\n10.0.0.9:7000\tnot-a-uuid\n").unwrap();
+        assert_eq!(PairingNote::load(&path), PairingNote::default(), "坏行跳过");
+        assert_eq!(PairingNote::load(&dir.join("absent")), PairingNote::default(), "文件不存在 = 空");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 备忘文件名与状态摘要的文本形态。
+    #[test]
+    fn note_path_and_snapshot_text() {
+        assert_eq!(cars_note_path(Path::new("/var/lib/aac/pairing")), PathBuf::from("/var/lib/aac/pairing.cars"));
+        let summary = SessionSummary {
+            car_manufacturer: "AACourier".into(),
+            car_model: "labcar-1".into(),
+            displays: 1,
+            enabled_features: vec![],
+        };
+        let mut connected = CarStatus::Connected {
+            since: Instant::now(),
+            summary,
+            endpoint: "127.0.0.1:7000".into(),
+            stage: TunnelStage::Handshaking,
+            subscribed: false,
+        };
+        let text = snapshot_of(&connected);
+        assert!(text.contains("iAP2 握手中"), "{text}");
+        assert!(TunnelStage::Handshaking < TunnelStage::Identified && TunnelStage::Identified < TunnelStage::Authenticated);
+        // 隧道里程碑只改动握手进度，不影响其余字段
+        on_tunnel_progress(
+            &Arc::new(Mutex::new(CarStatus::Connecting { attempt: 1 })),
+            &airplay::tunnel::TunnelReport { identified: true, ..Default::default() },
+        );
+        let shared = Arc::new(Mutex::new(connected.clone()));
+        on_tunnel_progress(
+            &shared,
+            &airplay::tunnel::TunnelReport { identified: true, ..Default::default() },
+        );
+        on_tunnel_progress(
+            &shared,
+            &airplay::tunnel::TunnelReport {
+                identified: true,
+                authenticated: true,
+                subscribed: true,
+                ..Default::default()
+            },
+        );
+        connected = shared.lock().unwrap().clone();
+        let text = snapshot_of(&connected);
+        assert!(text.ends_with("iAP2 已认证，车机已订阅导航）"), "{text}");
+        assert!(text.starts_with("车机 已在线 ") && text.contains("AACourier labcar-1，1 个显示"), "{text}");
+        assert_eq!(CarTarget::Address("127.0.0.1:7000".parse().unwrap()).describe(), "固定地址 127.0.0.1:7000");
+        assert_eq!(clip("a\n  b   c"), "a b c");
+        assert_eq!(clip(&"x".repeat(300)).chars().count(), 200);
+    }
+}

@@ -6,8 +6,12 @@ use std::time::Duration;
 
 use aahost::link::LinkStrategy;
 
+use crate::carlink::CarTarget;
+
 /// adb 形态的本地转发端口默认值（沿用 DHU 时代的 5278）。
 pub const DEFAULT_LOCAL_PORT: u16 = 5278;
+/// `--car auto` 用来做 mDNS 发现的网络接口默认值。
+pub const DEFAULT_CAR_IFACE: &str = "wlan0";
 
 /// 守护进程配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +45,11 @@ pub struct Config {
     /// SDR 是否用开发者身份（让侧载应用出现在车机桌面）。`None` = 按建链方式
     /// 自动：adb（开发验证）开，tcp / listen（量产形态）关。
     pub developer_identity: Option<bool>,
+    /// CarPlay 连线（第二步第一段）：`Some` = 以手机角色连车机、保持 AirPlay
+    /// 会话并完成 iAP2 握手（不发送媒体和信件）；`None` = 不连车机。
+    pub car: Option<CarTarget>,
+    /// CarPlay 配对记录文件（本机身份 + 已配对车机）。`None` = 仅内存。
+    pub car_pairing: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -61,6 +70,8 @@ impl Default for Config {
             heartbeat: Duration::from_secs(10),
             verbose: false,
             developer_identity: None,
+            car: None,
+            car_pairing: None,
         }
     }
 }
@@ -89,6 +100,13 @@ pub const USAGE: &str = "aacourier —— AA 无感建链 + 接收（常驻守�
   --developer-mode     车机身份声明为官方开发用机——侧载（非 Play 安装）的
                         应用才会出现在车机桌面。adb 形态默认开启；tcp /
                         listen 形态默认关闭（--no-developer-mode 可强制关闭）
+
+CarPlay 连线（第二步第一段：连上车机并完成 iAP2 握手，不发送媒体和导航信件）：
+  --car <ip:port|auto>  连车机：固定地址（AirPlay RTSP 端口，通常 7000），或
+                        auto = 每次连接前用 mDNS 发现可投屏的车机
+  --car-iface <iface>   auto 发现用的网络接口（默认 wlan0）
+  --car-pairing <file>  配对记录文件（本机身份 + 已配对车机）；不给 = 仅内存，
+                        进程重启后要重新配对
   -h, --help            本说明";
 
 /// 解析 `--link` 的值。
@@ -123,6 +141,8 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut link: Option<String> = None;
     let mut local_port = DEFAULT_LOCAL_PORT;
     let mut bringup = true;
+    let mut car: Option<String> = None;
+    let mut car_iface: Option<String> = None;
     let mut rest = args.iter().cloned();
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| -> Result<String, String> {
@@ -149,6 +169,9 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
             "--verbose" => cfg.verbose = true,
             "--developer-mode" => cfg.developer_identity = Some(true),
             "--no-developer-mode" => cfg.developer_identity = Some(false),
+            "--car" => car = Some(value("--car")?),
+            "--car-iface" => car_iface = Some(value("--car-iface")?),
+            "--car-pairing" => cfg.car_pairing = Some(PathBuf::from(value("--car-pairing")?)),
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("未知参数 {other:?}\n\n{USAGE}")),
         }
@@ -157,6 +180,19 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     if cfg.developer_identity.is_none() {
         cfg.developer_identity = Some(matches!(cfg.link, LinkStrategy::Adb { .. }));
     }
+    cfg.car = match (car.as_deref(), car_iface) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--car-iface 只与 --car auto 搭配".into()),
+        (Some("auto"), iface) => Some(CarTarget::Discover {
+            iface: iface.unwrap_or_else(|| DEFAULT_CAR_IFACE.into()),
+        }),
+        (Some(address), None) => Some(CarTarget::Address(
+            address
+                .parse()
+                .map_err(|_| format!("--car 需要 ip:port 或 auto，收到 {address:?}"))?,
+        )),
+        (Some(_), Some(_)) => return Err("--car-iface 只与 --car auto 搭配".into()),
+    };
     Ok(cfg)
 }
 
@@ -226,6 +262,26 @@ mod tests {
         // --help 以用法文本作为错误返回
         let err = parse_args(&args(&["--help"])).unwrap_err();
         assert!(err.starts_with("aacourier ——"));
+    }
+
+    /// CarPlay 连线参数：固定地址 / 自动发现（接口可指定）、配对记录文件。
+    #[test]
+    fn car_flags() {
+        assert_eq!(parse_args(&args(&[])).unwrap().car, None, "默认不连车机");
+        let fixed = parse_args(&args(&["--car", "192.168.0.10:7000", "--car-pairing", "/var/lib/aac/pairing"])).unwrap();
+        assert_eq!(fixed.car, Some(CarTarget::Address("192.168.0.10:7000".parse().unwrap())));
+        assert_eq!(fixed.car_pairing.as_deref(), Some(std::path::Path::new("/var/lib/aac/pairing")));
+        assert_eq!(parse_args(&args(&["--car", "auto"])).unwrap().car, Some(CarTarget::Discover { iface: "wlan0".into() }));
+        let ifaced = parse_args(&args(&["--car", "auto", "--car-iface", "eth0"])).unwrap().car;
+        assert_eq!(ifaced, Some(CarTarget::Discover { iface: "eth0".into() }));
+    }
+
+    #[test]
+    fn rejects_bad_car_flags() {
+        assert!(parse_args(&args(&["--car"])).is_err(), "缺参数");
+        assert!(parse_args(&args(&["--car", "bogus"])).is_err(), "地址不合法");
+        assert!(parse_args(&args(&["--car-iface", "eth0"])).is_err(), "接口须搭配 --car auto");
+        assert!(parse_args(&args(&["--car", "10.0.0.1:7000", "--car-iface", "eth0"])).is_err(), "固定地址不接受接口");
     }
 
     /// 开发者身份默认按建链方式自动：adb（开发验证）开，量产形态关；可被

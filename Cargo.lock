@@ -7,7 +7,14 @@ name = "aacourier"
 version = "0.1.0"
 dependencies = [
  "aahost",
+ "airplay",
+ "catplay_carplay",
+ "catplay_hap",
+ "catplay_util",
  "rgi",
+ "ring",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

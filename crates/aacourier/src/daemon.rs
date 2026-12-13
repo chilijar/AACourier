@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use aahost::link::{LinkError, LinkStats, LinkSupervisor};
 use aahost::session::SessionEnd;
 
+use crate::carlink::{CarLink, CarLinkConfig, CarLinkHandle};
 use crate::config::Config;
 use crate::sinks::Sinks;
 
@@ -23,6 +24,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_WAIT: Duration = Duration::from_secs(2);
 /// 单次 `run` 的上限（"一直运行"用足够大的值，避免 Instant 加法溢出）。
 const FOREVER: Duration = Duration::from_secs(3600 * 24 * 365);
+/// 车机会话的单次连接时限（含可能的首次配对）。
+const CAR_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// mDNS 发现车机的扫描窗口。
+const CAR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// 车机断线后的重连退避：起点与上限（逐次倍增）。
+const CAR_RETRY_MIN: Duration = Duration::from_secs(2);
+const CAR_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// 链路状态（心跳线程读取）。
 #[derive(Debug, Default)]
@@ -44,6 +52,8 @@ pub struct RunSummary {
     pub recycles: usize,
     /// 最后一个会话的结束原因。
     pub last_end: Option<SessionEnd>,
+    /// 建立成功的车机会话（CarPlay / AirPlay）数；未启用 CarPlay 连线时为 0。
+    pub car_sessions: u32,
 }
 
 impl From<&LinkStats> for RunSummary {
@@ -56,13 +66,27 @@ impl From<&LinkStats> for RunSummary {
 pub fn run(cfg: Config) -> RunSummary {
     let stats = Sinks::new();
     let state = Arc::new(LinkState::default());
+    // CarPlay 连线（--car）：独立线程，与下面的 AA 建链互不影响。这一段
+    // 只连车机并完成 iAP2 握手；四路出口接到这条会话上是第二步的后续工作。
+    let mut car = cfg.car.as_ref().map(|target| {
+        eprintln!("[aacourier] CarPlay 连线启动：{}（只连接并握手，不发送媒体）", target.describe());
+        CarLink::spawn(CarLinkConfig {
+            target: target.clone(),
+            pairing_file: cfg.car_pairing.clone(),
+            connect_timeout: CAR_CONNECT_TIMEOUT,
+            discover_timeout: CAR_DISCOVER_TIMEOUT,
+            retry_min: CAR_RETRY_MIN,
+            retry_max: CAR_RETRY_MAX,
+        })
+    });
+    let car_handle: Option<CarLinkHandle> = car.as_ref().map(CarLink::handle);
     {
         let heartbeat_cfg = cfg.clone();
         let stats = Arc::clone(&stats.stats);
         let state = Arc::clone(&state);
         std::thread::Builder::new()
             .name("heartbeat".into())
-            .spawn(move || heartbeat(&heartbeat_cfg, &state, &stats))
+            .spawn(move || heartbeat(&heartbeat_cfg, &state, &stats, &car_handle))
             .expect("spawn heartbeat");
     }
 
@@ -150,17 +174,31 @@ pub fn run(cfg: Config) -> RunSummary {
     summary.ran = start.elapsed();
     summary.attempts = sup.stats.attempts;
     summary.recycles = sup.stats.recycles;
+    if let Some(link) = car.as_mut() {
+        summary.car_sessions = link.sessions();
+        link.stop();
+    }
     summary
 }
 
 /// 心跳：按配置间隔打印一行链路与接收状态。
-fn heartbeat(cfg: &Config, state: &LinkState, stats: &crate::sinks::Stats) {
+fn heartbeat(
+    cfg: &Config,
+    state: &LinkState,
+    stats: &crate::sinks::Stats,
+    car: &Option<CarLinkHandle>,
+) {
     loop {
         std::thread::sleep(cfg.heartbeat);
         let link = match *state.connected_since.lock().unwrap() {
             Some(since) => format!("已连接 {}s", since.elapsed().as_secs()),
             None => "待命（未连接）".to_string(),
         };
-        eprintln!("[aacourier] 心跳：{link}｜{}", stats.snapshot());
+        let mut line = format!("AA {link}｜{}", stats.snapshot());
+        if let Some(car) = car {
+            line.push_str("｜");
+            line.push_str(&car.snapshot());
+        }
+        eprintln!("[aacourier] 心跳：{line}");
     }
 }

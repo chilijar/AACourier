@@ -3,11 +3,20 @@ name = "aacourier"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "AACourier 守护进程（pi 板部署形态）：AA 无感建链 + 接收——常驻运行、断线重连，视频 / 音频 / 导航信件 / 反向输入四路出口；CarPlay 转发在第二步接入"
+description = "AACourier 守护进程（pi 板部署形态）：AA 无感建链 + 接收（视频 / 音频 / 导航信件 / 反向输入四路出口）+ CarPlay 连线（AirPlay 会话的建立、保持与重连）"
 
 [dependencies]
 aahost = { path = "../aahost" }
+airplay = { path = "../airplay" }
+catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
+catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 rgi = { path = "../rgi" }
+tokio = { version = "1.48", features = ["rt", "time"] }
+uuid = { version = "1", default-features = false, features = ["v4", "rng-rand"] }
+
+[dev-dependencies]
+catplay_util = { path = "../../vendor/catplay/core/catplay_util" }
+ring = { version = "0.17", default-features = false }
 
 [lib]
 name = "aacourier"
