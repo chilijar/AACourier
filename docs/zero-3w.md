@@ -6,9 +6,10 @@ CarPlay 转发；手机侧热点、车机侧 Wi-Fi 和手机的蓝牙引导由�
 
 ## 1 GB Zero 3W + RTL8812BU
 
-这套组合可作为无桌面转接盒的首选台架配置。AACourier 转发 H.264、不转码；开发机
-上的主屏导航加音乐转发实测约 15 MB 常驻内存。1 GB 没有明显的内存瓶颈；双屏高
-码率下的板上 CPU、网络和温度仍需实测。
+这套组合可作为无桌面转接盒的首选台架配置。AACourier 直接转发 H.264；开发机
+的高码率双屏回环压测在约 63 Mbit/s 下所有视频帧均到达，守护进程峰值内存约
+18 MiB（见 [压测记录](wireless-protocol.md#821-高码率双屏转发压测2026-12-13)）。
+板上 CPU、无线吞吐和温度仍需实测。
 
 - 优先使用 [Armbian Debian Minimal（current，6.18 系列）](https://armbian.com/boards/radxa-zero3)。
   RTL8812BU 走主线 `rtw88_8822bu`，需要 `rtw88/rtw8822b_fw.bin`（Debian 的
