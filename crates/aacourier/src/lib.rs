@@ -29,6 +29,7 @@
 //! ```
 
 pub mod carlink;
+pub mod cluster;
 pub mod config;
 pub mod forward;
 pub mod daemon;

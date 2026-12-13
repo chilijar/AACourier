@@ -30,7 +30,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::cluster::ClusterPlan;
 use crate::forward::ForwardHub;
+use aahost::session::ClusterResolution;
 use airplay::client::{self, Session, SessionSummary};
 use catplay_carplay::carplay_tx::AirPlayTransmitter;
 use catplay_carplay::msg::ControllerFeature;
@@ -43,6 +45,8 @@ const STOP_POLL: Duration = Duration::from_millis(200);
 const TUNNEL_FOREVER: Duration = Duration::from_secs(3600 * 24 * 365);
 /// 退避倍增的封顶指数（再往上直接取上限）。
 const BACKOFF_STEPS: u32 = 6;
+/// 等手机会话按车机的仪表屏重建的最长时间；超时就先转发主屏。
+const PHONE_REBUILD_WAIT: Duration = Duration::from_secs(5);
 
 /// 车机定位方式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,9 +72,13 @@ pub struct CarLinkConfig {
     /// 重连退避的起点与上限（逐次倍增）。
     pub retry_min: Duration,
     pub retry_max: Duration,
-    /// 给出即在车机会话上转发 AA 侧的四路数据（画面 / 声音 / 信件 / 反向输入）；
+    /// 给出即在车机会话上转发 AA 侧的数据（画面 / 仪表画面 / 声音 / 信件 / 反向输入）；
     /// `None` = 只握手，不发送任何内容。
     pub forward: Option<Arc<ForwardHub>>,
+    /// 仪表屏声明的协调：车机会话建立后，把车机的仪表屏告诉手机会话那一侧，
+    /// 手机会话的声明与之不符时请它重建，重建好再转发（见 [`crate::cluster`]）。
+    /// `None` = 不协调。
+    pub cluster: Option<Arc<ClusterPlan>>,
 }
 
 impl CarTarget {
@@ -226,7 +234,7 @@ fn run(
                         "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
                         summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
                     );
-                    hold(&session, &stop, &status, cfg.forward.as_ref()).await
+                    hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref()).await
                 }
                 Err(error) => {
                     eprintln!("[aacourier] 车机连接未成：{}", clip(&error));
@@ -276,11 +284,45 @@ async fn hold(
     stop: &AtomicBool,
     status: &Arc<Mutex<CarStatus>>,
     forward: Option<&Arc<ForwardHub>>,
+    cluster: Option<&Arc<ClusterPlan>>,
 ) -> HoldEnd {
-    match forward {
-        Some(hub) => hold_forward(session, stop, status, hub).await,
-        None => hold_idle(session, stop, status).await,
+    let Some(hub) = forward else {
+        return hold_idle(session, stop, status).await;
+    };
+    // 先让手机会话按这台车机的仪表屏来声明，再开始转发——需要重建的话，这时车机
+    // 屏幕上还没有我们的画面
+    let alt = car_cluster(session);
+    if let Some(plan) = cluster {
+        align_phone_session(plan, hub, stop, alt.as_ref().map(|(_, resolution)| *resolution)).await;
     }
+    hold_forward(session, stop, status, hub, alt).await
+}
+
+/// 把车机的仪表屏记进 [`ClusterPlan`]；手机的当前会话与之不符时请它重建，并等它
+/// 重建完成（最多 [`PHONE_REBUILD_WAIT`]，或直到收到停止请求）。
+async fn align_phone_session(
+    plan: &ClusterPlan,
+    hub: &ForwardHub,
+    stop: &AtomicBool,
+    car: Option<ClusterResolution>,
+) {
+    if !plan.set_car(car) {
+        return;
+    }
+    eprintln!("[aacourier] 车机的仪表屏与手机会话的声明不一致：请手机会话重建后再转发");
+    if !hub.request_reconfigure() {
+        eprintln!("[aacourier] 没有手机会话可请求，直接转发");
+        return;
+    }
+    let start = Instant::now();
+    while !plan.is_matched() {
+        if stopped(stop) || start.elapsed() >= PHONE_REBUILD_WAIT {
+            eprintln!("[aacourier] 没等到手机会话重建完成，先转发");
+            return;
+        }
+        tokio::time::sleep(STOP_POLL).await;
+    }
+    eprintln!("[aacourier] 手机会话已按车机的仪表屏重建（{}ms）", start.elapsed().as_millis());
 }
 
 /// 在线保持（只握手）：直到会话关闭或收到停止请求。
@@ -311,12 +353,14 @@ async fn hold_forward(
     stop: &AtomicBool,
     _status: &Arc<Mutex<CarStatus>>,
     hub: &Arc<ForwardHub>,
+    // 车机的仪表显示屏（uuid + 分辨率）：有就把仪表画面转发过去，没有则丢弃
+    alt: Option<(String, ClusterResolution)>,
 ) -> HoldEnd {
     let mut restarts: u32 = 0;
-    // 车机的仪表显示屏：有就把仪表画面转发过去，没有则丢弃
-    let alt_display = alt_display(session);
-    if let Some(uuid) = &alt_display {
-        eprintln!("[aacourier] 车机有仪表显示屏（uuid {uuid}）：仪表画面转发到它");
+    let alt_display = alt.as_ref().map(|(uuid, _)| uuid.clone());
+    if let Some((uuid, resolution)) = &alt {
+        let (width, height) = resolution.size();
+        eprintln!("[aacourier] 车机有仪表显示屏（uuid {uuid}，{width}x{height}）：仪表画面转发到它");
     }
     loop {
         // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
@@ -363,14 +407,17 @@ async fn hold_forward(
         let alt_pump: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<airplay::video::VideoReport, airplay::video::VideoError>> + Send>,
         > = match alt_display.clone() {
-            Some(uuid) => Box::pin(airplay::tunnel::run_alt_screen(
+            Some(uuid) => {
+                let (width, height) = alt.as_ref().map(|(_, r)| r.size()).unwrap_or((800, 480));
+                Box::pin(airplay::tunnel::run_alt_screen(
                 session,
                 feed.cluster,
-                airplay::video::VideoRelayConfig::default(),
+                airplay::video::VideoRelayConfig { width, height, ..Default::default() },
                 Some(uuid),
                 Some(&request_cluster_keyframe),
                 TUNNEL_FOREVER,
-            )),
+            ))
+            }
             None => Box::pin(std::future::pending()),
         };
         tokio::pin!(alt_pump);
@@ -422,14 +469,17 @@ async fn hold_forward(
 }
 
 /// 车机的仪表显示屏：`/info` 里 uuid 不同于主屏的显示，且车机启用了 `altScreen`。
-/// 两者缺一都返回 `None`——这时仪表画面不转发。
-fn alt_display(session: &Session) -> Option<String> {
+/// 返回它的 uuid 和给它挑的分辨率（[`ClusterResolution::for_display`]）。两者缺一
+/// 都返回 `None`——这时不向手机声明仪表屏，仪表画面也不转发。
+fn car_cluster(session: &Session) -> Option<(String, ClusterResolution)> {
     let info = session.info_cached();
     let main = info.displays.first()?;
     if !session.enabled_features().contains(&ControllerFeature::AltScreen) {
         return None;
     }
-    info.displays.iter().find(|display| display.uuid != main.uuid).map(|display| display.uuid.clone())
+    let display = info.displays.iter().find(|display| display.uuid != main.uuid)?;
+    let resolution = ClusterResolution::for_display(display.width_pixels, display.height_pixels);
+    Some((display.uuid.clone(), resolution))
 }
 
 /// 一次关键帧请求是否该请手机在仪表那一路补发：车机在 `forceKeyFrame` 里指明的
@@ -665,6 +715,7 @@ mod tests {
             retry_min: Duration::from_secs(1),
             retry_max: Duration::from_secs(20),
             forward: None,
+            cluster: None,
         }
     }
 

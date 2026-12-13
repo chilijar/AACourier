@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use openssl::bn::BigNum;
+use prost::Message as _;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
 use openssl::ssl::{
@@ -505,6 +506,9 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
     let mut opened = 0usize;
     let mut started = false;
     let mut close_requested = false;
+    // 服务发现里列出的通道数，以及其中是否有仪表显示屏（服务 10）
+    let mut expected_opened = 9usize;
+    let mut cluster_opened = false;
     let mut focus_native = false;
     'session: loop {
         if inner.stop.load(Ordering::Relaxed) {
@@ -560,9 +564,16 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
         };
         match (channel, msg_type) {
             (0, SDR_RESPONSE) => {
+                // 服务发现里列出的通道依次开（请求到达在目标通道上，带 CONTROL 位）。
+                // 真机如此：宿主声明了仪表显示屏时，服务 10、11 也会被打开
+                let ids: Vec<u8> =
+                    aahost::proto::ServiceDiscoveryResponse::decode(body.as_slice())
+                        .map(|sdr| sdr.channels.iter().filter_map(|c| u8::try_from(c.id).ok()).collect())
+                        .unwrap_or_else(|_| (1..=9).collect());
                 inner.obs.lock().unwrap().sdr_response = Some(body);
-                // 九个服务通道依次开（请求到达在目标通道上，带 CONTROL 位）
-                for sid in 1u8..=9 {
+                expected_opened = ids.len();
+                cluster_opened = ids.contains(&10);
+                for sid in ids {
                     if !send(&mut phone, sid, true, CHANNEL_OPEN_REQUEST, &channel_open_request(sid)) {
                         break 'session;
                     }
@@ -571,7 +582,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
             (_, CHANNEL_OPEN_RESPONSE) => {
                 inner.obs.lock().unwrap().channels_opened.push(channel);
                 opened += 1;
-                if opened == 9 {
+                if opened == expected_opened {
                     // 视频 / 媒体 / 导航三个 sink 的 Setup + 一个传感器请求
                     let requests: [(u8, u16, &[u8]); 4] = [
                         (2, AV_SETUP_REQUEST, &[0x08, 0x05]), // MEDIA_CODEC_VIDEO_H264_BP
@@ -583,6 +594,9 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                         if !send(&mut phone, ch, false, mt, body) {
                             break 'session;
                         }
+                    }
+                    if cluster_opened && !send(&mut phone, 10, false, AV_SETUP_REQUEST, &[0x08, 0x05]) {
+                        break 'session;
                     }
                 }
             }

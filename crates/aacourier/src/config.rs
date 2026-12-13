@@ -102,7 +102,8 @@ pub const USAGE: &str = "aacourier —— AA 无感建链 + 接收（常驻守�
   --port <n>            adb 形态的本地转发端口（默认 5278）
   --no-bringup          adb 形态只做端口转发，不拉起 / 不回收 AA 进程
   --video-dump <file>   视频落盘（Annex-B，每次会话覆盖）
-  --cluster-display     向手机声明仪表显示屏（导航 App 可为它单独推一路画面）
+  --cluster-display     手动向手机声明仪表显示屏。默认跟随车机：连上的车机有仪表屏
+                        才声明；没有车机时（只接收、落盘）想收仪表画面就加这个
   --cluster-dump <file> 仪表显示屏视频落盘（Annex-B，每次会话覆盖）
   --audio-dump <prefix> 音频落盘（<prefix>-media.pcm / -guidance.pcm）
   --letters-dump <file> 导航信件日志（追加）
@@ -122,8 +123,8 @@ CarPlay 连线（第二步第一段：连上车机并完成 iAP2 握手，不发
   --car-pairing <file>  配对记录文件（本机身份 + 已配对车机）；不给 = 仅内存，
                         进程重启后要重新配对
   --car-forward         经车机会话转发收到的画面、声音、导航信件，并把车机
-                        按键回传手机（须与 --car 同用；加了 --cluster-display
-                        且车机有仪表显示屏时，仪表画面一并转发）
+                        按键回传手机（须与 --car 同用；车机有仪表显示屏时，
+                        仪表画面一并转发，手机会话按需重建一次）
   -h, --help            本说明";
 
 /// 解析 `--link` 的值。

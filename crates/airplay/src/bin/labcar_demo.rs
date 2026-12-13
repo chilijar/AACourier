@@ -40,8 +40,19 @@ async fn main() {
             .unwrap_or_else(|e| panic!("labcar: homekit 存储 {p} 打不开: {e}")),
         Err(_) => catplay_hap::HomekitStorageFile::memory(),
     };
-    // LABCAR_ALT：声明一块第二路屏幕（仪表显示屏）——验证仪表画面转发用
-    let alt_display = std::env::var("LABCAR_ALT").is_ok().then(airplay::labcar::LabAltDisplay::default);
+    // LABCAR_ALT：声明一块第二路屏幕（仪表显示屏）——验证仪表画面转发用。
+    // 值为 "1" 时用默认的 800x480，也可以写成 "<宽>x<高>" 指定尺寸
+    let alt_display = match std::env::var("LABCAR_ALT").ok().as_deref() {
+        None => None,
+        Some("1") | Some("") => Some(airplay::labcar::LabAltDisplay::default()),
+        Some(size) => {
+            let (width, height) = size
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .unwrap_or_else(|| panic!("LABCAR_ALT 应为 1 或 <宽>x<高>，收到 {size:?}"));
+            Some(airplay::labcar::LabAltDisplay { width, height, ..Default::default() })
+        }
+    };
     let mut car = match &alt_display {
         Some(alt) => LabCar::spawn_full_with_alt(
             mode,

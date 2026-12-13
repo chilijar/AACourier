@@ -144,6 +144,12 @@ impl ForwardHub {
         self.request_keyframe(MAIN_VIDEO_CHANNEL)
     }
 
+    /// 请当前的 AA 会话结束并立即重建（向手机声明的仪表屏要变时用，见
+    /// [`crate::cluster`]）；返回请求是否送达。
+    pub fn request_reconfigure(&self) -> bool {
+        lock(&self.control).as_ref().is_some_and(|tx| tx.send(SessionControl::Reconfigure).is_ok())
+    }
+
     /// 请手机补发一个仪表显示屏的关键帧；返回是否有 AA 会话收下了请求。
     pub fn request_cluster_keyframe(&self) -> bool {
         self.request_keyframe(CLUSTER_VIDEO_CHANNEL)

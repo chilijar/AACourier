@@ -55,6 +55,7 @@ async fn aa_events_reach_the_lab_car() {
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
         forward: Some(std::sync::Arc::clone(&hub)),
+        cluster: None,
     });
 
     // 转发泵跑起来并完成 iAP2 握手后，车机才会订阅导航信件
@@ -172,6 +173,7 @@ async fn car_joining_a_running_phone_stream_gets_a_picture() {
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
         forward: Some(std::sync::Arc::clone(&hub)),
+        cluster: None,
     });
 
     // 转发泵拿到补发的编码配置后，发现自己在等关键帧 → 请手机补发
@@ -236,6 +238,7 @@ async fn car_with_a_cluster_display_receives_the_cluster_picture() {
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
         forward: Some(std::sync::Arc::clone(&hub)),
+        cluster: None,
     });
     let opened = wait_until(Duration::from_secs(30), || {
         let report = car.report();
@@ -292,6 +295,7 @@ async fn car_without_a_cluster_display_ignores_the_cluster_picture() {
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
         forward: Some(std::sync::Arc::clone(&hub)),
+        cluster: None,
     });
     let opened =
         wait_until(Duration::from_secs(30), || car.report().screen_opened == 1).await;
@@ -312,6 +316,89 @@ async fn car_without_a_cluster_display_ignores_the_cluster_picture() {
     let report = car.report();
     assert_eq!(report.alt_screen_opened, 0, "车机没有仪表屏，不应建立第二路屏幕流");
     assert_eq!(report.alt_screen.frames, 0);
+
+    link.stop();
+    car.shutdown().await;
+}
+
+/// 手机先连上（没声明仪表屏），车机后接入并报告有一块 1440x540 的仪表屏：车机连线
+/// 先请手机会话重建，重建完成之前不向车机转发；手机会话按车机的仪表屏
+/// （1440x540 → 1280x720）重建之后才开始转发，仪表画面按 1280x720 送去。
+#[tokio::test]
+async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
+    use aahost::session::{ClusterResolution, SessionControl};
+    use airplay::labcar::LabAltDisplay;
+    use aacourier::cluster::ClusterPlan;
+
+    let hub = std::sync::Arc::new(ForwardHub::default());
+    let plan = std::sync::Arc::new(ClusterPlan::new(false));
+    // 手机会话已经建立，没有声明仪表屏
+    assert!(plan.phone_session_started(None));
+    let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
+    hub.set_input(Some(input_tx));
+    let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
+    hub.set_control(Some(control_tx));
+
+    let mut car = LabCar::spawn_full_with_alt(
+        LabMode::Lenient,
+        HomekitStorageFile::memory(),
+        Default::default(),
+        CarTunnelMode::Live,
+        LabAltDisplay { uuid: "labcar-cluster".into(), width: 1440, height: 540 },
+    )
+    .expect("labcar");
+    let mut link = CarLink::spawn(CarLinkConfig {
+        target: CarTarget::Address(car.addr()),
+        pairing_file: None,
+        connect_timeout: Duration::from_secs(30),
+        discover_timeout: Duration::from_secs(5),
+        retry_min: Duration::from_millis(300),
+        retry_max: Duration::from_secs(2),
+        forward: Some(std::sync::Arc::clone(&hub)),
+        cluster: Some(std::sync::Arc::clone(&plan)),
+    });
+
+    // 车机会话建立后：请手机会话重建
+    let asked = wait_until(Duration::from_secs(10), || {
+        let mut asked = false;
+        while let Ok(cmd) = control_rx.try_recv() {
+            asked |= cmd == SessionControl::Reconfigure;
+        }
+        asked
+    })
+    .await;
+    assert!(asked, "车机有仪表屏而手机会话没声明：应请手机会话重建");
+
+    // 重建完成之前不向车机转发
+    std::thread::sleep(Duration::from_millis(400));
+    let report = car.report();
+    assert_eq!(report.screen_opened, 0, "手机会话重建完成之前不建屏幕流");
+    assert_eq!(report.alt_screen_opened, 0);
+
+    // 手机会话按车机的仪表屏重建：1440x540 的仪表屏用 1280x720 这一档
+    plan.phone_session_ended();
+    assert!(plan.phone_session_started(Some(ClusterResolution::W1280H720)));
+    let opened = wait_until(Duration::from_secs(10), || {
+        let report = car.report();
+        report.screen_opened == 1 && report.alt_screen_opened == 1
+    })
+    .await;
+    assert!(opened, "手机会话重建后应开始转发：{:?}", car.report());
+
+    let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
+    for (mid, body) in &video_msgs {
+        if let Some(ev) = video_event(2, *mid, body) {
+            assert!(hub.send_video(ev.clone()));
+            assert!(hub.send_cluster(ev.clone()));
+        }
+    }
+    let drawn = wait_until(Duration::from_secs(10), || {
+        let report = car.report();
+        report.screen.frames > 0 && report.alt_screen.frames > 0
+    })
+    .await;
+    assert!(drawn, "两路屏幕流都应收到画面：{:?}", car.report());
+    assert_eq!(car.report().alt_screen.config_wh, Some((1280, 720)), "仪表画面按挑中的分辨率送去");
 
     link.stop();
     car.shutdown().await;

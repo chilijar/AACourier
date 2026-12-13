@@ -48,6 +48,61 @@ pub const CLUSTER_VIDEO_CHANNEL: ChannelId = 10;
 /// 仪表显示屏的输入通道：SDR 服务 11（方向键 + 副触屏）。
 pub const CLUSTER_INPUT_CHANNEL: ChannelId = 11;
 
+/// 仪表显示屏的分辨率。AA 的服务发现只能从这个固定集合里选（aasdk
+/// `VideoCodecResolutionType`），手机按选中的分辨率给仪表屏出图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClusterResolution {
+    W800H480,
+    W1280H720,
+    W1920H1080,
+    W2560H1440,
+    W3840X2160,
+}
+
+impl ClusterResolution {
+    /// 全部可选的分辨率，从小到大。
+    pub const ALL: [ClusterResolution; 5] = [
+        ClusterResolution::W800H480,
+        ClusterResolution::W1280H720,
+        ClusterResolution::W1920H1080,
+        ClusterResolution::W2560H1440,
+        ClusterResolution::W3840X2160,
+    ];
+
+    /// 默认分辨率（没有车机信息可依据时用）。
+    pub const DEFAULT: ClusterResolution = ClusterResolution::W800H480;
+
+    /// 像素尺寸。
+    pub const fn size(self) -> (u32, u32) {
+        match self {
+            ClusterResolution::W800H480 => (800, 480),
+            ClusterResolution::W1280H720 => (1280, 720),
+            ClusterResolution::W1920H1080 => (1920, 1080),
+            ClusterResolution::W2560H1440 => (2560, 1440),
+            ClusterResolution::W3840X2160 => (3840, 2160),
+        }
+    }
+
+    /// 服务发现里的取值（`VideoCodecResolutionType`）。
+    pub const fn codec_resolution(self) -> i32 {
+        1 + self as i32
+    }
+
+    /// 给车机的仪表屏挑一个分辨率：取面积不小于它约三分之二的最小一档——AA 的分辨率
+    /// 是固定几档，车机仪表屏的尺寸对不上时，宁可让车机把画面略放大，也不让手机
+    /// 为一点余量多编码。超过最大一档时用最大一档。
+    pub fn for_display(width: u32, height: u32) -> ClusterResolution {
+        let area = u64::from(width) * u64::from(height);
+        for candidate in Self::ALL {
+            let (w, h) = candidate.size();
+            if u64::from(w) * u64::from(h) * 3 >= area * 2 {
+                return candidate;
+            }
+        }
+        ClusterResolution::W3840X2160
+    }
+}
+
 /// 运行期间可从其他线程下发的会话控制指令（经 [`AaHostSession::set_control_rx`]
 /// 注入，[`AaHostSession::run`] 逐条执行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +112,17 @@ pub enum SessionControl {
     /// 车机晚于手机接入时用：手机的编码配置与关键帧只在画面流开始时发一次，
     /// 中途接入的车机拿不到。
     VideoKeyframe { channel: ChannelId },
+    /// 结束当前会话并立即重建。向手机声明的仪表屏要变时用——声明只能在建链时
+    /// 做（见 [`ClusterResolution`]）。
+    Reconfigure,
+}
+
+/// 会话控制指令的执行结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlOutcome {
+    Continue,
+    /// 当前会话到此为止，调用方应立即重建（见 [`SessionControl::Reconfigure`]）。
+    Reconfigure,
 }
 
 /// AV 通道消息 ID（0x8000 族，aasdk MediaMessageId）。
@@ -205,6 +271,9 @@ pub enum SessionEnd {
     PeerClosed,
     /// 看门狗：[`AaHostSession::set_stall_timeout`] 窗口内没有任何入站帧。
     Stalled,
+    /// 本端主动结束，为的是按新的声明立即重建（[`SessionControl::Reconfigure`]）。
+    /// 与 [`SessionEnd::Deadline`] 一样属于计划内收尾：对端没有问题，无须等待、无须回收。
+    Reconfigure,
     /// 协议或 IO 错误（细节在 `SessionReport::errors`）。
     Failed,
 }
@@ -490,7 +559,7 @@ pub struct AaHostSession {
     video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
     /// 是否向手机声明仪表显示屏（SDR 追加服务 10 / 11）。须在连接前设置——
     /// 改变服务集对手机而言是另一台车机。
-    cluster_display: bool,
+    cluster: Option<ClusterResolution>,
     /// 仪表显示屏的视频事件出口（与 `video_sink` 同一事件类型，画面来自
     /// [`CLUSTER_VIDEO_CHANNEL`]）。
     cluster_video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
@@ -715,7 +784,7 @@ impl AaHostSession {
             nav_flush_letter: None,
             letter_sink: None,
             video_sink: None,
-            cluster_display: false,
+            cluster: None,
             cluster_video_sink: None,
             input_rx: None,
             control_rx: None,
@@ -760,7 +829,13 @@ impl AaHostSession {
     /// 800x480@30，`display_type = CLUSTER`）与它的输入源（[`CLUSTER_INPUT_CHANNEL`]：
     /// 方向键 + 副触屏）。支持仪表板屏的导航 App 会为这块屏单独建会话并推画面。
     pub fn set_cluster_display(&mut self, enabled: bool) {
-        self.cluster_display = enabled;
+        self.set_cluster_spec(enabled.then_some(ClusterResolution::DEFAULT));
+    }
+
+    /// 向手机声明一块给定分辨率的仪表显示屏（`None` = 不声明）。默认不声明。
+    /// 须在连接前设置；分辨率见 [`ClusterResolution`]。
+    pub fn set_cluster_spec(&mut self, resolution: Option<ClusterResolution>) {
+        self.cluster = resolution;
     }
 
     /// 注入仪表显示屏的视频事件出口（编码配置 / 帧，形态与主屏相同）。
@@ -809,7 +884,7 @@ impl AaHostSession {
     }
 
     /// 执行一条会话控制指令。
-    fn handle_control(&mut self, cmd: SessionControl) -> Result<(), SessionError> {
+    fn handle_control(&mut self, cmd: SessionControl) -> Result<ControlOutcome, SessionError> {
         match cmd {
             SessionControl::VideoKeyframe { channel } => {
                 self.request_video_keyframe(channel)?;
@@ -817,8 +892,9 @@ impl AaHostSession {
                     eprintln!("[aahost] 已请手机在 ch{channel} 补发关键帧（画面焦点 NATIVE → PROJECTED）");
                 }
             }
+            SessionControl::Reconfigure => return Ok(ControlOutcome::Reconfigure),
         }
-        Ok(())
+        Ok(ControlOutcome::Continue)
     }
 
     /// 注入音频事件出口（Phase 2：ch4/ch5 PCM 经此送 AirPlay 音频流转发方）。
@@ -922,7 +998,7 @@ impl AaHostSession {
         let mut tap_content = String::new();
         self.ssl.get_ref().stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
         let mut end = SessionEnd::Deadline;
-        loop {
+        'run: loop {
             if Instant::now() > deadline {
                 break;
             }
@@ -977,12 +1053,19 @@ impl AaHostSession {
             // ⓪'' 会话控制（车机接入时请手机补发关键帧等）
             if self.control_rx.is_some() {
                 let rx = self.control_rx.take().expect("control_rx is_some");
+                let mut reconfigure = false;
                 while let Ok(cmd) = rx.try_recv() {
-                    if let Err(e) = self.handle_control(cmd) {
-                        self.push_error(format!("CONTROL: {e}"));
+                    match self.handle_control(cmd) {
+                        Err(e) => self.push_error(format!("CONTROL: {e}")),
+                        Ok(ControlOutcome::Reconfigure) => reconfigure = true,
+                        Ok(ControlOutcome::Continue) => {}
                     }
                 }
                 self.control_rx = Some(rx);
+                if reconfigure {
+                    end = SessionEnd::Reconfigure;
+                    break 'run;
+                }
             }
             // ⓪''' 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
             //     停发会让 AA 回落保守态（launcher 不渲染）
@@ -1541,7 +1624,7 @@ impl AaHostSession {
     /// - PingConfiguration{3000, 1000, 200, 5}
     fn build_our_sdr(
         developer_identity: bool,
-        cluster_display: bool,
+        cluster: Option<ClusterResolution>,
     ) -> proto::ServiceDiscoveryResponse {
         use proto::aap_protobuf::service::control::message::{
             ConnectionConfiguration, HeadUnitInfo, PingConfiguration,
@@ -1675,15 +1758,18 @@ impl AaHostSession {
             Service { id: 8, vendor_extension_service: Some(vendor), ..Default::default() },
             Service { id: 9, media_source_service: Some(mic), ..Default::default() },
         ];
-        if cluster_display {
+        if let Some(resolution) = cluster {
             // ⑩/⑪ 仪表显示屏（可选）：display_id = 1、display_type = CLUSTER 的第二个
             // 视频 sink + 它的输入源（方向键 + 副触屏）。形态对齐 DHU 2.1 的
-            // 仪表板屏配置（800x480@30）与 aa-proxy-rs 的 display injection。
+            // 仪表板屏配置（800x480@30）与 aa-proxy-rs 的 display injection；
+            // 分辨率取调用方指定的那一档。
+            let (width, height) = resolution.size();
             channels.push(Service {
                 id: CLUSTER_VIDEO_CHANNEL as i32,
                 media_sink_service: Some(MediaSinkService {
                     available_type: Some(3), // H264_BP
                     video_configs: vec![proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
+                        codec_resolution: Some(resolution.codec_resolution()),
                         frame_rate: Some(2), // VIDEO_FPS_30
                         ..Self::main_video_config()
                     }],
@@ -1698,8 +1784,8 @@ impl AaHostSession {
                 input_source_service: Some(InputSourceService {
                     keycodes_supported: vec![19, 20, 21, 22, 23], // 方向键 + 确认
                     touchscreen: vec![TouchScreen {
-                        width: 800,
-                        height: 480,
+                        width: width as i32,
+                        height: height as i32,
                         r#type: Some(2),
                         is_secondary: Some(true),
                     }],
@@ -1757,7 +1843,7 @@ impl AaHostSession {
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
         } else {
-            let sdr = Self::build_our_sdr(self.developer_identity, self.cluster_display);
+            let sdr = Self::build_our_sdr(self.developer_identity, self.cluster);
             proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
@@ -1864,7 +1950,7 @@ mod sdr_tests {
     #[test]
     fn our_sdr_full_form_matches_dhu_service_set() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, false);
+        let ours = AaHostSession::build_our_sdr(false, None);
         let bytes = ours.encode_to_vec();
         // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
         assert!(
@@ -1924,13 +2010,37 @@ mod sdr_tests {
         assert_eq!(dhu_dec.make.as_deref(), Some("Google"));
     }
 
+    /// 仪表屏的分辨率可以指定：服务 10 的 `codec_resolution` 与输入源的副触屏尺寸随之变化。
+    #[test]
+    fn cluster_display_resolution_is_configurable() {
+        let ours = AaHostSession::build_our_sdr(false, Some(ClusterResolution::W1280H720));
+        let sink = ours.channels[9].media_sink_service.as_ref().expect("服务 10 是媒体 sink");
+        assert_eq!(sink.video_configs[0].codec_resolution, Some(2), "VIDEO_1280x720");
+        let input = ours.channels[10].input_source_service.as_ref().expect("服务 11 是输入源");
+        assert_eq!((input.touchscreen[0].width, input.touchscreen[0].height), (1280, 720));
+    }
+
+    /// 给车机的仪表屏挑分辨率：AA 只有固定几档，取面积不小于它约三分之二的最小一档。
+    #[test]
+    fn cluster_resolution_is_chosen_from_the_fixed_set() {
+        assert_eq!(ClusterResolution::for_display(800, 480), ClusterResolution::W800H480);
+        assert_eq!(ClusterResolution::for_display(1088, 480), ClusterResolution::W800H480, "面积不到最小一档的 1.5 倍");
+        assert_eq!(ClusterResolution::for_display(1440, 540), ClusterResolution::W1280H720);
+        assert_eq!(ClusterResolution::for_display(1920, 720), ClusterResolution::W1280H720);
+        assert_eq!(ClusterResolution::for_display(1920, 1080), ClusterResolution::W1920H1080);
+        assert_eq!(ClusterResolution::for_display(3840, 2160), ClusterResolution::W3840X2160);
+        assert_eq!(ClusterResolution::for_display(7680, 4320), ClusterResolution::W3840X2160, "超过最大一档");
+        assert_eq!(ClusterResolution::W800H480.codec_resolution(), 1);
+        assert_eq!(ClusterResolution::W3840X2160.codec_resolution(), 5);
+    }
+
     /// 仪表显示屏声明：在九服务之后追加服务 10（视频 sink：display_id=1、
     /// display_type=CLUSTER、800x480@30 H264）与 11（输入源：方向键 + 副触屏）；
     /// 原有九项不变。
     #[test]
     fn cluster_display_appends_video_and_input_services() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, true);
+        let ours = AaHostSession::build_our_sdr(false, Some(ClusterResolution::DEFAULT));
         let ids: Vec<i32> = ours.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let cluster = &ours.channels[9];
@@ -1955,8 +2065,8 @@ mod sdr_tests {
     /// AACourier 身份逐项一致。
     #[test]
     fn developer_identity_only_swaps_make_and_model() {
-        let ours = AaHostSession::build_our_sdr(false, false);
-        let dev = AaHostSession::build_our_sdr(true, false);
+        let ours = AaHostSession::build_our_sdr(false, None);
+        let dev = AaHostSession::build_our_sdr(true, None);
         assert_eq!(dev.make.as_deref(), Some(crate::DEVELOPER_MAKE));
         assert_eq!(dev.model.as_deref(), Some(crate::DEVELOPER_MODEL));
         assert_eq!(dev.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));

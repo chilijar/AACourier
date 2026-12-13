@@ -390,3 +390,54 @@ fn keyframe_request_restarts_the_phone_video_stream() {
         obs.focus_notifications
     );
 }
+
+/// 仪表屏的声明要变时（例如车机连上并报告有仪表屏）：控制入口的 `Reconfigure`
+/// 让会话立即结束，结束原因是 `Reconfigure`；supervisor 对它不等待、不回收；下一个
+/// 会话按新的声明建立——服务发现多出仪表屏的两项服务，手机把它们也打开。
+#[test]
+fn reconfigure_rebuilds_the_session_with_a_new_cluster_declaration() {
+    use aahost::proto::ServiceDiscoveryResponse;
+    use aahost::session::{ClusterResolution, SessionControl};
+
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    let (mut sup, _) = adb_supervisor(adb);
+
+    // 第一个会话：不声明仪表屏，九个通道
+    let mut session = sup.acquire(IO).expect("首连");
+    let _taps = tap(&mut session);
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    session.set_control_rx(control_rx);
+    let report = session.run(Duration::from_millis(1500));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert_eq!(phone.obs().channels_opened.len(), 9);
+
+    // 请它重建：会话随即结束，而不是等到运行时限
+    let start = std::time::Instant::now();
+    control_tx.send(SessionControl::Reconfigure).expect("会话在收");
+    let report = session.run(RUN);
+    assert_eq!(report.end, SessionEnd::Reconfigure);
+    assert!(start.elapsed() < Duration::from_secs(2), "应随即结束：{:?}", start.elapsed());
+    assert_eq!(sup.release(report.end), Duration::ZERO, "计划内的收尾：不等待");
+    drop(session);
+
+    // 第二个会话：按 1280x720 声明仪表屏
+    let mut session = sup.acquire(IO).expect("重建");
+    let _taps = tap(&mut session);
+    session.set_cluster_spec(Some(ClusterResolution::W1280H720));
+    let report = session.run(Duration::from_millis(1500));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let obs = phone.obs();
+    // 观测记录跨会话累计：第二个会话打开的是最后 11 个通道
+    let mut opened = obs.channels_opened[obs.channels_opened.len() - 11..].to_vec();
+    opened.sort_unstable();
+    assert_eq!(opened, (1..=11).collect::<Vec<u8>>(), "仪表屏的两个通道也被打开");
+    let sdr = ServiceDiscoveryResponse::decode(obs.sdr_response.as_deref().unwrap()).expect("SDR 可解码");
+    assert_eq!(sdr.channels.len(), 11);
+    let cluster = sdr.channels[9].media_sink_service.as_ref().expect("服务 10 是媒体 sink");
+    assert_eq!(cluster.video_configs[0].codec_resolution, Some(2), "VIDEO_1280x720");
+    assert_eq!(force_stops(&calls.lock().unwrap()), 0, "重建不需要回收对端");
+}

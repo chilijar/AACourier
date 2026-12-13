@@ -15,6 +15,7 @@ use aahost::link::{LinkError, LinkStats, LinkSupervisor};
 use aahost::session::SessionEnd;
 
 use crate::carlink::{CarLink, CarLinkConfig, CarLinkHandle};
+use crate::cluster::ClusterPlan;
 use crate::config::Config;
 use crate::forward::ForwardHub;
 use crate::sinks::Sinks;
@@ -70,6 +71,12 @@ pub fn run(cfg: Config) -> RunSummary {
     // AA 侧出口 → 车机会话的转发桥（未配 --car-forward 时桥上没有车机会话，
     // 事件只落盘与计数）
     let hub = Arc::new(ForwardHub::default());
+    // 仪表屏的声明跟着车机走（--cluster-display 手动指定时，没有车机信息也声明）
+    let plan = Arc::new(ClusterPlan::new(cfg.cluster_display));
+    eprintln!(
+        "[aacourier] 仪表屏声明：{}",
+        if cfg.cluster_display { "手动指定（没有车机信息时也声明）" } else { "跟随车机——车机有仪表屏才向手机声明" }
+    );
     // CarPlay 连线（--car）：独立线程，与下面的 AA 建链互不影响。这一段
     // 只连车机并完成 iAP2 握手；四路出口接到这条会话上是第二步的后续工作。
     let mut car = cfg.car.as_ref().map(|target| {
@@ -82,6 +89,7 @@ pub fn run(cfg: Config) -> RunSummary {
             retry_min: CAR_RETRY_MIN,
             retry_max: CAR_RETRY_MAX,
             forward: cfg.car_forward.then(|| Arc::clone(&hub)),
+            cluster: Some(Arc::clone(&plan)),
         })
     });
     if cfg.car_forward {
@@ -143,7 +151,16 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         session.set_verbose(cfg.verbose);
         session.set_developer_identity(cfg.developer_identity.unwrap_or(false));
-        session.set_cluster_display(cfg.cluster_display);
+        // 仪表屏声明：按车机报告的来。建链期间车机的信息变了的话，这个会话不用
+        let declared = plan.wanted();
+        session.set_cluster_spec(declared);
+        if !plan.phone_session_started(declared) {
+            eprintln!("[aacourier] 手机建链期间车机的仪表屏信息变了：这个会话不用，立即重建");
+            drop(session);
+            plan.phone_session_ended();
+            std::thread::sleep(RETRY_WAIT);
+            continue;
+        }
         session.set_ping_interval(Some(cfg.ping_interval));
         session.set_stall_timeout(Some(cfg.stall_timeout));
         {
@@ -161,8 +178,12 @@ pub fn run(cfg: Config) -> RunSummary {
         let nth = sup.stats.sessions;
         eprintln!(
             "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
-            9 + if cfg.cluster_display { 2 } else { 0 }
+            9 + if declared.is_some() { 2 } else { 0 }
         );
+        if let Some(resolution) = declared {
+            let (width, height) = resolution.size();
+            eprintln!("[aacourier] 向手机声明了仪表显示屏（{width}x{height}）");
+        }
 
         let budget = match cfg.run_for {
             Some(d) => d.saturating_sub(start.elapsed()),
@@ -170,6 +191,10 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         let report = session.run(budget);
         drop(session);
+        plan.phone_session_ended();
+        if report.end == SessionEnd::Reconfigure {
+            eprintln!("[aacourier] 手机会话为按车机的仪表屏重新声明而结束，随即重建");
+        }
         *input_tx.lock().unwrap() = None;
         *control_tx.lock().unwrap() = None;
         *state.connected_since.lock().unwrap() = None;

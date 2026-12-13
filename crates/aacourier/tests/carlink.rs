@@ -30,6 +30,7 @@ fn config(addr: SocketAddr) -> CarLinkConfig {
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
         forward: None,
+        cluster: None,
     }
 }
 

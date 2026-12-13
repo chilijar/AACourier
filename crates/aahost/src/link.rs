@@ -382,7 +382,8 @@ impl<A: Adb> LinkSupervisor<A> {
     /// 会话结束后的处置：决定下次建链前是否回收对端，并返回建议的等待时长
     /// （`Duration::ZERO` = 计划内收尾，无须等待）。
     pub fn release(&mut self, end: SessionEnd) -> Duration {
-        if end == SessionEnd::Deadline {
+        // 计划内的收尾（到时限 / 本端为换声明而重建）：对端没有问题，不等待、不回收
+        if matches!(end, SessionEnd::Deadline | SessionEnd::Reconfigure) {
             return Duration::ZERO;
         }
         let wait = self.backoff.next();
