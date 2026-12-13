@@ -174,6 +174,11 @@ pub struct MediaReport {
 const CMD_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// 源尽后的终末冲刷窗口（ACK 往返 + 链路流控窗口推进 + 余帧发完）。
 const DRAIN_TAIL_GRACE: Duration = Duration::from_millis(300);
+/// 两次"请手机补发关键帧"之间的最小间隔。手机收到请求后约 0.1–0.2s 内重启画面流
+/// （模拟器实测），2s 足够等到它的关键帧。
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
+/// 泵一直等不到关键帧时最多请求几次；超过后不再打断手机的画面流。
+const KEYFRAME_REQUEST_TRIES: u32 = 3;
 
 /// 手机侧 iAP2 会话逻辑（骑在 catplay link 引擎上）。
 ///
@@ -789,8 +794,23 @@ pub async fn run_live(
     letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
     timeout: Duration,
 ) -> Result<TunnelReport, TunnelError> {
-    let report = run_full(transmitter, letters, None, None, None, timeout).await?;
+    let report = run_full(transmitter, letters, None, None, None, timeout, None).await?;
     Ok(report.tunnel)
+}
+
+/// 请手机补发关键帧：经入口发出请求并开始冷却（入口不存在或请求未送达时同样
+/// 冷却——不在同一次等待里反复尝试）。
+fn ask_keyframe(
+    request: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    mut pump: Option<&mut crate::video::VideoPump>,
+    keyframe_next: &mut Option<Instant>,
+) {
+    let Some(request) = request else { return };
+    request();
+    *keyframe_next = Some(Instant::now() + KEYFRAME_REQUEST_INTERVAL);
+    if let Some(pump) = pump.as_deref_mut() {
+        pump.note_keyframe_request();
+    }
 }
 
 /// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
@@ -821,6 +841,9 @@ pub async fn run_full(
     // 音频事件源（Phase 2：ch4 媒体/ch5 导航 PCM → 双音频流）
     audio: Option<tokio::sync::mpsc::Receiver<aahost::audio_pipeline::AudioEvent>>,
     timeout: Duration,
+    // 请手机补发关键帧的入口（返回请求是否送达）；`None` = 没有这个入口（回放、
+    // 独立形态）。车机晚于手机接入时转发泵靠它拿到第一个关键帧，见函数内"关键帧补发"
+    keyframe_request: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<MediaReport, TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
     let phone_session = PhoneCsmSession::new(report.clone());
@@ -866,6 +889,16 @@ pub async fn run_full(
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
 
+    // 关键帧补发：泵已就绪、拿到了编码配置，却还没有关键帧可送。手机先于车机
+    // 建链时必然如此——手机的编码配置与关键帧只在画面流开始时发一次（模拟器
+    // 实测 200s 的会话里主屏只有 1 个关键帧），中途接入的车机等不到。此时经
+    // `keyframe_request` 请手机补发；过了 KEYFRAME_REQUEST_INTERVAL 仍没有关键帧
+    // 再请求，至多 KEYFRAME_REQUEST_TRIES 次（手机不响应时退回"等它自然发的
+    // 下一个关键帧"，不无休止地打断手机的画面流）。车机自己请求关键帧
+    // （forceKeyFrame）时同样转给手机，共用同一个间隔。
+    let mut keyframe_next: Option<Instant> = None;
+    let mut keyframe_tries = 0u32;
+
     let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
         // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
         let caps = report.lock().unwrap().identify_caps.clone();
@@ -889,6 +922,18 @@ pub async fn run_full(
         let subscribed = report.lock().unwrap().subscribed;
         // 订阅前信件留在通道里（recv 分支禁用 = 天然缓存）
 
+        // ⓪ 关键帧补发：泵在等关键帧、冷却已过、次数未用完 → 请手机补发
+        if video_open
+            && keyframe_tries < KEYFRAME_REQUEST_TRIES
+            && pump.as_ref().is_some_and(|p| p.waiting_for_keyframe())
+            && keyframe_next.is_none_or(|at| Instant::now() >= at)
+        {
+            ask_keyframe(keyframe_request, pump.as_mut(), &mut keyframe_next);
+            keyframe_tries += 1;
+        }
+        // 三种时刻里最早的一个唤醒：超时兜底、源尽后的冲刷窗口、关键帧冷却
+        let wake = [Some(deadline), drain_deadline, keyframe_next].into_iter().flatten().min();
+
         // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站
         //    唤醒（catplay mpsc 缓存槽语义：take() 只吐 sleep() 预取的帧）、
         //    订阅生效后的信件到达、视频事件（合并形态）、绝对 deadline 兜底
@@ -900,7 +945,7 @@ pub async fn run_full(
             },
             _ = iap2.sleep() => None,
             _ = drain.sleep() => None,
-            _ = sleep_until_opt(drain_deadline.map_or(Some(deadline), |at| Some(at.min(deadline)))) => None,
+            _ = sleep_until_opt(wake) => None,
             r = letters.recv(), if subscribed && letters_open => match r {
                 Some(letter) => {
                     send_letter(&letter)?;
@@ -952,6 +997,12 @@ pub async fn run_full(
                         // 无界同步通道：输入事件稀疏（人手速度），无背压需求
                         let _ = tx.send(ev);
                     }
+                }
+                // 车机要关键帧（forceKeyFrame）→ 转请手机补发；与上面的补发共用冷却
+                Command::ForceKeyFrame(_)
+                    if keyframe_next.is_none_or(|at| Instant::now() >= at) =>
+                {
+                    ask_keyframe(keyframe_request, pump.as_mut(), &mut keyframe_next);
                 }
                 _ => {}
             }

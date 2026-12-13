@@ -333,3 +333,60 @@ fn large_message_fragments_are_reassembled() {
         obs.acks
     );
 }
+
+/// 车机中途接入时请手机补发关键帧：控制入口收到 `VideoKeyframe` 后，宿主在主屏
+/// 通道上先撤销再重新授予画面焦点（两帧都是主动通告，与 aa-proxy-rs 的做法相同）。
+/// 真机实测（AA 17.8）手机随即停止并重启画面流，重新发编码配置与关键帧；假手机
+/// 照此回应，所以视频出口应再多收到一份编码配置和一个关键帧。
+#[test]
+fn keyframe_request_restarts_the_phone_video_stream() {
+    use aahost::session::SessionControl;
+
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let (mut sup, _) = adb_supervisor(adb);
+    let mut session = sup.acquire(IO).expect("acquire");
+    let taps = tap(&mut session);
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    session.set_control_rx(control_rx);
+
+    let count = |events: &[VideoEvent]| {
+        let configs = events.iter().filter(|e| matches!(e, VideoEvent::Config(_))).count();
+        let keyframes = events
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Frame { is_keyframe: true, .. }))
+            .count();
+        (configs, keyframes)
+    };
+
+    // 画面流已开始：一份编码配置 + 起始关键帧
+    let report = session.run(Duration::from_secs(2));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    let (configs, keyframes) = count(&taps.drain().0);
+    assert!(configs >= 1 && keyframes >= 1, "画面流应已开始");
+    assert_eq!(phone.obs().video_restarts, 0, "建链时的焦点授予不应触发重启");
+
+    control_tx.send(SessionControl::VideoKeyframe { channel: 2 }).expect("会话在收");
+    let report = session.run(Duration::from_secs(2));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let (configs_after, keyframes_after) = count(&taps.drain().0);
+    // 手机把画面流从头重发了一遍：这一轮收到的编码配置与关键帧，与画面流开始时一样多
+    assert_eq!(
+        (configs_after, keyframes_after),
+        (configs, keyframes),
+        "手机应重新发编码配置与关键帧（之后 {configs_after} 配置 {keyframes_after} 关键帧）"
+    );
+    let obs = phone.obs();
+    assert_eq!(obs.video_restarts, 1);
+    assert_eq!(
+        obs.focus_notifications.split_at(obs.focus_notifications.len() - 2).1,
+        [
+            (2u8, vec![0x08, 0x02, 0x10, 0x01]), // NATIVE，主动通告
+            (2u8, vec![0x08, 0x01, 0x10, 0x01]), // PROJECTED，主动通告
+        ],
+        "应先撤销再重新授予画面焦点：{:?}",
+        obs.focus_notifications
+    );
+}

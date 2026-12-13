@@ -54,6 +54,8 @@ const AV_CODEC_CONFIG: u16 = 0x0001;
 const AV_SETUP_REQUEST: u16 = 0x8000;
 const AV_START_INDICATION: u16 = 0x8001;
 const AV_CONFIG: u16 = 0x8003;
+const AV_STOP_INDICATION: u16 = 0x8002;
+const AV_VIDEO_FOCUS_NOTIFICATION: u16 = 0x8008;
 const AV_ACK: u16 = 0x8004;
 const SENSOR_REQUEST: u16 = 0x8001;
 const SENSOR_RESPONSE: u16 = 0x8002;
@@ -331,6 +333,10 @@ pub struct PhoneObs {
     pub input_reports: usize,
     /// 正常走完收尾的会话数。
     pub sessions_closed: usize,
+    /// 收到的画面焦点通告：(通道, 消息体)，按到达顺序。
+    pub focus_notifications: Vec<(u8, Vec<u8>)>,
+    /// 因焦点 NATIVE → PROJECTED 交替而重启画面流的次数（= 宿主请手机补发关键帧）。
+    pub video_restarts: usize,
 }
 
 /// 发给假手机连接线程的指令。
@@ -499,6 +505,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
     let mut opened = 0usize;
     let mut started = false;
     let mut close_requested = false;
+    let mut focus_native = false;
     'session: loop {
         if inner.stop.load(Ordering::Relaxed) {
             break;
@@ -576,6 +583,24 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                         if !send(&mut phone, ch, false, mt, body) {
                             break 'session;
                         }
+                    }
+                }
+            }
+            // 画面焦点通告（宿主 → 手机）。先 NATIVE 再 PROJECTED 的两次主动通告 =
+            // 请手机补发关键帧：真机实测（AA 17.8）手机随即 StopIndication →
+            // StartIndication → 重新发编码配置 → 关键帧，这里照此回应。
+            (2, AV_VIDEO_FOCUS_NOTIFICATION) => {
+                inner.obs.lock().unwrap().focus_notifications.push((channel, body.clone()));
+                if body == [0x08, 0x02, 0x10, 0x01] {
+                    focus_native = true;
+                } else if body == [0x08, 0x01, 0x10, 0x01] && focus_native {
+                    focus_native = false;
+                    inner.obs.lock().unwrap().video_restarts += 1;
+                    let restarted = phone_send(&mut phone, 2, false, AV_STOP_INDICATION, &[]).is_ok()
+                        && phone_send(&mut phone, 2, false, AV_START_INDICATION, &[0x08, 0x01, 0x10, 0x00]).is_ok()
+                        && replay_video(&mut phone);
+                    if !restarted {
+                        break 'session;
                     }
                 }
             }
@@ -660,6 +685,16 @@ fn start_and_stream(phone: &mut SslStream<PhoneIo>) -> bool {
     }
     for (mid, body) in aahost::nav_pipeline::load_replay(include_bytes!("../../fixtures/nav-replay.bin")) {
         if phone_send(phone, 6, false, mid, &body).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// 重发一遍视频素材（编码配置 + 关键帧 + 帧）——手机重新获得画面焦点后的形态。
+fn replay_video(phone: &mut SslStream<PhoneIo>) -> bool {
+    for (mid, body) in aahost::nav_pipeline::load_replay(include_bytes!("../../fixtures/video-replay.bin")) {
+        if phone_send(phone, 2, false, mid, &body).is_err() {
             return false;
         }
     }

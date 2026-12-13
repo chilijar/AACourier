@@ -12,12 +12,22 @@
 //!
 //! 仪表显示屏的画面暂不经本桥转发：CarPlay 侧的第二路屏幕（altScreen）需要
 //! 车机支持，尚未接入。
+//!
+//! # 与建链顺序无关
+//!
+//! 手机与车机谁先连上不受控制（启动时两边同时发起，之后各自重连）。手机先
+//! 连上时，车机会话接入的是一条已经在进行的画面流——手机的编码配置与关键帧
+//! 只在流开始时各发一次。所以桥做两件事：留下主屏画面最近一次的编码配置，
+//! 新的车机会话建立时先补发给它（[`ForwardHub::open`]）；车机会话上的转发泵
+//! 就绪后仍在等关键帧时，经 [`ForwardHub::request_video_keyframe`] 请手机补发
+//! 一个（[`crate::carlink`] 把这个入口交给转发泵）。
 
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::sync::{Arc, Mutex};
 
 use aahost::audio_pipeline::AudioEvent;
 use aahost::input::InputEvent;
+use aahost::session::SessionControl;
 use aahost::video_pipeline::VideoEvent;
 use rgi::Letter;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -25,6 +35,9 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 /// 每路转发通道的容量。AA 侧的出口线程不等待车机：通道满了就丢弃这个事件
 /// （车机跟不上时宁可画面跳一下、声音断一下，也不让数据在内存里堆积）。
 const FORWARD_CAPACITY: usize = 64;
+
+/// 主屏画面所在的 AA 通道（服务发现里的视频服务）。
+const MAIN_VIDEO_CHANNEL: u8 = 2;
 
 /// 一路事件的登记处：当前车机会话的发送端（没有会话时为空）。
 type Slot<T> = Mutex<Option<Sender<T>>>;
@@ -38,6 +51,11 @@ pub struct ForwardHub {
     /// 车机按键 / 触摸的入口：与守护进程的输入注入共用同一个 AA 会话入口
     /// （AA 会话建立时登记它的输入通道，结束时撤下）。
     pub input: Arc<Mutex<Option<StdSender<InputEvent>>>>,
+    /// 请手机补发关键帧的入口：同样登记 AA 会话的控制通道。转发泵等不到关键帧
+    /// 时用；守护进程的输入注入（`keyframe` 指令）也走这里。
+    pub control: Arc<Mutex<Option<StdSender<SessionControl>>>>,
+    /// 主屏画面最近一次的编码配置（没有车机会话时也留着）。
+    video_config: Mutex<Option<Vec<u8>>>,
 }
 
 /// 一次车机会话的接收端。
@@ -57,9 +75,20 @@ impl ForwardHub {
         *lock(&self.input) = sender;
     }
 
+    /// 登记 AA 会话的控制入口（`None` = 没有会话在收）。
+    pub fn set_control(&self, sender: Option<StdSender<SessionControl>>) {
+        *lock(&self.control) = sender;
+    }
+
     /// 为一次车机会话建一组新通道并登记发送端；此前登记的发送端被替换。
+    ///
+    /// 手机的画面流已经开始过时，先往新通道里补发留存的编码配置——新的转发泵
+    /// 要先拿到它才收得了后面的帧。
     pub fn open(&self) -> CarFeed {
         let (video_tx, video) = channel(FORWARD_CAPACITY);
+        if let Some(sps_pps) = lock(&self.video_config).clone() {
+            let _ = video_tx.try_send(VideoEvent::Config(sps_pps));
+        }
         let (audio_tx, audio) = channel(FORWARD_CAPACITY);
         let (letters_tx, letters) = channel(FORWARD_CAPACITY);
         *lock(&self.video) = Some(video_tx);
@@ -76,9 +105,21 @@ impl ForwardHub {
         *lock(&self.letters) = None;
     }
 
-    /// 转发一帧主屏画面；返回是否有车机会话收下了它。
+    /// 转发一帧主屏画面或它的编码配置；返回是否有车机会话收下了它。
+    ///
+    /// 编码配置同时留一份在桥里，留给之后建立的车机会话（没有车机会话时也留）。
     pub fn send_video(&self, event: VideoEvent) -> bool {
+        if let VideoEvent::Config(sps_pps) = &event {
+            *lock(&self.video_config) = Some(sps_pps.clone());
+        }
         send(&self.video, event)
+    }
+
+    /// 请手机补发一个主屏关键帧；返回是否有 AA 会话收下了请求。
+    pub fn request_video_keyframe(&self) -> bool {
+        lock(&self.control).as_ref().is_some_and(|tx| {
+            tx.send(SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL }).is_ok()
+        })
     }
 
     /// 转发一段音频（媒体音乐或导航播报）。
@@ -146,6 +187,70 @@ mod tests {
             }
         }
         assert_eq!(sent, FORWARD_CAPACITY, "只有通道容量那么多的帧被收下");
+    }
+
+    fn config(suffix: u8) -> VideoEvent {
+        VideoEvent::Config(vec![0, 0, 0, 1, 0x67, 0x42, suffix])
+    }
+
+    /// 没有车机会话时编码配置也留在桥里；之后建立的车机会话最先收到它，
+    /// 当时被丢弃的帧不会补发。
+    #[test]
+    fn config_seen_without_a_car_session_is_replayed_to_the_next_one() {
+        let hub = ForwardHub::default();
+        assert!(!hub.send_video(config(1)), "没有车机会话：不转发");
+        assert!(!hub.send_video(frame()), "没有车机会话：帧丢弃");
+
+        let mut feed = hub.open();
+        assert!(
+            matches!(feed.video.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 1]),
+            "新的车机会话应先收到留存的编码配置"
+        );
+        assert!(feed.video.try_recv().is_err(), "丢弃的帧不补发");
+    }
+
+    /// 手机的画面流还没开始（没有编码配置）时建立车机会话：不补发任何东西。
+    #[test]
+    fn nothing_is_replayed_before_the_phone_stream_started() {
+        let hub = ForwardHub::default();
+        let mut feed = hub.open();
+        assert!(feed.video.try_recv().is_err());
+    }
+
+    /// 编码配置以最近一次为准：有车机会话时照常转发，同时留档给之后的车机会话。
+    #[test]
+    fn newest_config_is_kept() {
+        let hub = ForwardHub::default();
+        let mut first = hub.open();
+        assert!(hub.send_video(config(1)));
+        assert!(hub.send_video(config(2)));
+        assert!(
+            matches!(first.video.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 1]),
+            "有车机会话时照常转发"
+        );
+        hub.close();
+
+        let mut second = hub.open();
+        assert!(
+            matches!(second.video.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 2]),
+            "应以最近一次的编码配置补发"
+        );
+    }
+
+    /// 请手机补发关键帧：经登记的 AA 会话控制入口发出（主屏通道）；
+    /// 没有会话时请求送不出去。
+    #[test]
+    fn keyframe_requests_go_to_the_registered_aa_session() {
+        let hub = ForwardHub::default();
+        assert!(!hub.request_video_keyframe(), "没有 AA 会话");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.set_control(Some(tx));
+        assert!(hub.request_video_keyframe());
+        assert_eq!(rx.try_recv().unwrap(), SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL });
+
+        hub.set_control(None);
+        assert!(!hub.request_video_keyframe(), "会话结束后撤下入口");
     }
 
     /// 车机输入经登记的入口进入 AA 会话；入口撤下后送不进去。

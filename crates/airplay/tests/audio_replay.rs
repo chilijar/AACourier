@@ -66,7 +66,7 @@ async fn pcm_fixture_relay_to_audio_streams() {
         }
     });
     let pump = tokio::spawn(async move {
-        tunnel::run_full(&session, lrx, None, None, Some(arx), TIMEOUT).await
+        tunnel::run_full(&session, lrx, None, None, Some(arx), TIMEOUT, None).await
     });
 
     // ③ 等 RTP 实时排空（PCM 以采样率消费——给足时长）

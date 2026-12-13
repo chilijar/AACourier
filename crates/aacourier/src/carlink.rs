@@ -324,6 +324,15 @@ async fn hold_forward(
                 }
             }
         });
+        // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发
+        let request_keyframe = || {
+            let sent = hub.request_video_keyframe();
+            eprintln!(
+                "[aacourier] 转发泵在等主屏关键帧：{}",
+                if sent { "已请手机补发" } else { "没有手机会话可请求" }
+            );
+            sent
+        };
         let pump = airplay::tunnel::run_full(
             session,
             feed.letters,
@@ -331,6 +340,7 @@ async fn hold_forward(
             Some(feed.input_tx),
             Some(feed.audio),
             TUNNEL_FOREVER,
+            Some(&request_keyframe),
         );
         tokio::pin!(pump);
         let result = tokio::select! {
@@ -344,11 +354,12 @@ async fn hold_forward(
         match result {
             Ok(report) => {
                 eprintln!(
-                    "[aacourier] 转发泵收尾：画面 {} 帧、导航信件 {} 条、音频 媒体 {}/导航 {} 样本",
+                    "[aacourier] 转发泵收尾：画面 {} 帧、导航信件 {} 条、音频 媒体 {}/导航 {} 样本、请手机补发关键帧 {} 次",
                     report.video.frames_pushed,
                     report.tunnel.letters_sent,
                     report.audio.media_samples,
-                    report.audio.guidance_samples
+                    report.audio.guidance_samples,
+                    report.video.keyframe_requests
                 );
                 restarts += 1;
                 if restarts > MAX_PUMP_RESTARTS {

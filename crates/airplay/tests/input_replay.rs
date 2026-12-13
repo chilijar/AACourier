@@ -36,7 +36,7 @@ async fn car_input_reaches_phone_as_events() {
     let (letters_tx, letters_rx) = tokio::sync::mpsc::channel::<rgi::Letter>(1);
 
     let pump = tokio::spawn(async move {
-        tunnel::run_full(&session, letters_rx, None, Some(input_tx), None, TIMEOUT).await
+        tunnel::run_full(&session, letters_rx, None, Some(input_tx), None, TIMEOUT, None).await
     });
 
     // 注入：等泵起稳（iAP2 握手需若干 RTT）

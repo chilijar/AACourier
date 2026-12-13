@@ -103,8 +103,11 @@ pub fn run(cfg: Config) -> RunSummary {
     // 车机按键（转发泵解码后）与注入文件共用这一个入口
     let input_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>>> =
         Arc::clone(&hub.input);
+    // AA 会话的控制入口（请手机补发关键帧）：转发泵与注入文件共用，按会话更换
+    let control_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<aahost::session::SessionControl>>>> =
+        Arc::clone(&hub.control);
     if let Some(path) = cfg.input_file.clone() {
-        crate::input::spawn(path, Arc::clone(&input_tx));
+        crate::input::spawn(path, Arc::clone(&input_tx), Arc::clone(&control_tx));
         eprintln!("[aacourier] 车机输入注入：监听文件 {}", cfg.input_file.as_ref().unwrap().display());
     }
 
@@ -148,6 +151,11 @@ pub fn run(cfg: Config) -> RunSummary {
             session.set_input_rx(rx);
             *input_tx.lock().unwrap() = Some(tx);
         }
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.set_control_rx(rx);
+            *control_tx.lock().unwrap() = Some(tx);
+        }
         stats.attach(&cfg, &mut session, &hub);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
         let nth = sup.stats.sessions;
@@ -163,6 +171,7 @@ pub fn run(cfg: Config) -> RunSummary {
         let report = session.run(budget);
         drop(session);
         *input_tx.lock().unwrap() = None;
+        *control_tx.lock().unwrap() = None;
         *state.connected_since.lock().unwrap() = None;
 
         summary.sessions += 1;

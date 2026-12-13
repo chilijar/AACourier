@@ -66,6 +66,8 @@ pub struct VideoReport {
     pub bytes_pushed: usize,
     /// 被拒/丢弃帧（配置前到达，或 needs_keyframe 拒收）。
     pub frames_skipped: usize,
+    /// 请手机补发关键帧的次数（承载泵经 `keyframe_request` 入口发出）。
+    pub keyframe_requests: usize,
 }
 
 /// 转发错误。
@@ -186,6 +188,18 @@ impl VideoPump {
     /// 待发帧数（发送队列长度——收尾排空判据）。
     pub fn queue_len(&self) -> usize {
         self.screen.queue_len()
+    }
+
+    /// 记一次"请手机补发关键帧"（承载泵发出请求时调用，计入报告）。
+    pub fn note_keyframe_request(&mut self) {
+        self.report.keyframe_requests += 1;
+    }
+
+    /// 泵已拿到编码配置、却还没有关键帧可送：此时收到的帧都会被拒收，车机上
+    /// 没有画面。车机晚于手机接入时就是这样（手机的编码配置与关键帧只在画面流
+    /// 开始时发一次）——承载泵据此请手机补发。
+    pub fn waiting_for_keyframe(&self) -> bool {
+        self.report.configured && self.screen.needs_keyframe()
     }
 
     /// 观测报告快照。

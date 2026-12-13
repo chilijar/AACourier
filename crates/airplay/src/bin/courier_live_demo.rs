@@ -244,7 +244,7 @@ async fn main() {
     // 投喂方持有（aahost 结束即关）
     drop(tokio_audio_tx);
     let (media_report, exited_ok) =
-        match tunnel::run_full(&session, tokio_rx, video_input, Some(input_tx), audio_input, Duration::from_secs(run_secs)).await {
+        match tunnel::run_full(&session, tokio_rx, video_input, Some(input_tx), audio_input, Duration::from_secs(run_secs), None).await {
             Ok(r) => (r, true),
             Err(e) => {
                 // 真车形态下超时是预期收尾（报告不可得——车侧统计才是权威判据）

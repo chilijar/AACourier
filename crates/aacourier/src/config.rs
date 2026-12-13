@@ -107,7 +107,8 @@ pub const USAGE: &str = "aacourier —— AA 无感建链 + 接收（常驻守�
   --audio-dump <prefix> 音频落盘（<prefix>-media.pcm / -guidance.pcm）
   --letters-dump <file> 导航信件日志（追加）
   --input-file <file>   车机输入注入文件（每行：tap x,y / key <按键名>，
-                        如 key media、key nav、key next、key play-pause）
+                        如 key media、key nav、key next、key play-pause；
+                        keyframe = 请手机补发一个主屏关键帧）
   --run-for <secs>      最长运行时长（默认一直运行）
   --verbose             逐消息调试日志
   --developer-mode     车机身份声明为官方开发用机——侧载（非 Play 安装）的

@@ -48,6 +48,17 @@ pub const CLUSTER_VIDEO_CHANNEL: ChannelId = 10;
 /// 仪表显示屏的输入通道：SDR 服务 11（方向键 + 副触屏）。
 pub const CLUSTER_INPUT_CHANNEL: ChannelId = 11;
 
+/// 运行期间可从其他线程下发的会话控制指令（经 [`AaHostSession::set_control_rx`]
+/// 注入，[`AaHostSession::run`] 逐条执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionControl {
+    /// 请手机在视频通道 `channel` 上立刻补发一个关键帧。
+    ///
+    /// 车机晚于手机接入时用：手机的编码配置与关键帧只在画面流开始时发一次，
+    /// 中途接入的车机拿不到。
+    VideoKeyframe { channel: ChannelId },
+}
+
 /// AV 通道消息 ID（0x8000 族，aasdk MediaMessageId）。
 pub mod av_msg {
     pub const DATA: u16 = 0x0000;
@@ -485,6 +496,8 @@ pub struct AaHostSession {
     cluster_video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
     /// 反向输入入口（Phase 2：AirPlay HID 解码事件经此注入 ch3；run 泵吸）。
     input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
+    /// 会话控制入口（请手机补发关键帧等；run 泵吸）。
+    control_rx: Option<std::sync::mpsc::Receiver<SessionControl>>,
     /// 音频事件出口（Phase 2：ch4/ch5 PCM → AirPlay 音频流转发方）。
     audio_sink: Option<std::sync::mpsc::Sender<crate::audio_pipeline::AudioEvent>>,
     /// 停滞看门狗窗口（None = 不启用；常驻运行由守护进程设置）。
@@ -705,6 +718,7 @@ impl AaHostSession {
             cluster_display: false,
             cluster_video_sink: None,
             input_rx: None,
+            control_rx: None,
             audio_sink: None,
             stall_timeout: None,
             ping_interval: None,
@@ -773,6 +787,38 @@ impl AaHostSession {
     /// 转发泵送入；run 循环逐事件编码 ch3 InputReport）。
     pub fn set_input_rx(&mut self, rx: std::sync::mpsc::Receiver<crate::input::InputEvent>) {
         self.input_rx = Some(rx);
+    }
+
+    /// 注入会话控制入口（其他线程经此下发 [`SessionControl`]；run 循环逐条执行）。
+    pub fn set_control_rx(&mut self, rx: std::sync::mpsc::Receiver<SessionControl>) {
+        self.control_rx = Some(rx);
+    }
+
+    /// 请手机在视频通道上补发一个关键帧：先把画面焦点撤销（NATIVE），随即重新
+    /// 授予（PROJECTED），两次都是主动通告（unsolicited）。手机随即停止并重启
+    /// 这条画面流，重新发编码配置和关键帧（模拟器实测，见 docs/wireless-protocol.md §8.16）。
+    ///
+    /// 与 aa-proxy-rs 向手机请求关键帧的做法相同。两帧背靠背发出，手机不会
+    /// 停在"无焦点"状态。
+    fn request_video_keyframe(&mut self, channel: ChannelId) -> Result<(), SessionError> {
+        // VideoFocusNotification{focus = 1, unsolicited = 2}；VideoFocusMode：
+        // PROJECTED = 1、NATIVE = 2
+        self.send_encrypted(channel, av_msg::VIDEO_FOCUS_NOTIFICATION, &[0x08, 0x02, 0x10, 0x01])?;
+        self.send_encrypted(channel, av_msg::VIDEO_FOCUS_NOTIFICATION, &[0x08, 0x01, 0x10, 0x01])?;
+        Ok(())
+    }
+
+    /// 执行一条会话控制指令。
+    fn handle_control(&mut self, cmd: SessionControl) -> Result<(), SessionError> {
+        match cmd {
+            SessionControl::VideoKeyframe { channel } => {
+                self.request_video_keyframe(channel)?;
+                if self.verbose {
+                    eprintln!("[aahost] 已请手机在 ch{channel} 补发关键帧（画面焦点 NATIVE → PROJECTED）");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 注入音频事件出口（Phase 2：ch4/ch5 PCM 经此送 AirPlay 音频流转发方）。
@@ -927,6 +973,16 @@ impl AaHostSession {
                     }
                 }
                 self.input_rx = Some(rx);
+            }
+            // ⓪'' 会话控制（车机接入时请手机补发关键帧等）
+            if self.control_rx.is_some() {
+                let rx = self.control_rx.take().expect("control_rx is_some");
+                while let Ok(cmd) = rx.try_recv() {
+                    if let Err(e) = self.handle_control(cmd) {
+                        self.push_error(format!("CONTROL: {e}"));
+                    }
+                }
+                self.control_rx = Some(rx);
             }
             // ⓪''' 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
             //     停发会让 AA 回落保守态（launcher 不渲染）

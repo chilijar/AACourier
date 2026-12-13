@@ -9,6 +9,7 @@
 //! | `tap x,y`（或直接写 `x,y`） | 在视频流坐标 (x,y) 点击一次 |
 //! | `key <按键名>` | 按一下 |
 //! | `keydown <按键名>` / `keyup <按键名>` | 只按下 / 只抬起 |
+//! | `keyframe` | 请手机补发一个主屏关键帧（调试用；车机会话接入时转发泵会自动请求） |
 //!
 //! 按键名可以是 Android 键码数字，或 [`aahost::input::named_keycode`] 表里的
 //! 名字——车机硬按钮 `media` / `nav`，媒体键 `next` / `prev` / `play-pause` /
@@ -16,13 +17,18 @@
 //! `search` / `dpad-*` 等。
 //!
 //! 真车上这些事件来自 CarPlay 的 HID 通路（`airplay::input` 解码触摸与
-//! 用法码）；两条来源汇入同一个 [`InputEvent`] 入口，会话层不区分。
+//! 用法码）；两条来源汇入同一个 [`InputEvent`] 入口，会话层不区分。`keyframe`
+//! 不是输入，走 AA 会话的控制通道（[`SessionControl`]）。
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use aahost::input::{named_keycode, InputEvent};
+use aahost::session::SessionControl;
+
+/// 主屏画面所在的 AA 通道（服务发现里的视频服务）。
+const MAIN_VIDEO_CHANNEL: u8 = 2;
 
 /// 轮询注入文件的间隔。
 const POLL: Duration = Duration::from_millis(100);
@@ -40,6 +46,8 @@ pub enum Command {
     KeyDown(u32),
     /// 只抬起。
     KeyUp(u32),
+    /// 请手机补发一个主屏关键帧。
+    Keyframe,
 }
 
 /// 按键名或键码数字 → Android keycode。
@@ -63,6 +71,7 @@ pub fn parse_line(line: &str) -> Option<Result<Command, String>> {
         "key" => parse_key(rest, Command::KeyPress),
         "keydown" => parse_key(rest, Command::KeyDown),
         "keyup" => parse_key(rest, Command::KeyUp),
+        "keyframe" if rest.is_empty() => Some(Ok(Command::Keyframe)),
         _ if line.contains(',') => parse_tap(line),
         _ => Some(Err(format!("无法识别的指令 {line:?}"))),
     }
@@ -99,16 +108,20 @@ pub fn events(cmd: Command) -> Vec<InputEvent> {
         ],
         Command::KeyDown(code) => vec![InputEvent::Key { keycode: code, down: true }],
         Command::KeyUp(code) => vec![InputEvent::Key { keycode: code, down: false }],
+        // 不是输入事件：经会话控制通道下发（见 inject）
+        Command::Keyframe => vec![],
     }
 }
 
-/// 起注入线程：轮询 `path`，读到内容即清空并逐行执行，事件送到 `tx`。
+/// 起注入线程：轮询 `path`，读到内容即清空并逐行执行，事件送到 `tx`，
+/// `keyframe` 指令送到 `control`。
 ///
-/// 目标会话可能还没建立或刚断开——`tx` 是"当前会话的发送端"的共享槽位，
+/// 目标会话可能还没建立或刚断开——两个槽位装的都是"当前会话的发送端"，
 /// 断开期间的指令照常消费并丢弃，不会积压到下一次连接。
 pub fn spawn(
     path: PathBuf,
     tx: std::sync::Arc<std::sync::Mutex<Option<Sender<InputEvent>>>>,
+    control: std::sync::Arc<std::sync::Mutex<Option<Sender<SessionControl>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("input-injector".into())
@@ -118,7 +131,7 @@ pub fn spawn(
                     // 先清空再执行：执行期间写入的新指令留到下一轮
                     let _ = std::fs::write(&path, "");
                     for line in text.lines() {
-                        inject(line, &tx);
+                        inject(line, &tx, &control);
                     }
                 }
             }
@@ -128,7 +141,11 @@ pub fn spawn(
 }
 
 /// 执行一行：解析 → 依次发送事件（每个事件之间留出间隔）。
-fn inject(line: &str, tx: &std::sync::Arc<std::sync::Mutex<Option<Sender<InputEvent>>>>) {
+fn inject(
+    line: &str,
+    tx: &std::sync::Arc<std::sync::Mutex<Option<Sender<InputEvent>>>>,
+    control: &std::sync::Arc<std::sync::Mutex<Option<Sender<SessionControl>>>>,
+) {
     let Some(cmd) = parse_line(line) else { return };
     let cmd = match cmd {
         Ok(cmd) => cmd,
@@ -137,6 +154,20 @@ fn inject(line: &str, tx: &std::sync::Arc<std::sync::Mutex<Option<Sender<InputEv
             return;
         }
     };
+    if cmd == Command::Keyframe {
+        let sent = control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|tx| tx.send(SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL }).is_ok())
+            .unwrap_or(false);
+        if sent {
+            eprintln!("[aacourier] 已请求手机补发主屏关键帧");
+        } else {
+            eprintln!("[aacourier] 关键帧请求未送达（当前没有会话）：{line:?}");
+        }
+        return;
+    }
     let evs = events(cmd);
     let press = matches!(cmd, Command::Tap(..) | Command::KeyPress(..));
     for (i, ev) in evs.iter().enumerate() {
@@ -183,6 +214,14 @@ mod tests {
         assert!(matches!(parse_line("key wat"), Some(Err(_))));
     }
 
+    /// `keyframe` 不是按键：解析成独立指令，不产生输入事件。
+    #[test]
+    fn parses_keyframe_request() {
+        assert_eq!(parse_line("keyframe"), Some(Ok(Command::Keyframe)));
+        assert!(events(Command::Keyframe).is_empty());
+        assert!(matches!(parse_line("keyframe 2"), Some(Err(_))), "不接受参数");
+    }
+
     #[test]
     fn skips_blank_and_comment_lines() {
         assert_eq!(parse_line(""), None);
@@ -206,7 +245,8 @@ mod tests {
         let slot: Arc<Mutex<Option<Sender<InputEvent>>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
         *slot.lock().unwrap() = Some(tx);
-        spawn(path.clone(), Arc::clone(&slot));
+        let control: Arc<Mutex<Option<Sender<SessionControl>>>> = Arc::new(Mutex::new(None));
+        spawn(path.clone(), Arc::clone(&slot), control);
 
         let take = |n: usize| {
             let mut got = Vec::new();

@@ -119,3 +119,91 @@ async fn aa_events_reach_the_lab_car() {
     link.stop();
     car.shutdown().await;
 }
+
+/// 手机先建链、车机后接入：车机会话接上的是一条已经在进行的画面流，手机的编码
+/// 配置和起始关键帧都发过了。桥把留存的编码配置补发给新的转发泵（车机先收到
+/// 配置）；转发泵等不到关键帧时请手机补发——这里由测试代收请求，并像真手机
+/// 那样重发编码配置与关键帧（AA 17.8 实测：Stop → Start → 配置 → 关键帧）。
+/// 关键帧到达之前，车机收不到任何画面。
+#[tokio::test]
+async fn car_joining_a_running_phone_stream_gets_a_picture() {
+    use aahost::session::SessionControl;
+    use aahost::video_pipeline::VideoEvent;
+
+    let hub = std::sync::Arc::new(ForwardHub::default());
+    // AA 会话的两个入口：输入用通道代收；控制入口用来代收"请手机补发关键帧"
+    let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
+    hub.set_input(Some(input_tx));
+    let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
+    hub.set_control(Some(control_tx));
+
+    // 手机先建链：画面流从头开始发（此时没有车机会话，事件只留存、不转发）
+    let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
+    let events: Vec<VideoEvent> =
+        video_msgs.iter().filter_map(|(mid, body)| video_event(2, *mid, body)).collect();
+    assert!(matches!(events[0], VideoEvent::Config(_)), "素材以编码配置开头");
+    let keyframe = events
+        .iter()
+        .find(|e| matches!(e, VideoEvent::Frame { is_keyframe: true, .. }))
+        .cloned()
+        .expect("素材含关键帧");
+    let delta = events
+        .iter()
+        .find(|e| matches!(e, VideoEvent::Frame { is_keyframe: false, .. }))
+        .cloned()
+        .expect("素材含普通帧");
+    for ev in &events {
+        assert!(!hub.send_video(ev.clone()), "没有车机会话：不转发");
+    }
+
+    // 车机后接入
+    let mut car = LabCar::spawn_full(
+        LabMode::Lenient,
+        HomekitStorageFile::memory(),
+        Default::default(),
+        CarTunnelMode::Live,
+    )
+    .expect("labcar");
+    let mut link = CarLink::spawn(CarLinkConfig {
+        target: CarTarget::Address(car.addr()),
+        pairing_file: None,
+        connect_timeout: Duration::from_secs(30),
+        discover_timeout: Duration::from_secs(5),
+        retry_min: Duration::from_millis(300),
+        retry_max: Duration::from_secs(2),
+        forward: Some(std::sync::Arc::clone(&hub)),
+    });
+
+    // 转发泵拿到补发的编码配置后，发现自己在等关键帧 → 请手机补发
+    let mut requests = Vec::new();
+    let asked = wait_until(Duration::from_secs(30), || {
+        while let Ok(cmd) = control_rx.try_recv() {
+            requests.push(cmd);
+        }
+        !requests.is_empty()
+    })
+    .await;
+    assert!(asked, "转发泵应请手机补发关键帧");
+    assert!(
+        requests.iter().all(|c| matches!(c, SessionControl::VideoKeyframe { channel: 2 })),
+        "{requests:?}"
+    );
+
+    // 留存的编码配置已到车机；关键帧到达前车机没有画面
+    wait_until(Duration::from_secs(5), || car.report().screen.config_wh.is_some()).await;
+    assert_eq!(car.report().screen.config_wh, Some((800, 480)), "车机应先收到留存的编码配置");
+    assert!(hub.send_video(delta.clone()), "车机会话已在");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(car.report().screen.frames, 0, "没有关键帧时普通帧不转发");
+
+    // 手机的回应：重新发编码配置与关键帧
+    assert!(hub.send_video(events[0].clone()));
+    assert!(hub.send_video(keyframe.clone()));
+    let drawn = wait_until(Duration::from_secs(10), || car.report().screen.frames > 0).await;
+    assert!(drawn, "车机应收到关键帧：{:?}", car.report().screen);
+    assert_eq!(car.report().screen.frames, 1, "只转发了一个关键帧");
+    assert_eq!(car.report().screen.keyframes, 1);
+
+    link.stop();
+    car.shutdown().await;
+}
