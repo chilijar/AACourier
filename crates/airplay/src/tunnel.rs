@@ -798,20 +798,122 @@ pub async fn run_live(
     Ok(report.tunnel)
 }
 
-/// 请手机补发关键帧：经入口发出请求并开始冷却（入口不存在或请求未送达时同样
-/// 冷却——不在同一次等待里反复尝试）。
-fn ask_keyframe(
-    request: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    mut pump: Option<&mut crate::video::VideoPump>,
-    keyframe_next: &mut Option<Instant>,
-) {
-    let Some(request) = request else { return };
-    request();
-    *keyframe_next = Some(Instant::now() + KEYFRAME_REQUEST_INTERVAL);
-    if let Some(pump) = pump.as_deref_mut() {
-        pump.note_keyframe_request();
+/// 请手机补发关键帧的入口。参数是车机在 `forceKeyFrame` 里指明的显示 uuid
+/// （`None` = 我方的转发泵自己在等关键帧，或车机没有指明）；返回请求是否送达。
+pub type KeyframeRequest<'a> = &'a (dyn Fn(Option<&str>) -> bool + Send + Sync);
+
+/// "请手机补发关键帧"的节奏控制：主屏与仪表屏两个转发泵各用一个。
+///
+/// 转发泵拿到了编码配置、却还没有关键帧可送时（手机先于车机建链时必然如此——
+/// 手机的编码配置与关键帧只在画面流开始时发一次，模拟器实测 200s 的会话里主屏
+/// 只有 1 个关键帧），请手机补发；过了 [`KEYFRAME_REQUEST_INTERVAL`] 仍没有关键帧
+/// 再请求，至多 [`KEYFRAME_REQUEST_TRIES`] 次——手机不响应时退回"等它自然发的下
+/// 一个关键帧"，不无休止地打断手机的画面流。车机自己请求关键帧
+/// （`forceKeyFrame`）时同样转给手机，只受间隔限制。
+#[derive(Default)]
+struct KeyframePoll {
+    /// 冷却结束的时刻（`None` = 不在冷却中）。
+    next: Option<Instant>,
+    /// 这一次等待里已经请求的次数。
+    tries: u32,
+}
+
+impl KeyframePoll {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 转发泵在等关键帧时调用：冷却已过、次数未用完就请手机补发。
+    /// 返回下一次该醒来检查的时刻（`None` = 不必为它安排唤醒）。
+    fn starved(
+        &mut self,
+        waiting: bool,
+        pump: Option<&mut crate::video::VideoPump>,
+        request: Option<KeyframeRequest<'_>>,
+    ) -> Option<Instant> {
+        if waiting
+            && self.tries < KEYFRAME_REQUEST_TRIES
+            && self.next.is_none_or(|at| Instant::now() >= at)
+        {
+            self.ask(None, pump, request);
+            self.tries += 1;
+        }
+        self.next
+    }
+
+    /// 请手机补发并开始冷却。入口不存在或请求未送达时同样冷却——不在同一次等待里
+    /// 反复尝试。
+    fn ask(
+        &mut self,
+        display: Option<&str>,
+        mut pump: Option<&mut crate::video::VideoPump>,
+        request: Option<KeyframeRequest<'_>>,
+    ) {
+        let Some(request) = request else { return };
+        request(display);
+        self.next = Some(Instant::now() + KEYFRAME_REQUEST_INTERVAL);
+        if let Some(pump) = pump.as_deref_mut() {
+            pump.note_keyframe_request();
+        }
     }
 }
+
+/// 第二路屏幕（车机的仪表显示屏）的转发泵，与 [`run_full`] 并行跑在同一个车机会话上。
+///
+/// 不碰命令循环（归 [`run_full`] 独占）——车机为这块屏请求关键帧
+/// （`forceKeyFrame` 带 uuid）时由 [`run_full`] 转给手机。本泵只管三件事：建立
+/// stream 111、把收到的编码配置和帧送过去、自己等不到关键帧时请手机补发
+/// （`keyframe_request` 的显示参数恒为 `None`）。视频源关闭且发送队列排空后收尾。
+pub async fn run_alt_screen(
+    transmitter: &AirPlayTransmitterProxyRef,
+    mut events: tokio::sync::mpsc::Receiver<aahost::video_pipeline::VideoEvent>,
+    cfg: crate::video::VideoRelayConfig,
+    uuid: Option<String>,
+    keyframe_request: Option<KeyframeRequest<'_>>,
+    timeout: Duration,
+) -> Result<crate::video::VideoReport, crate::video::VideoError> {
+    use crate::video::VideoPump;
+
+    let mut pump = VideoPump::start_alt(transmitter, cfg, uuid).await?;
+    let deadline = Instant::now() + timeout;
+    let mut source_open = true;
+    let mut keyframe_poll = KeyframePoll::new();
+
+    loop {
+        if Instant::now() > deadline {
+            return Err(crate::video::VideoError::Timeout(timeout));
+        }
+        if !source_open {
+            // 视频源已关：等在途的帧发完
+            if pump.queue_len() == 0 {
+                break;
+            }
+            tokio::time::sleep(DRAIN_POLL).await;
+            continue;
+        }
+        let keyframe_next =
+            keyframe_poll.starved(pump.waiting_for_keyframe(), Some(&mut pump), keyframe_request);
+        let wake = [Some(deadline), keyframe_next].into_iter().flatten().min();
+        let ev = tokio::select! {
+            ev = events.recv() => match ev {
+                Some(ev) => Some(ev),
+                None => {
+                    source_open = false;
+                    None
+                }
+            },
+            _ = sleep_until_opt(wake) => None,
+        };
+        if let Some(ev) = ev {
+            pump.on_event(ev).await?;
+        }
+    }
+
+    Ok(pump.into_report())
+}
+
+/// 视频源关闭后，查询发送队列是否排空的间隔。
+const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 /// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
 /// 真车形态**，Phase 2）。
@@ -841,9 +943,9 @@ pub async fn run_full(
     // 音频事件源（Phase 2：ch4 媒体/ch5 导航 PCM → 双音频流）
     audio: Option<tokio::sync::mpsc::Receiver<aahost::audio_pipeline::AudioEvent>>,
     timeout: Duration,
-    // 请手机补发关键帧的入口（返回请求是否送达）；`None` = 没有这个入口（回放、
-    // 独立形态）。车机晚于手机接入时转发泵靠它拿到第一个关键帧，见函数内"关键帧补发"
-    keyframe_request: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    // 请手机补发关键帧的入口；`None` = 没有这个入口（回放、独立形态）。车机晚于
+    // 手机接入时转发泵靠它拿到第一个关键帧，见函数内"关键帧补发"
+    keyframe_request: Option<KeyframeRequest<'_>>,
 ) -> Result<MediaReport, TunnelError> {
     let report = Arc::new(Mutex::new(TunnelReport::default()));
     let phone_session = PhoneCsmSession::new(report.clone());
@@ -889,15 +991,9 @@ pub async fn run_full(
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
 
-    // 关键帧补发：泵已就绪、拿到了编码配置，却还没有关键帧可送。手机先于车机
-    // 建链时必然如此——手机的编码配置与关键帧只在画面流开始时发一次（模拟器
-    // 实测 200s 的会话里主屏只有 1 个关键帧），中途接入的车机等不到。此时经
-    // `keyframe_request` 请手机补发；过了 KEYFRAME_REQUEST_INTERVAL 仍没有关键帧
-    // 再请求，至多 KEYFRAME_REQUEST_TRIES 次（手机不响应时退回"等它自然发的
-    // 下一个关键帧"，不无休止地打断手机的画面流）。车机自己请求关键帧
-    // （forceKeyFrame）时同样转给手机，共用同一个间隔。
-    let mut keyframe_next: Option<Instant> = None;
-    let mut keyframe_tries = 0u32;
+    // 关键帧补发：见 KeyframePoll。车机自己请求关键帧（forceKeyFrame）时同样转给
+    // 手机——车机指明了显示 uuid 时原样带给入口，由入口决定请手机在哪一路补发。
+    let mut keyframe_poll = KeyframePoll::new();
 
     let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
         // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
@@ -923,14 +1019,8 @@ pub async fn run_full(
         // 订阅前信件留在通道里（recv 分支禁用 = 天然缓存）
 
         // ⓪ 关键帧补发：泵在等关键帧、冷却已过、次数未用完 → 请手机补发
-        if video_open
-            && keyframe_tries < KEYFRAME_REQUEST_TRIES
-            && pump.as_ref().is_some_and(|p| p.waiting_for_keyframe())
-            && keyframe_next.is_none_or(|at| Instant::now() >= at)
-        {
-            ask_keyframe(keyframe_request, pump.as_mut(), &mut keyframe_next);
-            keyframe_tries += 1;
-        }
+        let waiting = video_open && pump.as_ref().is_some_and(|p| p.waiting_for_keyframe());
+        let keyframe_next = keyframe_poll.starved(waiting, pump.as_mut(), keyframe_request);
         // 三种时刻里最早的一个唤醒：超时兜底、源尽后的冲刷窗口、关键帧冷却
         let wake = [Some(deadline), drain_deadline, keyframe_next].into_iter().flatten().min();
 
@@ -999,10 +1089,8 @@ pub async fn run_full(
                     }
                 }
                 // 车机要关键帧（forceKeyFrame）→ 转请手机补发；与上面的补发共用冷却
-                Command::ForceKeyFrame(_)
-                    if keyframe_next.is_none_or(|at| Instant::now() >= at) =>
-                {
-                    ask_keyframe(keyframe_request, pump.as_mut(), &mut keyframe_next);
+                Command::ForceKeyFrame(c) if keyframe_next.is_none_or(|at| Instant::now() >= at) => {
+                    keyframe_poll.ask(c.uuid.as_deref(), pump.as_mut(), keyframe_request);
                 }
                 _ => {}
             }

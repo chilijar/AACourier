@@ -117,7 +117,22 @@ impl VideoPump {
         cfg: VideoRelayConfig,
     ) -> Result<Self, VideoError> {
         let screen = transmitter.setup_screen(cfg.latency).await.map_err(VideoError::Setup)?;
-        Ok(Self { screen, cfg, report: VideoReport::default(), ts_anchor: None })
+        Ok(Self::with_screen(screen, cfg))
+    }
+
+    /// 建第二路屏幕流（车机的仪表显示屏，stream 111）：RTSP SETUP → 车机
+    /// `open_alt_screen`。`uuid` 是车机 `/info` 里这块屏的标识。
+    pub async fn start_alt(
+        transmitter: &AirPlayTransmitterProxyRef,
+        cfg: VideoRelayConfig,
+        uuid: Option<String>,
+    ) -> Result<Self, VideoError> {
+        let screen = transmitter.setup_alt_screen(cfg.latency, uuid).await.map_err(VideoError::Setup)?;
+        Ok(Self::with_screen(screen, cfg))
+    }
+
+    fn with_screen(screen: TeardownGuard<ScreenTransmitProxy>, cfg: VideoRelayConfig) -> Self {
+        Self { screen, cfg, report: VideoReport::default(), ts_anchor: None }
     }
 
     /// 处理一个视频事件（配置 → push_avcc_config；帧 → push_frame）。

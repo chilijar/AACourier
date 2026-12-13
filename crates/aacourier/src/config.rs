@@ -108,7 +108,7 @@ pub const USAGE: &str = "aacourier —— AA 无感建链 + 接收（常驻守�
   --letters-dump <file> 导航信件日志（追加）
   --input-file <file>   车机输入注入文件（每行：tap x,y / key <按键名>，
                         如 key media、key nav、key next、key play-pause；
-                        keyframe = 请手机补发一个主屏关键帧）
+                        keyframe [main|cluster] = 请手机补发关键帧）
   --run-for <secs>      最长运行时长（默认一直运行）
   --verbose             逐消息调试日志
   --developer-mode     车机身份声明为官方开发用机——侧载（非 Play 安装）的
@@ -122,7 +122,8 @@ CarPlay 连线（第二步第一段：连上车机并完成 iAP2 握手，不发
   --car-pairing <file>  配对记录文件（本机身份 + 已配对车机）；不给 = 仅内存，
                         进程重启后要重新配对
   --car-forward         经车机会话转发收到的画面、声音、导航信件，并把车机
-                        按键回传手机（须与 --car 同用；仪表画面暂不转发）
+                        按键回传手机（须与 --car 同用；加了 --cluster-display
+                        且车机有仪表显示屏时，仪表画面一并转发）
   -h, --help            本说明";
 
 /// 解析 `--link` 的值。

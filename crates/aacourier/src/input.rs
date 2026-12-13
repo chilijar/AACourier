@@ -9,7 +9,8 @@
 //! | `tap x,y`（或直接写 `x,y`） | 在视频流坐标 (x,y) 点击一次 |
 //! | `key <按键名>` | 按一下 |
 //! | `keydown <按键名>` / `keyup <按键名>` | 只按下 / 只抬起 |
-//! | `keyframe` | 请手机补发一个主屏关键帧（调试用；车机会话接入时转发泵会自动请求） |
+//! | `keyframe [main\|cluster]` | 请手机补发一个关键帧（默认主屏；`cluster` = 仪表显示屏。
+//! 调试用；车机会话接入时转发泵会自动请求） |
 //!
 //! 按键名可以是 Android 键码数字，或 [`aahost::input::named_keycode`] 表里的
 //! 名字——车机硬按钮 `media` / `nav`，媒体键 `next` / `prev` / `play-pause` /
@@ -29,6 +30,8 @@ use aahost::session::SessionControl;
 
 /// 主屏画面所在的 AA 通道（服务发现里的视频服务）。
 const MAIN_VIDEO_CHANNEL: u8 = 2;
+/// 仪表显示屏画面所在的 AA 通道。
+const CLUSTER_VIDEO_CHANNEL: u8 = aahost::session::CLUSTER_VIDEO_CHANNEL;
 
 /// 轮询注入文件的间隔。
 const POLL: Duration = Duration::from_millis(100);
@@ -46,8 +49,8 @@ pub enum Command {
     KeyDown(u32),
     /// 只抬起。
     KeyUp(u32),
-    /// 请手机补发一个主屏关键帧。
-    Keyframe,
+    /// 请手机补发一个关键帧（`cluster` = 仪表显示屏，否则是主屏）。
+    Keyframe { cluster: bool },
 }
 
 /// 按键名或键码数字 → Android keycode。
@@ -71,7 +74,9 @@ pub fn parse_line(line: &str) -> Option<Result<Command, String>> {
         "key" => parse_key(rest, Command::KeyPress),
         "keydown" => parse_key(rest, Command::KeyDown),
         "keyup" => parse_key(rest, Command::KeyUp),
-        "keyframe" if rest.is_empty() => Some(Ok(Command::Keyframe)),
+        "keyframe" if rest.is_empty() => Some(Ok(Command::Keyframe { cluster: false })),
+        "keyframe" if rest == "main" => Some(Ok(Command::Keyframe { cluster: false })),
+        "keyframe" if rest == "cluster" => Some(Ok(Command::Keyframe { cluster: true })),
         _ if line.contains(',') => parse_tap(line),
         _ => Some(Err(format!("无法识别的指令 {line:?}"))),
     }
@@ -109,7 +114,7 @@ pub fn events(cmd: Command) -> Vec<InputEvent> {
         Command::KeyDown(code) => vec![InputEvent::Key { keycode: code, down: true }],
         Command::KeyUp(code) => vec![InputEvent::Key { keycode: code, down: false }],
         // 不是输入事件：经会话控制通道下发（见 inject）
-        Command::Keyframe => vec![],
+        Command::Keyframe { .. } => vec![],
     }
 }
 
@@ -154,15 +159,19 @@ fn inject(
             return;
         }
     };
-    if cmd == Command::Keyframe {
+    if let Command::Keyframe { cluster } = cmd {
+        let channel = if cluster { CLUSTER_VIDEO_CHANNEL } else { MAIN_VIDEO_CHANNEL };
         let sent = control
             .lock()
             .unwrap()
             .as_ref()
-            .map(|tx| tx.send(SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL }).is_ok())
+            .map(|tx| tx.send(SessionControl::VideoKeyframe { channel }).is_ok())
             .unwrap_or(false);
         if sent {
-            eprintln!("[aacourier] 已请求手机补发主屏关键帧");
+            eprintln!(
+                "[aacourier] 已请求手机补发{}关键帧",
+                if cluster { "仪表屏" } else { "主屏" }
+            );
         } else {
             eprintln!("[aacourier] 关键帧请求未送达（当前没有会话）：{line:?}");
         }
@@ -214,12 +223,14 @@ mod tests {
         assert!(matches!(parse_line("key wat"), Some(Err(_))));
     }
 
-    /// `keyframe` 不是按键：解析成独立指令，不产生输入事件。
+    /// `keyframe` 不是按键：解析成独立指令，不产生输入事件；可选 `main` / `cluster`。
     #[test]
     fn parses_keyframe_request() {
-        assert_eq!(parse_line("keyframe"), Some(Ok(Command::Keyframe)));
-        assert!(events(Command::Keyframe).is_empty());
-        assert!(matches!(parse_line("keyframe 2"), Some(Err(_))), "不接受参数");
+        assert_eq!(parse_line("keyframe"), Some(Ok(Command::Keyframe { cluster: false })));
+        assert_eq!(parse_line("keyframe main"), Some(Ok(Command::Keyframe { cluster: false })));
+        assert_eq!(parse_line("keyframe cluster"), Some(Ok(Command::Keyframe { cluster: true })));
+        assert!(events(Command::Keyframe { cluster: true }).is_empty());
+        assert!(matches!(parse_line("keyframe 2"), Some(Err(_))), "只接受 main / cluster");
     }
 
     #[test]

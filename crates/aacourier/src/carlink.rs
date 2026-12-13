@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use crate::forward::ForwardHub;
 use airplay::client::{self, Session, SessionSummary};
+use catplay_carplay::carplay_tx::AirPlayTransmitter;
+use catplay_carplay::msg::ControllerFeature;
 use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
 use uuid::Uuid;
 
@@ -311,6 +313,11 @@ async fn hold_forward(
     hub: &Arc<ForwardHub>,
 ) -> HoldEnd {
     let mut restarts: u32 = 0;
+    // 车机的仪表显示屏：有就把仪表画面转发过去，没有则丢弃
+    let alt_display = alt_display(session);
+    if let Some(uuid) = &alt_display {
+        eprintln!("[aacourier] 车机有仪表显示屏（uuid {uuid}）：仪表画面转发到它");
+    }
     loop {
         // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
         let feed = hub.open();
@@ -324,15 +331,24 @@ async fn hold_forward(
                 }
             }
         });
-        // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发
-        let request_keyframe = || {
-            let sent = hub.request_video_keyframe();
+        // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
+        // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
+        // 那一路补发，其余都在主屏
+        let ask = |cluster: bool| {
+            let sent =
+                if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
             eprintln!(
-                "[aacourier] 转发泵在等主屏关键帧：{}",
+                "[aacourier] 转发泵在等{}关键帧：{}",
+                if cluster { "仪表屏" } else { "主屏" },
                 if sent { "已请手机补发" } else { "没有手机会话可请求" }
             );
             sent
         };
+        // 主屏的转发泵用：车机指明了仪表屏的 uuid 时请手机在仪表那一路补发
+        let request_keyframe =
+            |display: Option<&str>| ask(is_cluster_request(alt_display.as_deref(), display));
+        // 仪表画面的转发泵用：一律请手机在仪表那一路补发
+        let request_cluster_keyframe = |_: Option<&str>| ask(true);
         let pump = airplay::tunnel::run_full(
             session,
             feed.letters,
@@ -343,11 +359,40 @@ async fn hold_forward(
             Some(&request_keyframe),
         );
         tokio::pin!(pump);
-        let result = tokio::select! {
-            result = &mut pump => result,
-            _ = wait_stop(stop) => {
-                hub.close();
-                return HoldEnd::Stopped;
+        // 仪表画面的转发泵与主屏的并行；车机没有仪表屏时它永远不结束
+        let alt_pump: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<airplay::video::VideoReport, airplay::video::VideoError>> + Send>,
+        > = match alt_display.clone() {
+            Some(uuid) => Box::pin(airplay::tunnel::run_alt_screen(
+                session,
+                feed.cluster,
+                airplay::video::VideoRelayConfig::default(),
+                Some(uuid),
+                Some(&request_cluster_keyframe),
+                TUNNEL_FOREVER,
+            )),
+            None => Box::pin(std::future::pending()),
+        };
+        tokio::pin!(alt_pump);
+        let mut alt_running = alt_display.is_some();
+        let result = loop {
+            tokio::select! {
+                result = &mut pump => break result,
+                result = &mut alt_pump, if alt_running => {
+                    // 仪表那一路收尾不影响主屏的转发
+                    alt_running = false;
+                    match result {
+                        Ok(report) => eprintln!(
+                            "[aacourier] 仪表画面转发收尾：{} 帧、请手机补发关键帧 {} 次",
+                            report.frames_pushed, report.keyframe_requests
+                        ),
+                        Err(error) => eprintln!("[aacourier] 仪表画面转发结束：{error}"),
+                    }
+                }
+                _ = wait_stop(stop) => {
+                    hub.close();
+                    return HoldEnd::Stopped;
+                }
             }
         };
         hub.close();
@@ -374,6 +419,23 @@ async fn hold_forward(
             Err(error) => return HoldEnd::Closed(error.to_string()),
         }
     }
+}
+
+/// 车机的仪表显示屏：`/info` 里 uuid 不同于主屏的显示，且车机启用了 `altScreen`。
+/// 两者缺一都返回 `None`——这时仪表画面不转发。
+fn alt_display(session: &Session) -> Option<String> {
+    let info = session.info_cached();
+    let main = info.displays.first()?;
+    if !session.enabled_features().contains(&ControllerFeature::AltScreen) {
+        return None;
+    }
+    info.displays.iter().find(|display| display.uuid != main.uuid).map(|display| display.uuid.clone())
+}
+
+/// 一次关键帧请求是否该请手机在仪表那一路补发：车机在 `forceKeyFrame` 里指明的
+/// 显示 uuid 就是仪表屏时才是；车机没有指明（`None`）、或指向别的显示，都是主屏。
+fn is_cluster_request(alt_display: Option<&str>, display: Option<&str>) -> bool {
+    alt_display.is_some_and(|uuid| Some(uuid) == display)
 }
 
 /// 隧道握手的里程碑（识别 / 认证 / 订阅各报一次）：更新状态并记日志。
@@ -692,5 +754,15 @@ mod tests {
         assert_eq!(CarTarget::Address("127.0.0.1:7000".parse().unwrap()).describe(), "固定地址 127.0.0.1:7000");
         assert_eq!(clip("a\n  b   c"), "a b c");
         assert_eq!(clip(&"x".repeat(300)).chars().count(), 200);
+    }
+
+    /// 车机请求关键帧时指明的显示 uuid 决定请手机在哪一路补发。
+    #[test]
+    fn keyframe_requests_are_routed_by_the_display_the_car_named() {
+        let alt = Some("labcar-cluster");
+        assert!(is_cluster_request(alt, Some("labcar-cluster")), "指向仪表屏");
+        assert!(!is_cluster_request(alt, Some("main-uuid")), "指向别的显示 → 主屏");
+        assert!(!is_cluster_request(alt, None), "没有指明 → 主屏");
+        assert!(!is_cluster_request(None, Some("labcar-cluster")), "车机没有仪表屏 → 主屏");
     }
 }

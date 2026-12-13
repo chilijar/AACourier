@@ -10,8 +10,9 @@
 //! AA 会话 ◀── 输入入口 ◀── ForwardHub ◀── 车机按键与触摸（转发泵解码）
 //! ```
 //!
-//! 仪表显示屏的画面暂不经本桥转发：CarPlay 侧的第二路屏幕（altScreen）需要
-//! 车机支持，尚未接入。
+//! 仪表显示屏的画面走同一套办法：车机有第二块屏（`/info` 里 uuid 不同于主屏的
+//! 显示，且启用了 `altScreen`）时，车机会话上另起一个转发泵把它送到 CarPlay 的
+//! 第二路屏幕（stream 111）；车机没有这块屏时丢弃。
 //!
 //! # 与建链顺序无关
 //!
@@ -38,6 +39,8 @@ const FORWARD_CAPACITY: usize = 64;
 
 /// 主屏画面所在的 AA 通道（服务发现里的视频服务）。
 const MAIN_VIDEO_CHANNEL: u8 = 2;
+/// 仪表显示屏画面所在的 AA 通道（`--cluster-display` 声明后手机才会打开）。
+const CLUSTER_VIDEO_CHANNEL: u8 = aahost::session::CLUSTER_VIDEO_CHANNEL;
 
 /// 一路事件的登记处：当前车机会话的发送端（没有会话时为空）。
 type Slot<T> = Mutex<Option<Sender<T>>>;
@@ -46,6 +49,8 @@ type Slot<T> = Mutex<Option<Sender<T>>>;
 #[derive(Debug, Default)]
 pub struct ForwardHub {
     video: Slot<VideoEvent>,
+    /// 仪表显示屏的画面（与主屏相同的事件类型，来自另一条 AA 通道）。
+    cluster: Slot<VideoEvent>,
     audio: Slot<AudioEvent>,
     letters: Slot<Letter>,
     /// 车机按键 / 触摸的入口：与守护进程的输入注入共用同一个 AA 会话入口
@@ -56,11 +61,15 @@ pub struct ForwardHub {
     pub control: Arc<Mutex<Option<StdSender<SessionControl>>>>,
     /// 主屏画面最近一次的编码配置（没有车机会话时也留着）。
     video_config: Mutex<Option<Vec<u8>>>,
+    /// 仪表显示屏画面最近一次的编码配置（同上）。
+    cluster_config: Mutex<Option<Vec<u8>>>,
 }
 
 /// 一次车机会话的接收端。
 pub struct CarFeed {
     pub video: Receiver<VideoEvent>,
+    /// 仪表显示屏的画面；车机没有这块屏时没有转发泵读它。
+    pub cluster: Receiver<VideoEvent>,
     pub audio: Receiver<AudioEvent>,
     pub letters: Receiver<Letter>,
     /// 交给转发泵的输入出口（车机按键与触摸）。
@@ -89,18 +98,24 @@ impl ForwardHub {
         if let Some(sps_pps) = lock(&self.video_config).clone() {
             let _ = video_tx.try_send(VideoEvent::Config(sps_pps));
         }
+        let (cluster_tx, cluster) = channel(FORWARD_CAPACITY);
+        if let Some(sps_pps) = lock(&self.cluster_config).clone() {
+            let _ = cluster_tx.try_send(VideoEvent::Config(sps_pps));
+        }
         let (audio_tx, audio) = channel(FORWARD_CAPACITY);
         let (letters_tx, letters) = channel(FORWARD_CAPACITY);
         *lock(&self.video) = Some(video_tx);
+        *lock(&self.cluster) = Some(cluster_tx);
         *lock(&self.audio) = Some(audio_tx);
         *lock(&self.letters) = Some(letters_tx);
         let (input_tx, input_rx) = std::sync::mpsc::channel();
-        CarFeed { video, audio, letters, input_tx, input_rx }
+        CarFeed { video, cluster, audio, letters, input_tx, input_rx }
     }
 
     /// 车机会话结束后撤下登记（此后 AA 侧事件不再堆积在无人读取的通道里）。
     pub fn close(&self) {
         *lock(&self.video) = None;
+        *lock(&self.cluster) = None;
         *lock(&self.audio) = None;
         *lock(&self.letters) = None;
     }
@@ -115,10 +130,28 @@ impl ForwardHub {
         send(&self.video, event)
     }
 
+    /// 转发一帧仪表显示屏画面或它的编码配置；返回是否有车机会话收下了它。
+    /// 编码配置同样留一份在桥里，留给之后建立的车机会话。
+    pub fn send_cluster(&self, event: VideoEvent) -> bool {
+        if let VideoEvent::Config(sps_pps) = &event {
+            *lock(&self.cluster_config) = Some(sps_pps.clone());
+        }
+        send(&self.cluster, event)
+    }
+
     /// 请手机补发一个主屏关键帧；返回是否有 AA 会话收下了请求。
     pub fn request_video_keyframe(&self) -> bool {
+        self.request_keyframe(MAIN_VIDEO_CHANNEL)
+    }
+
+    /// 请手机补发一个仪表显示屏的关键帧；返回是否有 AA 会话收下了请求。
+    pub fn request_cluster_keyframe(&self) -> bool {
+        self.request_keyframe(CLUSTER_VIDEO_CHANNEL)
+    }
+
+    fn request_keyframe(&self, channel: u8) -> bool {
         lock(&self.control).as_ref().is_some_and(|tx| {
-            tx.send(SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL }).is_ok()
+            tx.send(SessionControl::VideoKeyframe { channel }).is_ok()
         })
     }
 
@@ -235,6 +268,31 @@ mod tests {
             matches!(second.video.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 2]),
             "应以最近一次的编码配置补发"
         );
+    }
+
+    /// 仪表显示屏的画面与主屏各走各的通道：留存与补发编码配置、关键帧请求的
+    /// 通道都分开。
+    #[test]
+    fn cluster_picture_has_its_own_slot_config_and_keyframe_channel() {
+        let hub = ForwardHub::default();
+        assert!(!hub.send_cluster(config(1)), "没有车机会话：不转发");
+        assert!(!hub.send_video(config(2)), "主屏的配置不串到仪表屏");
+
+        let mut feed = hub.open();
+        // 新的车机会话先收到仪表屏留存的编码配置，后面才是主屏的
+        assert!(
+            matches!(feed.cluster.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 1])
+        );
+        assert!(
+            matches!(feed.video.try_recv(), Ok(VideoEvent::Config(ref c)) if c == &[0, 0, 0, 1, 0x67, 0x42, 2])
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.set_control(Some(tx));
+        assert!(hub.request_cluster_keyframe());
+        assert!(hub.request_video_keyframe());
+        assert_eq!(rx.try_recv().unwrap(), SessionControl::VideoKeyframe { channel: CLUSTER_VIDEO_CHANNEL });
+        assert_eq!(rx.try_recv().unwrap(), SessionControl::VideoKeyframe { channel: MAIN_VIDEO_CHANNEL });
     }
 
     /// 请手机补发关键帧：经登记的 AA 会话控制入口发出（主屏通道）；

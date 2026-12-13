@@ -73,6 +73,12 @@ pub struct CarReport {
     pub audio: AudioStats,
     /// 手机请求建立 iAP2 隧道（W4 挂钩点；rx 的 wireless=true 下每次初始 SETUP 触发）。
     pub iap2_opened: bool,
+    /// 手机请求建立第二路屏幕流（仪表显示屏）的次数；未声明仪表屏的车机恒为 0。
+    pub alt_screen_opened: usize,
+    /// 手机建立第二路屏幕流时指明的显示 uuid。
+    pub alt_screen_uuid: Option<String>,
+    /// 第二路屏幕流的统计（与 `screen` 同一套计数，分开设）。
+    pub alt_screen: ScreenStats,
 }
 
 /// 车机侧屏幕流观测（LabScreenSink 逐帧写入，测试断言用）。
@@ -122,6 +128,22 @@ pub struct CarIdentity {
 impl Default for CarIdentity {
     fn default() -> Self {
         Self { manufacturer: "AACourier".into(), model: "labcar-1".into() }
+    }
+}
+
+/// labcar 的第二路屏幕（仪表显示屏）：`/info` 里多声明一块屏，并在手机提出
+/// `altScreen` 时启用它。手机角色据此可以建立 stream 111。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabAltDisplay {
+    pub uuid: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for LabAltDisplay {
+    fn default() -> Self {
+        // 与 AA 侧声明的仪表显示屏同尺寸（800x480），仪表画面原样转发、不必缩放
+        Self { uuid: "labcar-cluster".into(), width: 800, height: 480 }
     }
 }
 
@@ -198,6 +220,27 @@ impl LabCar {
         identity: CarIdentity,
         tunnel_mode: CarTunnelMode,
     ) -> Result<Self, LabCarError> {
+        Self::spawn_inner(mode, homekit, identity, tunnel_mode, None)
+    }
+
+    /// 与 [`Self::spawn_full`] 相同，另外声明一块第二路屏幕（仪表显示屏）。
+    pub fn spawn_full_with_alt(
+        mode: LabMode,
+        homekit: HomekitStorageRef,
+        identity: CarIdentity,
+        tunnel_mode: CarTunnelMode,
+        alt: LabAltDisplay,
+    ) -> Result<Self, LabCarError> {
+        Self::spawn_inner(mode, homekit, identity, tunnel_mode, Some(alt))
+    }
+
+    fn spawn_inner(
+        mode: LabMode,
+        homekit: HomekitStorageRef,
+        identity: CarIdentity,
+        tunnel_mode: CarTunnelMode,
+        alt: Option<LabAltDisplay>,
+    ) -> Result<Self, LabCarError> {
         let report = Arc::new(Mutex::new(CarReport::default()));
         let tunnel_report = Arc::new(Mutex::new(CarTunnelReport::default()));
         let input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>> =
@@ -210,6 +253,7 @@ impl LabCar {
             tunnel_report: tunnel_report.clone(),
             tunnel_mode,
             input_handle: input_handle.clone(),
+            alt,
         };
         let shared = AirPlayServerShared::new();
         let receiver = AirPlayReceiver::new(
@@ -318,6 +362,8 @@ struct LabSink {
     tunnel_mode: CarTunnelMode,
     /// Phase 2：反向输入把手存档（init 时 receiver 传入）。
     input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>>,
+    /// 声明的第二路屏幕（仪表显示屏）；`None` = 这台车机没有仪表屏。
+    alt: Option<LabAltDisplay>,
 }
 
 impl LabSink {
@@ -352,7 +398,11 @@ impl AirPlayReceiverSink for LabSink {
     async fn negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         self.report.lock().unwrap().offered_features =
             offered.iter().map(|f| format!("{f:?}")).collect();
-        // W3 最小会话：不勾选任何现代特征（屏幕/音频流是 Phase 2 的事）。
+        // 只有声明了仪表屏的车机才启用 altScreen——启用了就必须实现 open_alt_screen
+        if self.alt.is_some() && offered.contains(&ControllerFeature::AltScreen) {
+            return vec![ControllerFeature::AltScreen];
+        }
+        // 其余情况：不勾选任何现代特征（W3 最小会话）
         vec![]
     }
 
@@ -361,6 +411,20 @@ impl AirPlayReceiverSink for LabSink {
         info.model = self.identity.model.clone();
         // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
         info.displays.push(Display::default());
+        // 第二路屏幕（仪表显示屏）：uuid 不同于主屏，手机据此把它选作 stream 111 的目标
+        if let Some(alt) = &self.alt {
+            info.displays.push(Display {
+                uuid: alt.uuid.clone(),
+                uid: Some(alt.uuid.clone()),
+                width_pixels: alt.width,
+                height_pixels: alt.height,
+                width_physical: 150,
+                height_physical: 90,
+                stream_type: Some(StreamType::AltScreen),
+                properties: Some(vec!["Instrument Cluster".into()]),
+                ..Default::default()
+            });
+        }
         // Phase 2：声明 HID 输入设备（触摸/dpad 报文的格式通告——真车同位）
         info.hid_devices.push(lab_input_device());
         self.report.lock().unwrap().info_served = true;
@@ -374,7 +438,19 @@ impl AirPlayReceiverSink for LabSink {
     async fn open_screen(&mut self, _latency: Duration) -> RtspResult<catplay_carplay::screen::rx::ScreenReceiverSinkBox> {
         self.report.lock().unwrap().screen_opened += 1;
         // Phase 2：真实收流——观测 sink（配置/帧统计 + Annex-B 结构校验）
-        Ok(Box::new(LabScreenSink { report: self.report.clone() }))
+        Ok(Box::new(LabScreenSink { report: self.report.clone(), alt: false }))
+    }
+
+    async fn open_alt_screen(
+        &mut self,
+        _latency: Duration,
+        uuid: Option<String>,
+    ) -> RtspResult<catplay_carplay::screen::rx::ScreenReceiverSinkBox> {
+        // 仪表显示屏的第二路屏幕流：统计与主屏分开设
+        let mut r = self.report.lock().unwrap();
+        r.alt_screen_opened += 1;
+        r.alt_screen_uuid = uuid;
+        Ok(Box::new(LabScreenSink { report: self.report.clone(), alt: true }))
     }
 
     async fn open_audio(
@@ -420,6 +496,19 @@ impl EventReconciler for LabSink {
 /// 结构校验（配置与帧都应以起始码开头）。真车对应物是车机的屏幕渲染管线。
 struct LabScreenSink {
     report: Arc<Mutex<CarReport>>,
+    /// `true` = 第二路屏幕流（仪表显示屏），统计写进 `alt_screen`。
+    alt: bool,
+}
+
+impl LabScreenSink {
+    /// 本路屏幕流的统计。
+    fn stats(alt: bool, report: &mut CarReport) -> &mut ScreenStats {
+        if alt {
+            &mut report.alt_screen
+        } else {
+            &mut report.screen
+        }
+    }
 }
 
 #[async_trait]
@@ -430,24 +519,26 @@ impl catplay_carplay::screen::rx::ScreenReceiverSink for LabScreenSink {
 
     async fn set_avcc_config(&mut self, config: catplay_carplay::video::AvccConfigExtended) -> RtspResult<()> {
         let mut r = self.report.lock().unwrap();
-        r.screen.configs += 1;
-        r.screen.config_size = Some(config.avcc.sps_pps.len());
-        r.screen.config_wh = Some((config.width, config.height));
+        let s = Self::stats(self.alt, &mut r);
+        s.configs += 1;
+        s.config_size = Some(config.avcc.sps_pps.len());
+        s.config_wh = Some((config.width, config.height));
         if !aahost::video_pipeline::starts_with_start_code(&config.avcc.sps_pps) {
-            r.screen.annexb_errors += 1;
+            s.annexb_errors += 1;
         }
         Ok(())
     }
 
     async fn process_frame(&mut self, frame: catplay_carplay::video::EncodedVideoFrame) -> RtspResult<()> {
         let mut r = self.report.lock().unwrap();
-        r.screen.frames += 1;
-        r.screen.bytes += frame.data.len();
+        let s = Self::stats(self.alt, &mut r);
+        s.frames += 1;
+        s.bytes += frame.data.len();
         if frame.is_keyframe == Some(true) {
-            r.screen.keyframes += 1;
+            s.keyframes += 1;
         }
         if !aahost::video_pipeline::starts_with_start_code(&frame.data) {
-            r.screen.annexb_errors += 1;
+            s.annexb_errors += 1;
         }
         Ok(())
     }

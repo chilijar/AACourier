@@ -22,6 +22,7 @@ use catplay_carplay::carplay_tx::{
     AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError,
     AirPlayTransmitterProxy, AirPlayTransmitterProxyRef,
 };
+use catplay_carplay::msg::ControllerFeature;
 use catplay_hap::HomekitStorageRef;
 use uuid::Uuid;
 
@@ -87,8 +88,10 @@ async fn connect_inner(
     let bootstrap = AirPlayTransmitterBootstrap {
         homekit,
         peer_ip,
-        // W3 最小会话：不请求现代特征。Phase 2 按需加（AltScreen = 仪表视频 Phase 4）。
-        controller_features: vec![],
+        // 请求 altScreen（仪表显示屏）：车机支持并在应答里启用它之后，会话上才能
+        // 建立第二路屏幕流（stream 111）。车机不支持时这项不会被启用，会话不受
+        // 影响。其余现代特征暂不请求。
+        controller_features: vec![ControllerFeature::AltScreen],
         remote_homekit_id,
     };
     match tokio::time::timeout(timeout, AirPlayTransmitterProxy::connect(bootstrap)).await {

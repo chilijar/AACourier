@@ -207,3 +207,112 @@ async fn car_joining_a_running_phone_stream_gets_a_picture() {
     link.stop();
     car.shutdown().await;
 }
+
+/// 车机声明了仪表显示屏（第二路屏幕）：仪表画面经车机会话送到这块屏，主屏画面
+/// 照旧走主屏，两路各收各的。
+#[tokio::test]
+async fn car_with_a_cluster_display_receives_the_cluster_picture() {
+    use airplay::labcar::LabAltDisplay;
+
+    let hub = std::sync::Arc::new(ForwardHub::default());
+    let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
+    hub.set_input(Some(input_tx));
+    let (control_tx, _control_rx) = mpsc::channel::<aahost::session::SessionControl>();
+    hub.set_control(Some(control_tx));
+
+    let mut car = LabCar::spawn_full_with_alt(
+        LabMode::Lenient,
+        HomekitStorageFile::memory(),
+        Default::default(),
+        CarTunnelMode::Live,
+        LabAltDisplay::default(),
+    )
+    .expect("labcar");
+    let mut link = CarLink::spawn(CarLinkConfig {
+        target: CarTarget::Address(car.addr()),
+        pairing_file: None,
+        connect_timeout: Duration::from_secs(30),
+        discover_timeout: Duration::from_secs(5),
+        retry_min: Duration::from_millis(300),
+        retry_max: Duration::from_secs(2),
+        forward: Some(std::sync::Arc::clone(&hub)),
+    });
+    let opened = wait_until(Duration::from_secs(30), || {
+        let report = car.report();
+        report.alt_screen_opened == 1 && report.screen_opened == 1
+    })
+    .await;
+    assert!(opened, "车机应打开主屏与仪表屏两路屏幕流：{:?}", car.report());
+
+    // 车机先接入、手机后连上：两路画面流都从头开始发
+    let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
+    for (mid, body) in &video_msgs {
+        if let Some(ev) = video_event(2, *mid, body) {
+            assert!(hub.send_video(ev.clone()), "主屏画面应被收下");
+            assert!(hub.send_cluster(ev), "仪表画面应被收下");
+        }
+    }
+
+    let drawn = wait_until(Duration::from_secs(10), || {
+        let report = car.report();
+        report.screen.frames > 0 && report.alt_screen.frames > 0
+    })
+    .await;
+    assert!(drawn, "两路屏幕流都应收到画面：{:?}", car.report());
+    let report = car.report();
+    assert_eq!(report.alt_screen_uuid.as_deref(), Some("labcar-cluster"), "stream 111 应指向仪表屏");
+    assert_eq!(report.alt_screen.config_wh, Some((800, 480)));
+    assert!(report.alt_screen.keyframes >= 1, "以关键帧开头：{:?}", report.alt_screen);
+    assert_eq!(report.alt_screen.annexb_errors, 0, "{:?}", report.alt_screen);
+    assert_eq!(report.screen.frames, report.alt_screen.frames, "两路收到同样的画面");
+
+    link.stop();
+    car.shutdown().await;
+}
+
+/// 车机没有仪表显示屏：仪表画面丢弃，主屏照常，不报错。
+#[tokio::test]
+async fn car_without_a_cluster_display_ignores_the_cluster_picture() {
+    let hub = std::sync::Arc::new(ForwardHub::default());
+    let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
+    hub.set_input(Some(input_tx));
+
+    let mut car = LabCar::spawn_full(
+        LabMode::Lenient,
+        HomekitStorageFile::memory(),
+        Default::default(),
+        CarTunnelMode::Live,
+    )
+    .expect("labcar");
+    let mut link = CarLink::spawn(CarLinkConfig {
+        target: CarTarget::Address(car.addr()),
+        pairing_file: None,
+        connect_timeout: Duration::from_secs(30),
+        discover_timeout: Duration::from_secs(5),
+        retry_min: Duration::from_millis(300),
+        retry_max: Duration::from_secs(2),
+        forward: Some(std::sync::Arc::clone(&hub)),
+    });
+    let opened =
+        wait_until(Duration::from_secs(30), || car.report().screen_opened == 1).await;
+    assert!(opened, "车机应打开主屏的屏幕流：{:?}", car.report());
+
+    let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
+    for (mid, body) in &video_msgs {
+        if let Some(ev) = video_event(2, *mid, body) {
+            let _ = hub.send_video(ev.clone());
+            // 仪表画面：通道开了但没有转发泵读它，收不下多少也无妨
+            let _ = hub.send_cluster(ev);
+        }
+    }
+
+    let drawn =
+        wait_until(Duration::from_secs(10), || car.report().screen.frames > 0).await;
+    assert!(drawn, "主屏应收到画面：{:?}", car.report());
+    let report = car.report();
+    assert_eq!(report.alt_screen_opened, 0, "车机没有仪表屏，不应建立第二路屏幕流");
+    assert_eq!(report.alt_screen.frames, 0);
+
+    link.stop();
+    car.shutdown().await;
+}

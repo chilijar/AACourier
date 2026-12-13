@@ -107,7 +107,8 @@ impl Sinks {
             .name("cluster-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_video(cluster_rx, cluster, stats, VideoStream::Cluster, None)
+                let hub = Arc::clone(hub);
+                move || drain_video(cluster_rx, cluster, stats, VideoStream::Cluster, Some(hub))
             })
             .expect("spawn cluster sink");
 
@@ -197,9 +198,16 @@ fn drain_video(
                 let _ = f.write_all(bytes);
             }
         }
-        // 只有主屏画面进转发桥（仪表显示屏的第二路屏幕尚未接到 CarPlay 侧）
-        if let (Some(hub), VideoStream::Main) = (hub.as_ref(), stream) {
-            ForwardHub::send_video(hub, ev);
+        // 两路画面都进转发桥，各走各的登记位（仪表画面是否送到车机由车机决定）
+        if let Some(hub) = hub.as_ref() {
+            match stream {
+                VideoStream::Main => {
+                    ForwardHub::send_video(hub, ev);
+                }
+                VideoStream::Cluster => {
+                    ForwardHub::send_cluster(hub, ev);
+                }
+            }
         }
     }
 }
@@ -343,8 +351,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 接了转发桥：主屏画面、音频、信件在计数之外还投给车机会话的通道；
-    /// 仪表显示屏的画面不进桥。
+    /// 接了转发桥：主屏画面、仪表显示屏画面、音频、信件在计数之外还投给车机会话
+    /// 各自的通道。
     #[test]
     fn drains_also_feed_the_forward_hub() {
         let hub = Arc::new(ForwardHub::default());
@@ -359,7 +367,8 @@ mod tests {
         drain_video(vrx, None, Arc::clone(&stats), VideoStream::Main, Some(Arc::clone(&hub)));
         drain_video(crx, None, stats, VideoStream::Cluster, Some(Arc::clone(&hub)));
         assert!(feed.video.try_recv().is_ok(), "主屏画面进桥");
-        assert!(feed.video.try_recv().is_err(), "仪表显示屏画面不进桥");
+        assert!(feed.video.try_recv().is_err(), "仪表显示屏画面不进主屏的通道");
+        assert!(feed.cluster.try_recv().is_ok(), "仪表显示屏画面进桥");
 
         let (atx, arx) = mpsc::channel();
         atx.send(AudioEvent::Media { pts_us: 1, data: vec![1, 0] }).unwrap();

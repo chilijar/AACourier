@@ -40,17 +40,29 @@ async fn main() {
             .unwrap_or_else(|e| panic!("labcar: homekit 存储 {p} 打不开: {e}")),
         Err(_) => catplay_hap::HomekitStorageFile::memory(),
     };
-    let mut car = LabCar::spawn_full(
-        mode,
-        homekit.clone(),
-        Default::default(),
-        if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::SingleLetter },
-    )
+    // LABCAR_ALT：声明一块第二路屏幕（仪表显示屏）——验证仪表画面转发用
+    let alt_display = std::env::var("LABCAR_ALT").is_ok().then(airplay::labcar::LabAltDisplay::default);
+    let mut car = match &alt_display {
+        Some(alt) => LabCar::spawn_full_with_alt(
+            mode,
+            homekit.clone(),
+            Default::default(),
+            if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::Live },
+            alt.clone(),
+        ),
+        None => LabCar::spawn_full(
+            mode,
+            homekit.clone(),
+            Default::default(),
+            if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::SingleLetter },
+        ),
+    }
     .unwrap_or_else(|e| panic!("labcar: {e}"));
     println!(
-        "[labcar] 模式 {mode:?}（隧道：{}），监听 {}（等 courier-air-demo 连接）",
+        "[labcar] 模式 {mode:?}（隧道：{}），监听 {}（等 courier-air-demo 连接）{}",
         if seq { "序列" } else { "单封信" },
-        car.addr()
+        car.addr(),
+        if alt_display.is_some() { "，已声明仪表显示屏" } else { "" }
     );
 
     // mDNS 自播（LABCAR_ANNOUNCE=iface[,ip]）：把 labcar 广播成 _airplay._tcp
