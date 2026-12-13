@@ -55,6 +55,9 @@ pub struct Config {
     pub cluster_display: bool,
     /// 仪表显示屏视频落盘文件（Annex-B，每次会话覆盖；形态与 `video_dump` 相同）。
     pub cluster_dump: Option<PathBuf>,
+    /// 经车机会话转发 AA 侧的四路数据（主屏画面、声音、导航信件、车机输入回传）。
+    /// 须与 `car` 同用；不给则车机会话只握手。
+    pub car_forward: bool,
 }
 
 impl Default for Config {
@@ -79,6 +82,7 @@ impl Default for Config {
             car_pairing: None,
             cluster_display: false,
             cluster_dump: None,
+            car_forward: false,
         }
     }
 }
@@ -116,6 +120,8 @@ CarPlay 连线（第二步第一段：连上车机并完成 iAP2 握手，不发
   --car-iface <iface>   auto 发现用的网络接口（默认 wlan0）
   --car-pairing <file>  配对记录文件（本机身份 + 已配对车机）；不给 = 仅内存，
                         进程重启后要重新配对
+  --car-forward         经车机会话转发收到的画面、声音、导航信件，并把车机
+                        按键回传手机（须与 --car 同用；仪表画面暂不转发）
   -h, --help            本说明";
 
 /// 解析 `--link` 的值。
@@ -183,6 +189,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
             "--car" => car = Some(value("--car")?),
             "--car-iface" => car_iface = Some(value("--car-iface")?),
             "--car-pairing" => cfg.car_pairing = Some(PathBuf::from(value("--car-pairing")?)),
+            "--car-forward" => cfg.car_forward = true,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("未知参数 {other:?}\n\n{USAGE}")),
         }
@@ -190,6 +197,9 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     cfg.link = parse_link(link.as_deref().unwrap_or("adb"), local_port, bringup)?;
     if cfg.developer_identity.is_none() {
         cfg.developer_identity = Some(matches!(cfg.link, LinkStrategy::Adb { .. }));
+    }
+    if cfg.car_forward && car.is_none() {
+        return Err("--car-forward 须与 --car 同用".into());
     }
     cfg.car = match (car.as_deref(), car_iface) {
         (None, None) => None,
@@ -303,6 +313,8 @@ mod tests {
         assert!(parse_args(&args(&["--car", "bogus"])).is_err(), "地址不合法");
         assert!(parse_args(&args(&["--car-iface", "eth0"])).is_err(), "接口须搭配 --car auto");
         assert!(parse_args(&args(&["--car", "10.0.0.1:7000", "--car-iface", "eth0"])).is_err(), "固定地址不接受接口");
+        assert!(parse_args(&args(&["--car-forward"])).is_err(), "转发须有车机");
+        assert!(parse_args(&args(&["--car", "auto", "--car-forward"])).unwrap().car_forward);
     }
 
     /// 开发者身份默认按建链方式自动：adb（开发验证）开，量产形态关；可被

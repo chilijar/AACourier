@@ -10,10 +10,13 @@
 //!            ─▶ 关闭 ─▶ 退避 ─▶ 重连（连上后退避复位）
 //! ```
 //!
-//! 视频 / 音频 / 信件 / 反向输入四路出口接到这条会话上是第二步的后续工作。
+//! 配了 [`CarLinkConfig::forward`] 时，会话上跑的不是只握手的隧道，而是转发泵
+//! （[`airplay::tunnel::run_full`]）：主屏画面 → 屏幕流、音频 → 媒体 / 导航流、
+//! 导航信件 → iAP2 控制隧道、车机按键与触摸 → 手机的输入通道；数据经
+//! [`crate::forward::ForwardHub`] 从 AA 侧送来。仪表显示屏的画面不在此列。
+//!
 //! 对端可以是实验室车机（[`airplay::labcar`]）或真实车机，本模块不区分；
-//! 会话引导由 [`airplay::client`] 完成，隧道握手由 [`airplay::tunnel::run_idle`]
-//! 完成（与信件隧道同一套引擎）。
+//! 会话引导由 [`airplay::client`] 完成，隧道握手由 [`airplay::tunnel`] 完成。
 //!
 //! 收尾只用 drop，不调 catplay 的 `shutdown()`（其 abort→await().unwrap()
 //! 会因 JoinError::Cancelled 恐慌——vendor 已知问题，零改动原则下绕开）。
@@ -27,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::forward::ForwardHub;
 use airplay::client::{self, Session, SessionSummary};
 use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
 use uuid::Uuid;
@@ -48,7 +52,7 @@ pub enum CarTarget {
 }
 
 /// 连线配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CarLinkConfig {
     /// 车机定位方式。
     pub target: CarTarget,
@@ -62,6 +66,9 @@ pub struct CarLinkConfig {
     /// 重连退避的起点与上限（逐次倍增）。
     pub retry_min: Duration,
     pub retry_max: Duration,
+    /// 给出即在车机会话上转发 AA 侧的四路数据（画面 / 声音 / 信件 / 反向输入）；
+    /// `None` = 只握手，不发送任何内容。
+    pub forward: Option<Arc<ForwardHub>>,
 }
 
 impl CarTarget {
@@ -90,13 +97,15 @@ pub enum TunnelStage {
 pub enum CarStatus {
     /// 正在建立会话（第 n 次尝试，从 1 起）。
     Connecting { attempt: u32 },
-    /// 会话在线。`subscribed` = 车机已订阅导航信件（本段不投递，仅记录）。
+    /// 会话在线。`subscribed` = 车机已订阅导航信件；`forwarding` = 这条会话
+    /// 在转发 AA 侧数据（此时握手进度不单独跟踪）。
     Connected {
         since: Instant,
         summary: SessionSummary,
         endpoint: String,
         stage: TunnelStage,
         subscribed: bool,
+        forwarding: bool,
     },
     /// 会话断开（或从未连上），等待重连。
     Retrying { attempt: u32, wait: Duration, reason: String },
@@ -208,13 +217,14 @@ fn run(
                             endpoint: endpoint.clone(),
                             stage: TunnelStage::Handshaking,
                             subscribed: false,
+                            forwarding: cfg.forward.is_some(),
                         },
                     );
                     eprintln!(
                         "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
                         summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
                     );
-                    hold(&session, &stop, &status).await
+                    hold(&session, &stop, &status, cfg.forward.as_ref()).await
                 }
                 Err(error) => {
                     eprintln!("[aacourier] 车机连接未成：{}", clip(&error));
@@ -257,8 +267,22 @@ impl std::fmt::Display for HoldEnd {
     }
 }
 
-/// 在线保持：跑 iAP2 控制隧道（只握手），直到会话关闭或收到停止请求。
-async fn hold(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarStatus>>) -> HoldEnd {
+/// 在线保持：跑 iAP2 控制隧道，直到会话关闭或收到停止请求。配了转发则跑
+/// 转发泵，否则只握手。
+async fn hold(
+    session: &Session,
+    stop: &AtomicBool,
+    status: &Arc<Mutex<CarStatus>>,
+    forward: Option<&Arc<ForwardHub>>,
+) -> HoldEnd {
+    match forward {
+        Some(hub) => hold_forward(session, stop, status, hub).await,
+        None => hold_idle(session, stop, status).await,
+    }
+}
+
+/// 在线保持（只握手）：直到会话关闭或收到停止请求。
+async fn hold_idle(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarStatus>>) -> HoldEnd {
     let tunnel = airplay::tunnel::run_idle(session, TUNNEL_FOREVER, |report| on_tunnel_progress(status, report));
     tokio::pin!(tunnel);
     let result = tokio::select! {
@@ -270,6 +294,74 @@ async fn hold(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarStatus
         Err(error) => HoldEnd::Closed(error.to_string()),
         // run_idle 的循环只经错误出口离开；走到这里意味着上游改了语义
         Ok(_) => HoldEnd::Closed("iAP2 隧道结束".into()),
+    }
+}
+
+/// 转发泵一次会话内最多重新起几次。泵正常收尾（车机停订导航信件等）时
+/// 会话还在，重新握手即可继续；但不停收尾说明对端有问题，不如重连。
+const MAX_PUMP_RESTARTS: u32 = 5;
+/// 转发泵两次运行之间的间隔。
+const PUMP_RESTART_WAIT: Duration = Duration::from_secs(1);
+
+/// 在线保持（转发）：在会话上跑转发泵，直到会话关闭或收到停止请求。
+async fn hold_forward(
+    session: &Session,
+    stop: &AtomicBool,
+    _status: &Arc<Mutex<CarStatus>>,
+    hub: &Arc<ForwardHub>,
+) -> HoldEnd {
+    let mut restarts: u32 = 0;
+    loop {
+        // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
+        let feed = hub.open();
+        let bridge = feed.input_rx;
+        let hub_for_input = Arc::clone(hub);
+        std::thread::spawn(move || {
+            for event in bridge {
+                if !hub_for_input.send_input(event) {
+                    // AA 会话已结束：余下的输入无处可去
+                    break;
+                }
+            }
+        });
+        let pump = airplay::tunnel::run_full(
+            session,
+            feed.letters,
+            Some((feed.video, airplay::video::VideoRelayConfig::default())),
+            Some(feed.input_tx),
+            Some(feed.audio),
+            TUNNEL_FOREVER,
+        );
+        tokio::pin!(pump);
+        let result = tokio::select! {
+            result = &mut pump => result,
+            _ = wait_stop(stop) => {
+                hub.close();
+                return HoldEnd::Stopped;
+            }
+        };
+        hub.close();
+        match result {
+            Ok(report) => {
+                eprintln!(
+                    "[aacourier] 转发泵收尾：画面 {} 帧、导航信件 {} 条、音频 媒体 {}/导航 {} 样本",
+                    report.video.frames_pushed,
+                    report.tunnel.letters_sent,
+                    report.audio.media_samples,
+                    report.audio.guidance_samples
+                );
+                restarts += 1;
+                if restarts > MAX_PUMP_RESTARTS {
+                    return HoldEnd::Closed("转发泵反复收尾".into());
+                }
+                wait_stop_for(stop, PUMP_RESTART_WAIT).await;
+                if stopped(stop) {
+                    return HoldEnd::Stopped;
+                }
+            }
+            Err(airplay::tunnel::TunnelError::Closed) => return HoldEnd::Closed("车机端会话关闭".into()),
+            Err(error) => return HoldEnd::Closed(error.to_string()),
+        }
     }
 }
 
@@ -432,13 +524,14 @@ impl PairingNote {
 fn snapshot_of(status: &CarStatus) -> String {
     match status {
         CarStatus::Connecting { attempt } => format!("车机 连接中（第 {attempt} 次）"),
-        CarStatus::Connected { since, summary, stage, subscribed, .. } => {
+        CarStatus::Connected { since, summary, stage, subscribed, forwarding, .. } => {
             let tunnel = match stage {
                 TunnelStage::Handshaking => "iAP2 握手中".to_string(),
                 TunnelStage::Identified => "iAP2 已识别".to_string(),
                 TunnelStage::Authenticated if *subscribed => "iAP2 已认证，车机已订阅导航".to_string(),
                 TunnelStage::Authenticated => "iAP2 已认证".to_string(),
             };
+            let tunnel = if *forwarding { "转发中（画面 / 声音 / 导航信件）".to_string() } else { tunnel };
             format!(
                 "车机 已在线 {}s（{} {}，{} 个显示，{tunnel}）",
                 since.elapsed().as_secs(),
@@ -498,6 +591,7 @@ mod tests {
             discover_timeout: Duration::from_secs(5),
             retry_min: Duration::from_secs(1),
             retry_max: Duration::from_secs(20),
+            forward: None,
         }
     }
 
@@ -556,6 +650,7 @@ mod tests {
             endpoint: "127.0.0.1:7000".into(),
             stage: TunnelStage::Handshaking,
             subscribed: false,
+            forwarding: false,
         };
         let text = snapshot_of(&connected);
         assert!(text.contains("iAP2 握手中"), "{text}");

@@ -16,6 +16,7 @@ use aahost::session::SessionEnd;
 
 use crate::carlink::{CarLink, CarLinkConfig, CarLinkHandle};
 use crate::config::Config;
+use crate::forward::ForwardHub;
 use crate::sinks::Sinks;
 
 /// 握手 / 单次等待手机连入的时限（真机握手远小于 1s；对端楔死时不应久等）。
@@ -66,10 +67,13 @@ impl From<&LinkStats> for RunSummary {
 pub fn run(cfg: Config) -> RunSummary {
     let stats = Sinks::new();
     let state = Arc::new(LinkState::default());
+    // AA 侧出口 → 车机会话的转发桥（未配 --car-forward 时桥上没有车机会话，
+    // 事件只落盘与计数）
+    let hub = Arc::new(ForwardHub::default());
     // CarPlay 连线（--car）：独立线程，与下面的 AA 建链互不影响。这一段
     // 只连车机并完成 iAP2 握手；四路出口接到这条会话上是第二步的后续工作。
     let mut car = cfg.car.as_ref().map(|target| {
-        eprintln!("[aacourier] CarPlay 连线启动：{}（只连接并握手，不发送媒体）", target.describe());
+        eprintln!("[aacourier] CarPlay 连线启动：{}", target.describe());
         CarLink::spawn(CarLinkConfig {
             target: target.clone(),
             pairing_file: cfg.car_pairing.clone(),
@@ -77,8 +81,12 @@ pub fn run(cfg: Config) -> RunSummary {
             discover_timeout: CAR_DISCOVER_TIMEOUT,
             retry_min: CAR_RETRY_MIN,
             retry_max: CAR_RETRY_MAX,
+            forward: cfg.car_forward.then(|| Arc::clone(&hub)),
         })
     });
+    if cfg.car_forward {
+        eprintln!("[aacourier] 转发开启：主屏画面、声音、导航信件经车机会话送出，车机按键回传手机");
+    }
     let car_handle: Option<CarLinkHandle> = car.as_ref().map(CarLink::handle);
     {
         let heartbeat_cfg = cfg.clone();
@@ -92,8 +100,9 @@ pub fn run(cfg: Config) -> RunSummary {
 
     // 车机侧输入注入（车机按键 / 触摸的模拟入口；真车上由 CarPlay HID 通路
     // 喂同一个入口）。发送端按会话更换，断开期间的输入直接丢弃。
+    // 车机按键（转发泵解码后）与注入文件共用这一个入口
     let input_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>>> =
-        Arc::new(Mutex::new(None));
+        Arc::clone(&hub.input);
     if let Some(path) = cfg.input_file.clone() {
         crate::input::spawn(path, Arc::clone(&input_tx));
         eprintln!("[aacourier] 车机输入注入：监听文件 {}", cfg.input_file.as_ref().unwrap().display());
@@ -139,7 +148,7 @@ pub fn run(cfg: Config) -> RunSummary {
             session.set_input_rx(rx);
             *input_tx.lock().unwrap() = Some(tx);
         }
-        stats.attach(&cfg, &mut session);
+        stats.attach(&cfg, &mut session, &hub);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
         let nth = sup.stats.sessions;
         eprintln!(

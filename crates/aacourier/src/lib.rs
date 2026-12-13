@@ -30,6 +30,7 @@
 
 pub mod carlink;
 pub mod config;
+pub mod forward;
 pub mod daemon;
 pub mod input;
 pub mod sinks;

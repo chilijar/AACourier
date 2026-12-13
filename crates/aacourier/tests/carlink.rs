@@ -29,6 +29,7 @@ fn config(addr: SocketAddr) -> CarLinkConfig {
         discover_timeout: Duration::from_secs(5),
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
+        forward: None,
     }
 }
 

@@ -11,7 +11,7 @@ airplay = { path = "../airplay" }
 catplay_carplay = { path = "../../vendor/catplay/carplay/catplay_carplay", features = ["tx"] }
 catplay_hap = { path = "../../vendor/catplay/core/catplay_hap" }
 rgi = { path = "../rgi" }
-tokio = { version = "1.48", features = ["rt", "time"] }
+tokio = { version = "1.48", features = ["rt", "sync", "time"] }
 uuid = { version = "1", default-features = false, features = ["v4", "rng-rand"] }
 
 [dev-dependencies]

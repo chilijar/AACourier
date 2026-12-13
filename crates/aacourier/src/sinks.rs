@@ -17,6 +17,7 @@ use aahost::video_pipeline::VideoEvent;
 use aahost::AaHostSession;
 
 use crate::config::Config;
+use crate::forward::ForwardHub;
 
 /// 运行计数（心跳与收尾报告的数据源）。
 #[derive(Debug, Default)]
@@ -77,10 +78,11 @@ impl Sinks {
         Self { stats: Arc::new(Stats::default()) }
     }
 
-    /// 把三路出口接到会话上并启动排空线程。
+    /// 把四路出口接到会话上并启动排空线程。
     ///
-    /// 落盘文件打不开不算失败——记一行后继续（接收与计数照常）。
-    pub fn attach(&self, cfg: &Config, session: &mut AaHostSession) {
+    /// 落盘文件打不开不算失败——记一行后继续（接收与计数照常）。主屏画面、
+    /// 音频与导航信件同时投给转发桥（没有车机会话时桥自行丢弃）。
+    pub fn attach(&self, cfg: &Config, session: &mut AaHostSession, hub: &Arc<ForwardHub>) {
         let (video_tx, video_rx) = mpsc::channel();
         let (cluster_tx, cluster_rx) = mpsc::channel();
         let (audio_tx, audio_rx) = mpsc::channel();
@@ -95,7 +97,8 @@ impl Sinks {
             .name("video-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_video(video_rx, video, stats, VideoStream::Main)
+                let hub = Arc::clone(hub);
+                move || drain_video(video_rx, video, stats, VideoStream::Main, Some(hub))
             })
             .expect("spawn video sink");
 
@@ -104,7 +107,7 @@ impl Sinks {
             .name("cluster-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_video(cluster_rx, cluster, stats, VideoStream::Cluster)
+                move || drain_video(cluster_rx, cluster, stats, VideoStream::Cluster, None)
             })
             .expect("spawn cluster sink");
 
@@ -119,7 +122,8 @@ impl Sinks {
             .name("audio-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_audio(audio_rx, audio, stats)
+                let hub = Arc::clone(hub);
+                move || drain_audio(audio_rx, audio, stats, Some(hub))
             })
             .expect("spawn audio sink");
 
@@ -128,7 +132,8 @@ impl Sinks {
             .name("letters-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_letters(letter_rx, letters, stats)
+                let hub = Arc::clone(hub);
+                move || drain_letters(letter_rx, letters, stats, Some(hub))
             })
             .expect("spawn letters sink");
     }
@@ -169,25 +174,32 @@ fn drain_video(
     mut out: Option<File>,
     stats: Arc<Stats>,
     stream: VideoStream,
+    hub: Option<Arc<ForwardHub>>,
 ) {
     let (frames, keyframes, bytes_total) = match stream {
         VideoStream::Main => (&stats.video_frames, &stats.video_keyframes, &stats.video_bytes),
         VideoStream::Cluster => (&stats.cluster_frames, &stats.cluster_keyframes, &stats.cluster_bytes),
     };
     for ev in rx {
-        let (bytes, keyframe) = match &ev {
-            VideoEvent::Config(sps) => (sps.as_slice(), None),
-            VideoEvent::Frame { data, is_keyframe, .. } => (data.as_slice(), Some(*is_keyframe)),
-        };
-        if let Some(kf) = keyframe {
-            Stats::bump(frames, 1);
-            if kf {
-                Stats::bump(keyframes, 1);
+        {
+            let (bytes, keyframe) = match &ev {
+                VideoEvent::Config(sps) => (sps.as_slice(), None),
+                VideoEvent::Frame { data, is_keyframe, .. } => (data.as_slice(), Some(*is_keyframe)),
+            };
+            if let Some(kf) = keyframe {
+                Stats::bump(frames, 1);
+                if kf {
+                    Stats::bump(keyframes, 1);
+                }
+            }
+            Stats::bump(bytes_total, bytes.len() as u64);
+            if let Some(f) = out.as_mut() {
+                let _ = f.write_all(bytes);
             }
         }
-        Stats::bump(bytes_total, bytes.len() as u64);
-        if let Some(f) = out.as_mut() {
-            let _ = f.write_all(bytes);
+        // 只有主屏画面进转发桥（仪表显示屏的第二路屏幕尚未接到 CarPlay 侧）
+        if let (Some(hub), VideoStream::Main) = (hub.as_ref(), stream) {
+            ForwardHub::send_video(hub, ev);
         }
     }
 }
@@ -196,18 +208,24 @@ fn drain_audio(
     rx: mpsc::Receiver<AudioEvent>,
     mut out: Option<(Option<File>, Option<File>)>,
     stats: Arc<Stats>,
+    hub: Option<Arc<ForwardHub>>,
 ) {
     for ev in rx {
-        let (is_media, data) = match &ev {
-            AudioEvent::Media { data, .. } => (true, data),
-            AudioEvent::Guidance { data, .. } => (false, data),
-        };
-        let counter = if is_media { &stats.audio_media_events } else { &stats.audio_guidance_events };
-        Stats::bump(counter, 1);
-        let samples = if is_media { &stats.audio_media_samples } else { &stats.audio_guidance_samples };
-        Stats::bump(samples, (data.len() / 2) as u64);
-        if let Some((media, guidance)) = out.as_mut() {
-            let _ = if is_media { media.as_mut() } else { guidance.as_mut() }.map(|f| f.write_all(data));
+        {
+            let (is_media, data) = match &ev {
+                AudioEvent::Media { data, .. } => (true, data),
+                AudioEvent::Guidance { data, .. } => (false, data),
+            };
+            let counter = if is_media { &stats.audio_media_events } else { &stats.audio_guidance_events };
+            Stats::bump(counter, 1);
+            let samples = if is_media { &stats.audio_media_samples } else { &stats.audio_guidance_samples };
+            Stats::bump(samples, (data.len() / 2) as u64);
+            if let Some((media, guidance)) = out.as_mut() {
+                let _ = if is_media { media.as_mut() } else { guidance.as_mut() }.map(|f| f.write_all(data));
+            }
+        }
+        if let Some(hub) = hub.as_ref() {
+            ForwardHub::send_audio(hub, ev);
         }
     }
 }
@@ -226,13 +244,21 @@ fn letter_line(letter: &rgi::Letter) -> String {
     format!("{} maneuvers={} lanes={} msgs=[{}]", ts, letter.maneuvers.len(), letter.lanes.len(), msgs.join(", "))
 }
 
-fn drain_letters(rx: mpsc::Receiver<rgi::Letter>, mut out: Option<File>, stats: Arc<Stats>) {
+fn drain_letters(
+    rx: mpsc::Receiver<rgi::Letter>,
+    mut out: Option<File>,
+    stats: Arc<Stats>,
+    hub: Option<Arc<ForwardHub>>,
+) {
     for letter in rx {
         Stats::bump(&stats.letters, 1);
         let line = letter_line(&letter);
         eprintln!("[aacourier] 信件 {line}");
         if let Some(f) = out.as_mut() {
             let _ = writeln!(f, "{line}");
+        }
+        if let Some(hub) = hub.as_ref() {
+            ForwardHub::send_letter(hub, letter);
         }
     }
 }
@@ -254,7 +280,7 @@ mod tests {
         tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0, 0, 0, 1, 0x65], is_keyframe: true }).unwrap();
         tx.send(VideoEvent::Frame { pts_us: 2, data: vec![0, 0, 0, 1, 0x41], is_keyframe: false }).unwrap();
         drop(tx);
-        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Main);
+        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Main, None);
         assert_eq!(std::fs::read(&path).unwrap(), vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0, 0, 0, 1, 0x41]);
         assert_eq!(stats.video_frames.load(Ordering::Relaxed), 2);
         assert_eq!(stats.video_keyframes.load(Ordering::Relaxed), 1);
@@ -274,7 +300,7 @@ mod tests {
         tx.send(AudioEvent::Media { pts_us: 1, data: vec![1, 0, 2, 0, 3, 0, 4, 0] }).unwrap();
         tx.send(AudioEvent::Guidance { pts_us: 2, data: vec![9, 0, 8, 0] }).unwrap();
         drop(tx);
-        drain_audio(rx, Some((open(&media_path, false), open(&guidance_path, false))), Arc::clone(&stats));
+        drain_audio(rx, Some((open(&media_path, false), open(&guidance_path, false))), Arc::clone(&stats), None);
         assert_eq!(std::fs::read(&media_path).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
         assert_eq!(std::fs::read(&guidance_path).unwrap(), vec![9, 0, 8, 0]);
         assert_eq!(stats.audio_media_events.load(Ordering::Relaxed), 1);
@@ -291,7 +317,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0; 10], is_keyframe: false }).unwrap();
         drop(tx);
-        drain_video(rx, None, Arc::clone(&stats), VideoStream::Main);
+        drain_video(rx, None, Arc::clone(&stats), VideoStream::Main, None);
         assert_eq!(stats.video_frames.load(Ordering::Relaxed), 1);
         let text = stats.snapshot();
         assert!(text.contains("视频 1 帧") && text.contains("0.0MB"), "{text}");
@@ -308,13 +334,44 @@ mod tests {
         tx.send(VideoEvent::Config(vec![0, 0, 0, 1, 0x67])).unwrap();
         tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0, 0, 0, 1, 0x65], is_keyframe: true }).unwrap();
         drop(tx);
-        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Cluster);
+        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Cluster, None);
         assert_eq!(std::fs::read(&path).unwrap(), vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65]);
         assert_eq!((stats.cluster_frames.load(Ordering::Relaxed), stats.cluster_keyframes.load(Ordering::Relaxed)), (1, 1));
         assert_eq!(stats.video_frames.load(Ordering::Relaxed), 0, "主屏计数不受影响");
         let text = stats.snapshot();
         assert!(text.contains("仪表视频 1 帧（关键帧 1）"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 接了转发桥：主屏画面、音频、信件在计数之外还投给车机会话的通道；
+    /// 仪表显示屏的画面不进桥。
+    #[test]
+    fn drains_also_feed_the_forward_hub() {
+        let hub = Arc::new(ForwardHub::default());
+        let mut feed = hub.open();
+
+        let (vtx, vrx) = mpsc::channel();
+        let (ctx, crx) = mpsc::channel();
+        vtx.send(VideoEvent::Frame { pts_us: 1, data: vec![0; 10], is_keyframe: false }).unwrap();
+        ctx.send(VideoEvent::Frame { pts_us: 2, data: vec![0; 10], is_keyframe: false }).unwrap();
+        drop((vtx, ctx));
+        let stats = Arc::new(Stats::default());
+        drain_video(vrx, None, Arc::clone(&stats), VideoStream::Main, Some(Arc::clone(&hub)));
+        drain_video(crx, None, stats, VideoStream::Cluster, Some(Arc::clone(&hub)));
+        assert!(feed.video.try_recv().is_ok(), "主屏画面进桥");
+        assert!(feed.video.try_recv().is_err(), "仪表显示屏画面不进桥");
+
+        let (atx, arx) = mpsc::channel();
+        atx.send(AudioEvent::Media { pts_us: 1, data: vec![1, 0] }).unwrap();
+        drop(atx);
+        drain_audio(arx, None, Arc::new(Stats::default()), Some(Arc::clone(&hub)));
+        assert!(matches!(feed.audio.try_recv(), Ok(AudioEvent::Media { .. })));
+
+        let (ltx, lrx) = mpsc::channel();
+        ltx.send(rgi::letter::fixed_letter()).unwrap();
+        drop(ltx);
+        drain_letters(lrx, None, Arc::new(Stats::default()), Some(Arc::clone(&hub)));
+        assert!(feed.letters.try_recv().is_ok(), "信件进桥");
     }
 
     /// 信件日志行：编码后的消息 ID 与字节数。

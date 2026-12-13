@@ -30,6 +30,7 @@ async fn reconnects_when_car_comes_back() {
         discover_timeout: Duration::from_secs(5),
         retry_min: Duration::from_millis(300),
         retry_max: Duration::from_secs(2),
+        forward: None,
     };
     let mut link = CarLink::spawn(cfg);
     let first = support::wait_for(&link, Duration::from_secs(30), is_connected).await;
