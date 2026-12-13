@@ -13,8 +13,11 @@
 
 当前阶段：**pi 类 Linux 开发板形态**（2026-12-13 转向）。第一步 = AA 无感建链 +
 接收能力（常驻守护进程 `aacourier`，**已完成并在模拟器真机链路验收**）；
-第二步 = CarPlay 通道（未开始）。1a/1b/1c 的实验室闭环（固定信件 / 假导航
-回放 / 真数据上 HUD）见 PLAN.md。
+第二步 = CarPlay 通道，分两段：第一段 = 连线（守护进程以手机角色连车机，
+建立 AirPlay 会话并完成 iAP2 控制隧道握手，配对记录落盘、断线重连，`--car`
+开启，**已完成并在实验室车机验证**，不发送媒体和信件）；第二段 = 把四路
+出口接到这条会话上（未开始）。1a/1b/1c 的实验室闭环
+（固定信件 / 假导航回放 / 真数据上 HUD）见 PLAN.md。
 
 ## 技术栈
 
@@ -52,7 +55,9 @@ crates/
 ├── testcar/   # 假车机：TCP 车机角色（握手→订阅→信件逐项语义校验→停订）
 ├── refcar/    # 参照车机：carplayd 对拍，接受我们的完整协议栈
 ├── aacourier/ # **守护进程**（pi 板部署形态）：组装无感建链 + 会话 + 四路
-│              #   接收出口（视频/音频/信件落盘与计数、车机按键注入文件）
+│              #   接收出口（视频/音频/信件落盘与计数、车机按键注入文件）；
+│              #   carlink.rs = CarPlay 连线（定位车机 / 配对记录落盘 +
+│              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连）
 ├── courier/   # Courier 客户端：TCP 实验室模式 demo
 └── vendor/    # catplay 树（路径依赖，exclude 出测试面）+ carplayd 元数据
 ```
@@ -143,6 +148,13 @@ crates/
   被强制。
 - catplay `Proxy::shutdown` 的 abort→unwrap 恐慌 bug：demo/测试用 drop 收尾
   绕开（零 vendor 改动原则）。
+- **车机在 AirPlay 会话建立后立刻发起 iAP2 链路握手并等待识别与认证**
+  （2026-12-13 实验室车机实测）：不应答它就每秒重发数十帧 SYN
+  （`ff 55 02 00 ee 10`）。所以"连上车机"必须包含 iAP2 握手——
+  `airplay::tunnel::run_idle`（只握手、不投递）。
+- **对端消失时 catplay tx 的命令队列不报"关闭"**：`pop_command()` 一直挂起
+  而不是返回 `None`（2026-12-13 实测），可靠的结束信号只有会话关闭事件
+  `AirPlayTransmitter::closed()`——长驻的隧道泵必须同时监听它。
 
 ### 调试方法论
 
@@ -165,9 +177,12 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
-cargo test --workspace            # 全仓测试（当前 229 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 238 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
+#   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
+#     CarPlay 连线：以手机角色连车机，建立 AirPlay 会话并完成 iAP2 握手
+#     （auto = mDNS 发现；只连接，不发送媒体和信件）
 #   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
 #   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
 #   `key next` / `key play-pause` / `key voice` / `tap x,y` …
@@ -202,6 +217,12 @@ cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信
    守护进程同时运行时偶发"车侧帧数不足"；单独重跑稳定通过。
 7. 模拟器 AA 17.8 的 head unit server 可由服务 intent 免 UI 直启（须
    `adb root`；见「AA 侧」与 AGENTS.local.md）。
+8. **CarPlay 连线只在实验室车机上验证过**：真实车机的行为未测——首次配对
+   （`/pair-setup`）后重连是否走 `/pair-verify`、只握手不发送媒体的车机会话
+   会不会被车机断开，都要上车才知道。实验室里强制配对路径撞 catplay
+   rx 的会话锁（已知问题 1），所以"配对记录落盘 → 重连走快路径"是用预配对
+   的车机验证的（`crates/aacourier/tests/carlink.rs`）。`--car auto` 的
+   mDNS 发现在本机无法验证（WSL2 NAT 组播受限）。
 
 ## 构建与调试环境
 
