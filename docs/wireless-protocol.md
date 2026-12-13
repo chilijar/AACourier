@@ -174,7 +174,8 @@ ack/focus=SPECIFIC）；`ControlServiceChannel.cpp`（ch0 全 SPECIFIC）。
 
 ### 8.2 消息族与消息体（aasdk protobuf 权威）
 
-**Media（ch2 视频/ch4 媒体音频/ch5 导航语音，MediaMessageId）**：
+**Media（ch2 视频/ch4 导航播报/ch5 媒体音乐，MediaMessageId；通道语义
+2026-12-13 更正，见 §8.15）**：
 - 0x8000 SETUP（手机→HU）：`Setup{type: MediaCodecType}`——ch2=3(H264_BP)、
   ch4/5=1(AUDIO_PCM)
 - 0x8003 CONFIG（HU→手机）：`Config{status, max_unacked, configuration_indices}`
@@ -442,8 +443,8 @@ PTS 对齐：v1 = 到达时刻 + latency；AA 时戳（µs 单调）已在 Video
 ```text
 aahost ch4/ch5 ──DATA(0x0000)[8B 时戳][PCM i16 LE]──→ AudioEvent
                                                      │
-              setup_audio(MainAudio, Media,     PCM_48000_MONO)   ← ch4 媒体
-              setup_audio(AltAudio,  Default,  PCM_48000_STEREO) ← ch5 导航
+              setup_audio(MainAudio, Media,     PCM_48000_STEREO) ← ch5 媒体音乐
+              setup_audio(AltAudio,  Default,  PCM_48000_MONO)   ← ch4 导航播报
                                                      │ RelayRecorder.init(ring)
                                                      │ ring.write(样本)+control.start
                                                      ▼
@@ -457,8 +458,13 @@ aahost ch4/ch5 ──DATA(0x0000)[8B 时戳][PCM i16 LE]──→ AudioEvent
   建 PCM 环（生产者交 recorder），recorder 自主灌数据 + `control.start()`
   开传。本实现把环转交 `AudioPump`（事件到即写环；首事件 start；满环
   Partial 尾部丢弃计溢出）。
-- **ch5 = AltAudio**：CarPlay 的导航语音通道（媒体播主音、导航提示插
-  AltAudio——车机混音）。媒体/导航延迟 30ms（低延迟语音形态）。
+- **通道语义（2026-12-13 更正）**：本节初版把 ch4 标成"媒体"、ch5 标成
+  "导航"，方向反了——AA `AudioStreamType` 是 `GUIDANCE=1 / SYSTEM_AUDIO=2 /
+  MEDIA=3 / TELEPHONY=4`，SDR 的服务 4（ch4）声明类型 1 = 导航播报，服务 5
+  （ch5）声明类型 3 = 媒体音乐（DHU 623B 实抓同此）。真机实测：amapilot 的
+  TTS 播报走 ch4，浏览器里播放的音乐走 ch5。CarPlay 侧的配对已随之改正：
+  媒体音乐 → MainAudio（48k 双声道），导航播报 → AltAudio（单声道）；车机
+  `/info` 的流格式协商留待 CarPlay 第二步（真车未必同时接受这两种 PCM 形态）。
 - **labcar**：`open_audio` 返回观测 player（环 stat 增量计样本——零拷贝）。
 - **测试**：`audio_replay`（合成正弦 PCM fixture 67KB：媒体 6 事件/14.4k
   样本 + 导航 4 事件/19.2k 样本）——手机侧全入环零溢出，车侧双流开 +
@@ -532,3 +538,92 @@ app-debug.apk`（aarch64，含 libcourier.so ~19MB）。
 **顺带实证**：AA server 单连接槽 + probe 楔死行为在 force-stop 重启后
 **不重置**（状态毒化跨重启）；WiFi 自动入网/mDNS 在真机网络待验证
 （模拟器无真实 WiFi L2）。
+
+### 8.15 pi 板形态第一步：无感建链 + 接收（2026-12-13，模拟器真机链路验收）
+
+守护进程 `aacourier`（`crates/aacourier`）+ `aahost::link`。本节记录在
+模拟器 AA 17.8 上实测得到的事实；回归测试用 `crates/aahost/tests/` 里的
+假手机（AA 手机侧的独立实现，线格式与宿主侧各写各的）。
+
+**1. 建链前置动作（全部由 adb 形态自动完成）**
+
+| 动作 | 事实 |
+|---|---|
+| 拉起 head unit server | `am start-foreground-service -n com.google.android.projection.gearhead/.companion.DeveloperHeadUnitNetworkService`。组件 `exported=false`：**shell 身份**的 adbd 被拒（`Requires permission not exported from uid`），**root 身份**成功——userdebug 模拟器须先 `adb root`。成功后监听 `*:5277`，AA 设置页无须在前台 |
+| 手机服务器是否就绪 | `ss -tln` 里出现 `*:5277`（判定一律看端口，不看 `am` 的输出） |
+| 首连授权 | 新"车机身份"首次连接，手机弹 `PreflightPhoneWelcomeActivity`（TOS + 权限，`continue_button`）。不点则投影卡在加载；授权按身份各自保存，换身份会再弹。授权前启动的那个投影不干净——导航 App 到宿主的内部绑定失效（logcat：`Could not retrieve host while dispatching call updateTrip`），须重开投影 |
+| 模拟器冷启动后 | AA 的系统车机投影角色丢失，须 `cmd role add-role-holder android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead`（本仓不做，见 amapilot `scripts/dhu-connect.sh`） |
+
+**2. 什么时候需要回收对端**（force-stop AA 后重新拉起）
+
+| 会话如何结束 | 之后能否直接重连 |
+|---|---|
+| 我方正常关闭（到时限） | 能 |
+| 我方被 kill -9（TCP 被重置） | 能 |
+| 手机上的 AA 进程被杀 | 能（server 不再监听，重新拉起即可） |
+| 裸 TCP 连接占了手机唯一的连接槽 | 不能——真实会话握手超时；回收后恢复 |
+
+所以回收只在"握手失败"或"协议级结束"时做，是例外路径。实测：制造楔死后
+守护进程 10s 握手超时 → 自动回收 → 会话恢复。
+
+**3. 保活方向**（更正了 §8 里早先的假设）
+
+手机**不主动 ping** 车机——静屏 20s 采样：零 ping 帧、零视频帧（静止画面
+不编码）。保活由车机发起：每秒一个明文 ch0 的 `PING_REQUEST`（aasdk
+`ControlServiceChannel::sendPingRequest`，`EncryptionType::PLAIN`），手机回
+`PING_RESPONSE` 并回显时间戳。守护进程据此做停滞看门狗（ping 5s 无应答
+即结束会话）。首版看门狗按"10s 无入站帧"判定，静屏时必然误判——真机运行
+第一轮就暴露了，而假手机脚本里恰好自己加了每秒 ping，把问题掩盖掉；假手机
+已改为与真机一致。
+
+**4. 车机身份与侧载应用**
+
+SDR 身份为 `AACourier / courier-host` 时，AA 的 `CAR.VALIDATOR` 对侧载的
+amapilot 恒报 `Package DENIED`，车机桌面没有它的图块，其车机会话不会启动。
+身份改为 `Google / Desktop Head Unit`（aa-proxy-rs 的 developer mode 同款）
+后图块出现，点图块即启动车机会话（logcat：`session lifecycle ON_START ->
+carConnected=true`）。`AaHostSession::set_developer_identity(true)` 只换四个
+身份字段，服务集不变。此前能跑通 1c 全链是因为当时默认重放 DHU 的 SDR。
+
+**5. 车机按键 → 手机**（用户要求：CarPlay 能收到的按键尽量都翻译过来）
+
+- 全部经 ch3 `KeyEvent{keycode, down}`；键码 = AA `KeyCode` 枚举线值。
+- 翻译表 `aahost::input::HID_KEYS`：键盘页（方向、确认、返回、Home、退格、
+  制表、空格、字母、数字）+ Consumer 页（播放、暂停、播放暂停、下一曲、
+  上一曲、快进、快退、停止、录音；音量加减、静音；语音命令；导航指引；
+  16 位用法的主页 / 返回 / 搜索）。媒体键的用法值与 catplay 车机侧的媒体键
+  描述符一致（`catplay_hid/src/media_buttons.rs`：0xB0/0xB1/0xCD/0xB5/0xB6/
+  0x29E）。
+- SDR 的 `keycodes_supported` = DHU 实抓的 38 键码 ∪ 翻译表能产出的全部键码。
+- HID 解码器支持三种报文形态：1 字节原始用法码、2 字节小端 16 位用法、
+  1 字节数组索引（catplay 描述符，须显式开启）。按车机 `/info` 描述符自动
+  选择形态留待 CarPlay 第二步。
+- 真机实测（守护进程 `--input-file` 注入，效果看车机画面 / 收到的音频 /
+  手机音量）：
+
+| 注入 | 手机上的效果 |
+|---|---|
+| `key media`（65537） | 车机切到媒体应用（YouTube Music） |
+| `key nav`（65538） | 车机切回导航应用（amapilot） |
+| `key play-pause`（85） | 暂停 ⇄ 继续，音频流相应停止 / 恢复 |
+| `key next` / `key prev`（87 / 88） | 切换曲目（用 440 / 660 / 880 Hz 三段音频作"歌曲"，按收到音频的主频判定） |
+| `key pause` / `key play`（127 / 126） | 停止 / 恢复 |
+| `key volume-up` / `key volume-down`（24 / 25） | 手机媒体音量 +1 / −1 |
+| `key search`（84） | 打开 AA 的语音搜索浮层 |
+| `key voice`（最初译为 231） | 无反应——语音键改译为 84 |
+
+**6. 接收出口实测**
+
+- 视频：落盘的 Annex-B 流可完整解码。
+- 媒体音乐（ch5）：浏览器里播放的音频持续到达，48k 双声道。
+- 导航播报（ch4）：导航过程中 422 个事件。
+- 导航信件：真实导航 41 封——1 封机动更新（0x5202 + 0x5201）+ 距离倒数
+  （0x5201，379 → 279m）。
+
+**7. 复现要点（模拟器）**
+
+- 不要在投影期间手动拉起 amapilot 的手机主界面：车机连接态下它会盖住
+  分享确认框。分享流程：手机回到桌面 → 分享坐标给 `ShareReceiveActivity`
+  → 点"设为目的地" → 车机出现选路面板 → 点第一条路线。
+- 注入到 amapilot 地图上的搜索按钮（车机画面右上角）没有反应，原因未查；
+  车机桌面上的点击正常。

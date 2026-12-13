@@ -12,8 +12,9 @@
 族在注释/文档里的昵称 = **信件（letter）**。
 
 当前阶段：**pi 类 Linux 开发板形态**（2026-12-13 转向）。第一步 = AA 无感建链 +
-接收能力（常驻守护进程）；第二步 = CarPlay 通道。1a/1b/1c 的实验室闭环
-（固定信件 / 假导航回放 / 真数据上 HUD）见 PLAN.md。
+接收能力（常驻守护进程 `aacourier`，**已完成并在模拟器真机链路验收**）；
+第二步 = CarPlay 通道（未开始）。1a/1b/1c 的实验室闭环（固定信件 / 假导航
+回放 / 真数据上 HUD）见 PLAN.md。
 
 ## 技术栈
 
@@ -22,8 +23,9 @@
   `carplay-metadata`（RGI TLV，公有领域，反向适配）+ 自研（aahost/映射层/隧道）
 - prost（protobuf 编译，aahost 的 AA 控制消息）
 - openssl（aahost TLS 隧道，vendored——pi 交叉编译免系统依赖；aasdk 开发证书）
-- 部署形态：**pi 类 Linux 开发板上的原生守护进程**。同手机 APK 形态已移除
-  （2026-12-13，见 git 历史）；开发验证走模拟器 + adb（见「AA 侧」）
+- 部署形态：**pi 类 Linux 开发板上的原生守护进程**（`crates/aacourier`，
+  无外部运行时依赖）。同手机 APK 形态已移除（2026-12-13，见 git 历史）；
+  开发验证走模拟器 + adb（见「AA 侧」）
 
 ## 项目结构
 
@@ -34,19 +36,23 @@ crates/
 ├── iap2/      # 信封：链路层（link.rs：SOP 成帧/校验/seq-ack/SYN，真机抓包
 │              #   向量对齐）+ CourierSession 状态机（session.rs：流式收包/
 │              #   DETECT 容忍/0x5200-0x5203）+ identify/wifi（0x5702/0x5703）
-├── aahost/    # AA 宿主（"车机"角色，连本机 5277）：
+├── aahost/    # AA 宿主协议件（"车机"角色）：
 │              #   wire.rs（AA 信封成帧）、proto.rs（prost 编译的 aasdk
-│              #   protobuf 子集）、session.rs（会话状态机：版本→TLS→
-│              #   AUTH_COMPLETE→SDR→通道开→AV/音频焦点）、input.rs（
-│              #   反向输入 ch3 编码：Touch/Key 双族）、video_pipeline.rs
-│              #   （ch2→VideoEvent 纯管道）、nav_pipeline.rs（ch6→信件
-│              #   纯管道）、certs/（aasdk 开发证书）、fixtures/（DHU SDR
-│              #   + nav/video 回放序列）
+│              #   protobuf 子集）、session.rs（会话：版本→TLS→AUTH→SDR→
+│              #   通道开→四路出口；主动保活 + 停滞看门狗；开发者身份）、
+│              #   link.rs（**无感建链**：adb 自动拉起/首连授权/回收/重连
+│              #   的 supervisor，tcp 直连，listen 等手机连入）、input.rs
+│              #   （反向输入 ch3 编码 + CarPlay HID 按键翻译表）、
+│              #   video_pipeline / audio_pipeline / nav_pipeline（ch2/ch4+
+│              #   ch5/ch6 → 事件的纯管道）、tests/（mock phone：AA 手机侧
+│              #   的独立实现，零模拟器回归）、certs/、fixtures/
 ├── airplay/   # W3/W4 集成层：client（AirPlay 手机角色会话）、labcar（实验室
 │              #   车机）、input（HID 报文解码：触摸/dpad → InputEvent）、tunnel（AirPlay 会话内的 iAP2 控制隧道：识别/
 │              #   认证/订阅/信件投递 + run_script 假导航回放）
 ├── testcar/   # 假车机：TCP 车机角色（握手→订阅→信件逐项语义校验→停订）
 ├── refcar/    # 参照车机：carplayd 对拍，接受我们的完整协议栈
+├── aacourier/ # **守护进程**（pi 板部署形态）：组装无感建链 + 会话 + 四路
+│              #   接收出口（视频/音频/信件落盘与计数、车机按键注入文件）
 ├── courier/   # Courier 客户端：TCP 实验室模式 demo
 └── vendor/    # catplay 树（路径依赖，exclude 出测试面）+ carplayd 元数据
 ```
@@ -57,8 +63,10 @@ crates/
 
 ### AA 侧（aahost ↔ 手机 AA App）
 
-- **5277 连接方向**：AA App 是 TCP 服务端（监听 localhost:5277），车机端是
-  客户端。aahost 经 `adb forward tcp:5278 tcp:5277` 连入。
+- **5277 连接方向**：AA App 是 TCP 服务端（监听 `*:5277`），车机端是
+  客户端。会话层与连接方向无关；开发验证经 `adb forward tcp:5278 tcp:5277`
+  连入（`aahost::link` 的 adb 形态自动做）。AA 协议角色不随 TCP 方向变：
+  即使盒子作 TCP 服务端等手机连入，仍由车机端发 VERSION_REQUEST。
 - **信封**：`[1B channel][1B flags][2B BE length][payload]`（wire.rs，实抓
   字节向量对齐）。
 - **非零通道控制帧需要 CONTROL 位（flags=0x0f）**——仅 ENCRYPTED|BULK(0x0b)
@@ -80,8 +88,39 @@ crates/
   false（起始码被吃）。CODEC_CONFIG(0x0001) 体 = 纯 Annex-B SPS/PPS。
 - aahost 的 SDR 默认为**我方构造**（身份 AACourier，九服务形态与 DHU 623B
   实抓逐字段对齐）；`AASDR=dhu` 切回重放 `fixtures/dhu-sdr.bin`（A/B 基线）。
+- **开发版 head unit server 的三个前提**（2026-12-13 实测，`aahost::link`
+  的 adb 形态全部自动处理）：① 组件 `exported=false`——直启它的 `am start-
+  foreground-service` 只有 **root 的 adbd** 能成功（userdebug 模拟器先
+  `adb root`；shell 身份报 `Requires permission not exported`）；
+  ② 模拟器**冷启动后**须重设角色
+  `cmd role add-role-holder android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION
+  com.google.android.projection.gearhead`（amapilot `scripts/dhu-connect.sh`
+  的第 1 步；本仓的 supervisor 不做这一步）；③ 新"车机身份"首连时手机弹
+  授权页 `PreflightPhoneWelcomeActivity`，点 Continue 后须重开投影——
+  supervisor 检测到该页会自动点掉并回收重开。
+- **保活 ping 由车机发起**（2026-12-13 真机采样）：手机**不主动 ping** 车机
+  ——静屏 20s 内零 ping 帧、零视频帧（静止画面不编码）。车机每秒发明文
+  ch0 的 PING_REQUEST（aasdk `sendPingRequest` 同形态），手机回明文
+  PING_RESPONSE 回显时间戳。所以存活判定只能看"己方 ping 有无应答"；
+  "一段时间没有入站帧"在静屏时必然误判。
 - 手机服务器失败会话后**楔死**——重连前必须 force-stop AA App 重开 head
-  unit server。
+  unit server。TCP 层断开（正常关闭 / kill -9）不算失败会话，可直接重连
+  （2026-12-13 实测）；`aahost::link` 只在握手失败或协议级结束时回收。
+- **车机身份与侧载应用**：手机把 SDR 的 `make/model` 认作官方开发用机
+  （`Google` / `Desktop Head Unit`）时才允许**非 Play 安装**的应用出现在
+  车机桌面（`CAR.VALIDATOR` 否则恒 `Package DENIED`）。`AaHostSession::
+  set_developer_identity(true)` 只换这四个身份字段；守护进程在 adb 形态
+  默认开启，tcp/listen 形态默认关闭。换身份 = 新车机，会再弹一次首连授权。
+- **音频通道语义**：AA `AudioStreamType` 为 `GUIDANCE=1 / SYSTEM_AUDIO=2 /
+  MEDIA=3 / TELEPHONY=4`。SDR 服务 4（ch4）是**导航播报**（单声道 16k/48k），
+  服务 5（ch5）才是**媒体音乐**（48k 双声道）——与 DHU 623B 实抓一致。
+  2026-12-13 之前的代码把两者标反，已更正（`audio_pipeline` 模块文档）。
+- **车机按键 → 手机**：全部经 ch3 `KeyEvent{keycode, down}`，键码 = AA
+  `KeyCode` 枚举（与 Android keycode 同值）。翻译表 `aahost::input::HID_KEYS`
+  + SDR 的 `keycodes_supported` 自动包含全部可译键码。真机实测有效的有：
+  车机"媒体"/"导航"硬按钮 65537/65538（切换车机当前应用）、媒体键 85/126/
+  127/87/88、音量 24/25、搜索 84（打开 AA 语音搜索浮层）。语音键译成 84
+  （`KEYCODE_VOICE_ASSIST` 231 实测无反应）。
 - **AA 18.1+ 本地连接 uid 过滤（2026-12-05 真机实证，硬墙）**：head unit
   server 只伺候 shell/root uid 的本地连接——app uid 的连接被 accept 但
   永不读（字节躺 Recv-Q）。实证矩阵：shell nc ✅ / app(run-as) ❌ /
@@ -126,13 +165,21 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
-cargo test --workspace            # 全仓测试（当前 151 项）
+cargo test --workspace            # 全仓测试（当前 229 项；零模拟器依赖）
+cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
+#   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
+#   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
+#   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
+#   `key next` / `key play-pause` / `key voice` / `tap x,y` …
+cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主调试（逐消息日志）
 cargo run --bin testcar           # iAP2 层闭环（假车机）
 cargo run --bin courier-demo      #   + Courier 客户端（TCP 模式）
 cargo run --bin labcar-demo [seq] # AirPlay 层闭环（实验室车机）
 cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信件/回放）
-cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主连真机（模拟器）
 ```
+
+视频落盘是原始 Annex-B 流，`ffplay v.h264` 可直接播放（本机解码器的获取
+方式见 AGENTS.local.md）。
 
 ## 已知问题
 
@@ -143,8 +190,18 @@ cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主连真机（模拟�
 
 1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
    （`ALLOW_PAIR_SETUP_DOWNGRADE`）vs 等上游修锁语义，决策待做。
-2. 模拟器 AA 17.8 的 head unit server 可由服务 intent 免 UI 直启（见
-   AGENTS.local.md）——开发验证链据此自动拉起，无须手动进设置页。
+2. **盒子的真实建链承载未实现**：守护进程的 `tcp` / `listen` 形态已可用并
+   有 mock 回归，但 pi 板上让手机连进来（蓝牙 + WiFi 引导，或 USB 配件
+   模式）还没写——模拟器没有可达主机的蓝牙 / USB，只能先做可验证部分。
+3. **aarch64 交叉编译未验证**：守护进程目前只在 x86_64 上构建运行。
+4. **首连授权的自动点击只在 mock 上验证过正向路径**（用真机抓到的界面树
+   做向量）：今天用到的两个车机身份都已手动授权，真机上无法重现授权页。
+5. **注入到 amapilot 自绘界面的点击未生效**：车机桌面（AA 绘制）上的点击
+   正常，但 amapilot 地图上的搜索按钮对注入的点击没有反应，原因未查。
+6. **`video_replay` 测试对 CPU 竞争敏感**：依赖 UDP 实时收帧，模拟器与
+   守护进程同时运行时偶发"车侧帧数不足"；单独重跑稳定通过。
+7. 模拟器 AA 17.8 的 head unit server 可由服务 intent 免 UI 直启（须
+   `adb root`；见「AA 侧」与 AGENTS.local.md）。
 
 ## 构建与调试环境
 

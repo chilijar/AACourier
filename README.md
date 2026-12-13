@@ -8,7 +8,25 @@
 
 ## 当前状态
 
-研究/设计阶段（docs-first）已完成。**Phase 1a + 1b 已在 AirPlay 无线形态实验室闭环**：iAP2 全栈 + AirPlay 会话段（catplay 基座）跑通完整发送方引导（TCP → SETUP → /info → 事件通道；`/pair-verify` + ChaCha 加密会话）；**RGI 信件已走通 AirPlay 会话内的 iAP2 控制隧道**——固定信件（1a）与假导航回放（1b：距离倒数 + 两次转弯 + 到达的 13 步脚本，序列级状态机校验）均通过（`crates/airplay/src/tunnel.rs`）。下一步：1c 真数据（本机 aa-host 连 5277 收 amapilot Trip）或 W1/W2 无线前半段，之后上真车。
+**pi 类 Linux 开发板形态，第一步已完成（2026-12-13）：Android Auto 的无感建链 + 接收能力。**
+
+`cargo run --bin aacourier` 起一个常驻守护进程。无参数即连模拟器，自动完成：
+拉起手机上的 AA head unit server、端口转发、首次连接的授权、断线重连，以及
+手机一端 AA 进程卡死时的恢复。它接收四路数据——视频、媒体音乐、导航播报、
+导航行程（转成 RGI 信件）——并把车机侧的按键（媒体 / 导航硬按钮、播放暂停、
+上一曲下一曲、音量、语音搜索等）送到手机。
+
+以上都在模拟器（Android 14 + AA 17.8）的真实链路上验证过。另有 229 项不依赖
+模拟器的测试，其中含一个独立实现的"假手机"，覆盖握手、分片重组、断线重连、
+连接槽卡死恢复等路径。
+
+尚未完成：
+- pi 板上让手机连进来的真实方式（蓝牙 + WiFi，或 USB）——模拟器无法验证；
+- aarch64 交叉编译检查；
+- 第二步：CarPlay 通道（把收到的数据经 CarPlay 送到车机）。
+
+此前的实验室闭环（固定信件、假导航回放、真数据上"车"）保留，见 PLAN.md
+与 docs/wireless-protocol.md §7–§8。
 
 ## 文档索引
 
@@ -30,7 +48,7 @@
 
 - [catplay](https://github.com/catplay-labs/catplay) crates：CarPlay 协议基座（iAP2 / AirPlay / FairPlay / USB / 蓝牙），无线手机角色与视频/音频流
 - [carplayd](https://github.com/lvalen91/carplayd) 的 `carplay-metadata` crate：RGI TLV 类型与订阅（公有领域，反向适配为发送端）
-- 自研：AA 宿主（本机 5277 客户端）+ AA Trip → RGI 映射层
+- 自研：AA 宿主（协议件 + 无感建链）、AA Trip → RGI 映射层、守护进程
 
 部署形态：**pi 类 Linux 开发板上的原生守护进程**（2026-12-13 起）。同手机
 APK 形态已移除——AA 18.1+ 的 head unit server uid 过滤使该形态不可行
@@ -38,24 +56,32 @@ APK 形态已移除——AA 18.1+ 的 head unit server uid 过滤使该形态不
 
 ```
 crates/
-├── rgi/      # RGI 信件编码：语义模型、TLV 构造（NUL 终止字符串）、固定信件、
-│             #   假导航回放脚本（fake_route：距离倒数 + 转弯 + 到达）
-├── iap2/     # 信封：链路层（SOP 成帧/校验/seq-ack/SYN，真机抓包向量对齐）
-│             #   + CourierSession 状态机（流式收包/DETECT 容忍/0x5200-0x5203）
-├── testcar/  # 假车机：TCP 车机角色驱动（握手→订阅→信件逐项语义校验→停订）
-├── refcar/   # 参照车机：carplayd（公有领域）对拍，接受我们的完整协议栈
-├── airplay/  # W3/W4 集成层：AirPlay 手机角色（catplay 基座）——client（发送方会话）
-│             #   + labcar（实验室车机，阶段可观测）+ tunnel（AirPlay 会话内的
-│             #   iAP2 控制隧道：识别/认证/订阅/信件投递，RGI 的无线承载）
-│             #   + 双进程 demo
-└── courier/  # Courier 客户端：TCP 实验室模式 demo（固定信件），后续生长为无线 iPhone 角色
+├── rgi/       # RGI 信件编码：语义模型、TLV 构造（NUL 终止字符串）、固定信件、
+│              #   假导航回放脚本（fake_route：距离倒数 + 转弯 + 到达）
+├── iap2/      # 信封：链路层（SOP 成帧/校验/seq-ack/SYN，真机抓包向量对齐）
+│              #   + CourierSession 状态机（流式收包/DETECT 容忍/0x5200-0x5203）
+├── aahost/    # AA 宿主协议件（"车机"角色）：
+│              #   session.rs（握手、通道、四路出口、主动保活）、
+│              #   link.rs（无感建链：自动拉起 / 首连授权 / 重连 / 卡死恢复）、
+│              #   input.rs（车机按键 → 手机：HID 翻译表 + ch3 编码）、
+│              #   video / audio / nav pipeline（ch2 / ch4+ch5 / ch6 → 事件）、
+│              #   tests/（假手机：AA 手机侧的独立实现）
+├── aacourier/ # 守护进程（pi 板部署形态）：无感建链 + 接收出口 + 车机按键注入
+├── airplay/   # CarPlay 手机角色（catplay 基座）：client + labcar（实验室车机）
+│              #   + tunnel（AirPlay 会话内的 iAP2 控制隧道，RGI 的无线承载）
+├── testcar/   # 假车机：TCP 车机角色驱动（握手→订阅→信件逐项语义校验→停订）
+├── refcar/    # 参照车机：carplayd（公有领域）对拍，接受我们的完整协议栈
+└── courier/   # Courier 客户端：TCP 实验室模式 demo（固定信件）
 ```
 
-双进程 wire 级闭环 ×2：iAP2 层（`cargo run --bin testcar` +
-`cargo run --bin courier-demo`）与 AirPlay 层（`cargo run --bin labcar-demo [seq]` +
-`cargo run --bin courier-air-demo <addr> [replay]`——固定信件或 1b 假导航回放）。
-144 项单测/集成测试全绿，含字节滴灌（分片 TCP）容错、配对加密会话路径、
-AirPlay 隧道信件语义校验与序列级状态机校验。
+```bash
+cargo run --bin aacourier      # 守护进程：连模拟器，自动拉起 AA 并保持连接
+cargo test --workspace         # 229 项测试，不依赖模拟器
+```
+
+模拟车机侧的按键：向 `--input-file` 指定的文件写一行，例如
+`echo "key next" > tap`（下一曲）、`echo "key nav" > tap`（车机导航键）、
+`echo "tap 322,75" > tap`（点击）。全部选项见 `aacourier --help`。
 
 ## 许可证
 
