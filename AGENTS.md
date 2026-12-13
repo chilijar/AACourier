@@ -164,6 +164,12 @@ crates/
   `/info` 里有 uuid 不同于主屏的显示、且启用了 `altScreen` 时才建立 stream 111
   （会话建立时我方请求 `altScreen`，车机不支持就不会启用，不影响会话）。
   实验室车机用 `LABCAR_ALT=1`（或 `LABCAR_ALT=1440x540`）声明一块仪表屏。
+- **资源占用（2026-12-13，x86 电脑上实测）**：只接收时占单核 0.2%（画面静止）到
+  1.0%（导航 + 音乐），常驻内存约 10 MB；向车机转发时 0.4% 到 2.7%，约 15 MB。
+  实测时视频约 170 KB/s、音乐 48k 双声道。估算到 Zero 3W（Cortex-A55，按单核约为
+  测量用电脑的六到八分之一计）：转发时约占一个核的两成，视频码率达到 20 Mbit/s
+  时约占一个核。在真实的 A55 板子上和高码率画面下没有测过。测量时发现并修复了
+  转发泵的一次空转（见 docs/wireless-protocol.md §8.20）。
 - **导航信件是增量的，车机中途接入要先补一封完整的**（2026-12-13，模拟器 +
   实验室车机）：`0x5202` 只在机动列表变化时发，`0x5201` 里的 RouteSet 只在导航
   开始时发一次。车机会话开始转发时，经 `SessionControl::ResendNavigation` 让手机
@@ -233,7 +239,7 @@ crates/
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
 scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-cargo test --workspace            # 全仓测试（当前 272 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 273 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -245,6 +251,7 @@ cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 s
 #   --cluster-display [--cluster-dump c.h264]
 #     手动向手机声明仪表显示屏（默认跟随车机）；仪表画面可单独落盘
 #   调试：AACH6DUMP=<file> 把手机发来的导航原始消息按回放格式落盘
+#         AAC_TUNNEL_TRACE=1 每 2 秒打印车机会话循环各分支的唤醒次数（查空转用）
 #   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
 #   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
 #   `key next` / `key play-pause` / `key voice` / `tap x,y` …；

@@ -334,6 +334,8 @@ Android Auto 能否把数据送到本机，再把它们接到车机会话上。
 - [ ] pi 板真实建链承载（蓝牙 + WiFi 引导 / USB 配件模式），需真板
 - [x] aarch64 交叉编译检查（openssl vendored + zig 作交叉 C 工具链；全仓测试编译成
       aarch64 后经 qemu 用户态模拟全部通过——`scripts/cross-aarch64.sh`）。板上运行待板子
+- [x] 性能预算（2026-12-13，x86 实测：转发时占单核 0.4%–2.7%、内存约 15 MB；估算
+      Zero 3W 上约占一个核的两成，详见 docs/wireless-protocol.md §8.20）。真实板子上未测
 
 **历史续点（手机形态时期，仍适用的保留）：**
 - [ ] 1c 真车收尾（**准备已就绪 2026-12-04，等实车窗口**）：courier-live-demo
