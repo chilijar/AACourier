@@ -60,7 +60,8 @@ crates/
 │              #   接收出口（视频/音频/信件落盘与计数、车机按键注入文件）；
 │              #   carlink.rs = CarPlay 连线（定位车机 / 配对记录落盘 +
 │              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连 /
-│              #   会话上的转发泵）；forward.rs = AA 侧出口 → 车机会话的桥
+│              #   会话上的转发泵）；cluster.rs = 仪表屏声明跟随车机的协调；
+│              #   forward.rs = AA 侧出口 → 车机会话的桥
 │              #   （留存编码配置、车机中途接入时请手机补发关键帧；仪表画面在
 │              #   车机有第二块屏时另起一个转发泵送到 CarPlay 的第二路屏幕）
 ├── courier/   # Courier 客户端：TCP 实验室模式 demo
@@ -145,13 +146,24 @@ crates/
   关键帧时，经 `ForwardHub::request_video_keyframe` 请手机补发（间隔 2s、至多
   3 次；车机发来 `forceKeyFrame` 时同样转给手机，按它指明的显示决定请手机在
   哪一路补发）。
+- **仪表显示屏的声明跟随车机**（2026-12-13，模拟器 + 实验室车机）：向手机声明
+  仪表屏只能在建链时做，而车机有没有仪表屏、多大，要等车机会话建立后从它的
+  `/info` 里才知道。守护进程（`aacourier::cluster::ClusterPlan`）记下最近一台车机
+  的仪表屏和手机当前会话的声明：不一致时经 `SessionControl::Reconfigure` 请手机
+  会话重建一次，车机连线等新会话建好再转发（实测重建 2.6s）。需要重建的时刻只在
+  车机会话刚建立时，车机屏幕上还没有画面。重建后服务集变了也不会再弹首连授权。
+  `--cluster-display` 是手动指定：没有车机信息时也声明。
+- **仪表屏的分辨率是固定几档**：AA 的服务发现只能在 800x480、1280x720、1920x1080、
+  2560x1440、3840x2160 里选（`VideoCodecResolutionType`，见
+  `aahost::session::ClusterResolution`）。给车机的仪表屏挑面积不小于它约三分之二
+  的最小一档。模拟器实测，手机按声明的档位出图（声明 1280x720，收到的仪表画面
+  就是 1280x720）。
 - **仪表画面送到 CarPlay 的第二路屏幕**（2026-12-13，模拟器 + 实验室车机）：
   手机一侧，仪表画面与主屏用同一套办法（留存编码配置、请手机补发关键帧，
   `SessionControl::VideoKeyframe` 的通道换成仪表屏所在的 10）。车机一侧，只有
   `/info` 里有 uuid 不同于主屏的显示、且启用了 `altScreen` 时才建立 stream 111
   （会话建立时我方请求 `altScreen`，车机不支持就不会启用，不影响会话）。
-  转发的仪表画面是 AA 侧声明的 800x480；车机仪表屏尺寸不同时车机怎么处理
-  没有测过。实验室车机用 `LABCAR_ALT=1` 声明一块 800x480 的仪表屏。
+  实验室车机用 `LABCAR_ALT=1`（或 `LABCAR_ALT=1440x540`）声明一块仪表屏。
 - **导航数据里没有车道**（2026-12-13 模拟器实测，AA 17.8）：amapilot 的行程
   带车道（其日志 `lanes=2 +img`），但手机发来的 NavigationState 每步只有
   `maneuver.type`、`road.name`、`cue.alternate_text`（约 47 字节），没有
@@ -216,17 +228,17 @@ crates/
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
 scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-cargo test --workspace            # 全仓测试（当前 261 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 270 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
 #     CarPlay 连线：以手机角色连车机，建立 AirPlay 会话并完成 iAP2 握手
 #     （auto = mDNS 发现；只连接，不发送媒体和信件）
 #   --car-forward       在车机会话上转发主屏画面、声音、导航信件，车机按键
-#                       回传手机（须与 --car 同用；同时加 --cluster-display 时仪表画面
-#                       也转发，前提是车机有仪表显示屏）
+#                       回传手机（须与 --car 同用；车机有仪表显示屏时仪表画面
+#                       也转发，手机会话按需重建一次）
 #   --cluster-display [--cluster-dump c.h264]
-#     向手机声明仪表显示屏（导航 App 单独推一路画面），可单独落盘
+#     手动向手机声明仪表显示屏（默认跟随车机）；仪表画面可单独落盘
 #   调试：AACH6DUMP=<file> 把手机发来的导航原始消息按回放格式落盘
 #   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
 #   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
@@ -284,10 +296,11 @@ Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git �
 9. **HUD 的车道指引拿不到数据**：手机发来的导航数据不含车道（见「AA 侧」）。
    要让 HUD 显示车道箭头，要么查清 AA 在什么条件下才发车道，要么让 amapilot
    把车道写进能过 AA 的文本字段。车机的 HUD 是否画车道也尚未在真车上确认。
-10. **仪表画面转发只在实验室车机上验证过**：实验室车机是一块 800x480 的仪表屏，
-    与 AA 侧声明的尺寸一致。真实车机的仪表屏尺寸各不相同，车机收到 800x480 的
-    画面后是缩放、留边还是拒绝，没有测过；真车会不会在 `/info` 里如实声明仪表屏
-    并启用 `altScreen`，也要上车才知道。
+10. **仪表画面转发只在实验室车机上验证过**：AA 的仪表屏分辨率只有固定几档，
+    真实车机仪表屏的尺寸多半对不上（例如 1440x540 的屏会收到 1280x720 的画面），
+    车机收到后是缩放、留边还是拒绝，没有测过；真车会不会在 `/info` 里如实声明
+    仪表屏并启用 `altScreen`，以及车机会话刚建立时晚两三秒才有画面真车是否接受，
+    都要上车才知道。
 11. **转发遇到慢车机时会丢事件**：AA 侧到车机会话的通道有容量上限（64），
     满了就丢弃（画面跳帧、声音断续），不让数据在内存里堆积。真实车机上的
     表现未测。
