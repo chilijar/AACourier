@@ -5,7 +5,15 @@
 > 命名层次：项目 = AACourier；核心组件（tx 栈 + RGI 发送器）= **Courier**；RGI 消息族在注释/文档里的昵称 = **信件（letter）**。
 > 旧目录名 carplay_pass_through 已废弃，见同名目录下的指向 README。
 >
-> **产品形态（2026-12-03 路线收敛）：手机 App 优先。** 用户的车只有 CarPlay（如 BMW MGU），手机上装 AACourier 后：
+> **产品形态（2026-12-13 再收敛）：pi 类 Linux 开发板上的原生守护进程。**
+> 同手机 APK 形态被 AA 18.1+ 的 head unit server uid 过滤封死（docs/
+> wireless-protocol.md §8.14），工程目标同时转向 pi 板——APK 形态的三部分
+> （`android/` 工程、`crates/android` JNI+Shizuku 中继、`experiments/
+> wifi-probe`）已从仓库移除（git 历史 `d15a011` 及之前可找回），vendor
+> 恢复上游原样。**下文 §1 架构图、§3 决策记录与 Phase 1/2 中的"手机
+> 形态 / APK"表述均为历史记录**，现行计划见 §4「pi 板形态」。
+>
+> 历史定位（2026-12-03 路线收敛，已被上条取代）：手机 App 优先。用户的车只有 CarPlay（如 BMW MGU），手机上装 AACourier 后：
 > 中控屏显示完整 AA 生态（所有 AA App、AA 启动器），HUD 出导航箭头（RGI）。无 root、无盒子、纯 APK。
 > 盒子（既有 AA→CP 转接硬件）降为 Phase 3 回归形态（免安装/真无感部署），供应商栈与盒子完全旁路。
 

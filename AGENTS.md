@@ -11,8 +11,9 @@
 命名层次：项目 = AACourier；核心组件（tx 栈 + RGI 发送器）= **Courier**；RGI 消息
 族在注释/文档里的昵称 = **信件（letter）**。
 
-当前阶段：Phase 1c——真数据上 HUD（aahost 收 amapilot Trip → Trip→RGI 映射 →
-AirPlay 隧道发真数据信件）。1a（固定信件）/1b（假导航回放）已实验室闭环。
+当前阶段：**pi 类 Linux 开发板形态**（2026-12-13 转向）。第一步 = AA 无感建链 +
+接收能力（常驻守护进程）；第二步 = CarPlay 通道。1a/1b/1c 的实验室闭环
+（固定信件 / 假导航回放 / 真数据上 HUD）见 PLAN.md。
 
 ## 技术栈
 
@@ -20,9 +21,9 @@ AirPlay 隧道发真数据信件）。1a（固定信件）/1b（假导航回放�
 - 三源合成：catplay crates（CarPlay 协议基座，vendor/ 目录）+ carplayd
   `carplay-metadata`（RGI TLV，公有领域，反向适配）+ 自研（aahost/映射层/隧道）
 - prost（protobuf 编译，aahost 的 AA 控制消息）
-- rustls（aahost TLS 隧道，aasdk 开发证书）
-- 部署形态：手机 App 优先（无 root 纯 APK，cargo-ndk 编译 aarch64）；盒子为
-  Phase 3 回归形态（同一代码库）
+- openssl（aahost TLS 隧道，vendored——pi 交叉编译免系统依赖；aasdk 开发证书）
+- 部署形态：**pi 类 Linux 开发板上的原生守护进程**。同手机 APK 形态已移除
+  （2026-12-13，见 git 历史）；开发验证走模拟器 + adb（见「AA 侧」）
 
 ## 项目结构
 
@@ -77,8 +78,8 @@ crates/
   （aa-proxy overlay.rs 全消息坐标 [2..10]/[10..] 减 2；时戳=模拟器 uptime
   实证）——剥 4B 会让杂讯杀 catplay 屏幕流，剥 10B 会让 keyframe 判定恒
   false（起始码被吃）。CODEC_CONFIG(0x0001) 体 = 纯 Annex-B SPS/PPS。
-- aahost 当前 SDR 为 **DHU 重放模式**（fixtures/dhu-sdr.bin，623B gdb 实抓），
-  自构造 SDR 是待办。
+- aahost 的 SDR 默认为**我方构造**（身份 AACourier，九服务形态与 DHU 623B
+  实抓逐字段对齐）；`AASDR=dhu` 切回重放 `fixtures/dhu-sdr.bin`（A/B 基线）。
 - 手机服务器失败会话后**楔死**——重连前必须 force-stop AA App 重开 head
   unit server。
 - **AA 18.1+ 本地连接 uid 过滤（2026-12-05 真机实证，硬墙）**：head unit
@@ -135,26 +136,15 @@ cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主连真机（模拟�
 
 ## 已知问题
 
-### vendor 偏差登记（Android 支持——上游可移植，待提 PR）
+### vendor 偏差
 
-零 vendor 改动原则因 **APK 交叉编译**（aarch64-linux-android）开了 3 处
-最小 cfg 例外（全部带就地注释，均可上游）：
+无——`vendor/catplay` 与引入时的上游原样一致（2026-12-13：随 APK 形态移除，
+曾为 Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git 历史）。
 
-| 位置 | 偏差 | 理由 |
-|---|---|---|
-| catplay_ring `ring_storage.rs` | `shm_open_unique` 排除 android；`memfd_create_unique` 并入 android；调用点同 cfg | Android 无 POSIX shm（libc 绑定缺）；memfd 有绑定（API 30+，低版本优雅退化 MirroredVec） |
-| catplay_bonjour `mdns_backend.rs` | `create_netlink_listener` 在 android 返回 Unsupported | libc 的 android 绑定无 RTMGRP_*；调用侧本就按 Err 宽放（mDNS reconcile 退化） |
-| （无第三处——fdk-aac-sys 的 AOSP 私有头经 `android/shim/log/log.h` 垫片 + CXXFLAGS -I 注入解决，未动 vendor） | | |
-
-
-1. **1c 卡点**：aahost 的 AV Config(0x8003) 应答格式待精修（对齐 DHU gdb
-   实测 `80 03 08 02 10 02 18 00` 逐通道变体）→ 视频流启动 → CarApp 框架
-   激活 → ch6 收 Trip。
-2. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
+1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
    （`ALLOW_PAIR_SETUP_DOWNGRADE`）vs 等上游修锁语义，决策待做。
-3. 模拟器 AA17 车机屏 y400-480 = 宿主底部 dock；AA 17.8+ 无
-   DeveloperHeadUnitNetworkService，head unit server 走设置页 UI 解锁（详见
-   AGENTS.local.md）。
+2. 模拟器 AA 17.8 的 head unit server 可由服务 intent 免 UI 直启（见
+   AGENTS.local.md）——开发验证链据此自动拉起，无须手动进设置页。
 
 ## 构建与调试环境
 

@@ -1133,8 +1133,8 @@ impl AaHostSession {
         Ok(())
     }
 
-    /// 构造并发送服务发现响应（手机侧强制集 + 导航 ENUM 模式）。
-    /// 构造我方 SDR（AASDR=ours）——服务集/配置逐字段对齐 DHU 623B 实抓
+    /// 构造并发送服务发现响应（九服务全集 + 导航 IMAGE 型）。
+    /// 构造我方 SDR（默认形态）——服务集/配置逐字段对齐 DHU 623B 实抓
     /// （手机已验证接受的形态），身份换 AACourier。
     ///
     /// 字段值出处：fixtures/dhu-sdr.bin 的字段级解析（wireless-protocol.md §8.2
@@ -1316,17 +1316,16 @@ impl AaHostSession {
     }
 
     fn send_service_discovery(&mut self) -> Result<(), SessionError> {
-        // AASDR 环境变量：`ours`（我方构造）| 默认 `dhu`（重放 gdb 抓取的 623B
-        // 对照资产——保留为 A/B 基线）。构造版对齐 623B 的服务集/配置
-        // （手机已验证接受），身份字段换 AACourier（非 DHU 伪装）。
-        let body: Vec<u8> = if std::env::var("AASDR").as_deref() == Ok("ours") {
-            let sdr = Self::build_our_sdr();
-            proto::service_discovery_response_bytes(&sdr)?
-        } else {
+        // AASDR 环境变量：默认 `ours`（我方构造——pi 板形态的正式身份，真机
+        // 验收过的九服务形态）；`dhu` = 重放 gdb 抓取的 623B 对照资产（A/B 基线）
+        let body: Vec<u8> = if std::env::var("AASDR").as_deref() == Ok("dhu") {
             // fixtures 文件含 [00 06] 消息类型前缀（gdb 从 encryptionPipeline 抓的原始形态），
             // send_encrypted 会自己加前缀——跳过头 2 字节
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
+        } else {
+            let sdr = Self::build_our_sdr();
+            proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
         self.send_encrypted(CHANNEL_CONTROL, control_msg::SERVICE_DISCOVERY_RESPONSE, &body)?;

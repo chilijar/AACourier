@@ -2,7 +2,7 @@
 
 安卓世界往 CarPlay 世界送信的信使（Android Auto → CarPlay courier）。
 
-让 AA→CarPlay 转接盒（或任意 Android 设备）获得 CarPlay 的**导航元数据通路**：设备扮演 iPhone 角色，向车机的 iAP2 会话发送 Route Guidance（RGI，0x5200–0x5204）消息，使车机 HUD / 仪表渲染转向指引——与真 iPhone 相同的效果，数据源却来自 Android 侧（Android Auto Trip、自有导航 App 或车机版高德的导航广播）。
+让 AA→CarPlay 转接盒获得 CarPlay 的**导航元数据通路**：设备扮演 iPhone 角色，向车机的 iAP2 会话发送 Route Guidance（RGI，0x5200–0x5204）消息，使车机 HUD / 仪表渲染转向指引——与真 iPhone 相同的效果，数据源却来自 Android 侧（Android Auto Trip、自有导航 App 或车机版高德的导航广播）。
 
 命名约定：项目 = AACourier；核心组件（tx 栈 + RGI 发送器）= Courier；RGI 消息族昵称 = 信件（letter）。
 
@@ -32,7 +32,9 @@
 - [carplayd](https://github.com/lvalen91/carplayd) 的 `carplay-metadata` crate：RGI TLV 类型与订阅（公有领域，反向适配为发送端）
 - 自研：AA 宿主（本机 5277 客户端）+ AA Trip → RGI 映射层
 
-经 cargo-ndk 编译为 aarch64 Android 原生服务。当前形态：**手机 App 优先**（无 root 纯 APK，AA 生态完整上车），盒子为后续部署形态（同一代码库）。
+部署形态：**pi 类 Linux 开发板上的原生守护进程**（2026-12-13 起）。同手机
+APK 形态已移除——AA 18.1+ 的 head unit server uid 过滤使该形态不可行
+（docs/wireless-protocol.md §8.14），工程目标亦已转向 pi 板。
 
 ```
 crates/
