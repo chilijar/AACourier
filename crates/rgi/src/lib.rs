@@ -16,7 +16,7 @@ pub mod script;
 pub mod tlv;
 pub mod types;
 
-pub use aa_trip::{AaTripToRgi, NavSnapshot, NavStep, NavStatus, maneuver_type_aa_to_rgi};
+pub use aa_trip::{AaTripToRgi, LANE_WINDOW_MAX, NavLane, NavSnapshot, NavStep, NavStatus, maneuver_type_aa_to_rgi};
 pub use letter_caps::{IdentifyCaps, enforce_letter};
 pub use letter::{EncodedMessage, Letter, fixed_letter};
 pub use msg::msg_id;

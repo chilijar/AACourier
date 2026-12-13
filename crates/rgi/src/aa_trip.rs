@@ -11,8 +11,11 @@
 //! - `CurrentPosition{step_distance{distance{meters}, time_to_step_seconds}}` → 0x5201 距离族
 
 use crate::letter::Letter;
-use crate::msg::{ManeuverUpdate, RouteGuidanceUpdate};
-use crate::types::{ManeuverType, RouteGuidanceState};
+use crate::msg::{LaneGuidanceInformation, LaneInfo, ManeuverUpdate, RouteGuidanceUpdate};
+use crate::types::{LaneStatus, ManeuverType, RouteGuidanceState};
+
+/// 一条 0x5204 车道窗口最多携带的车道数（车端原生容量，超发即丢）。
+pub const LANE_WINDOW_MAX: usize = 8;
 
 /// ch6 导航状态（`NavigationStatus.status`，proto 枚举值原样）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,17 @@ pub struct NavStep {
     pub road: Option<String>,
     /// `Step.cue.alternate_text[0]`——提示词兜底（RGI 0x5202 Description）。
     pub cue: Option<String>,
+    /// `Step.lanes`——路口车道（自左向右）；空 = 该机动不带车道信息。
+    pub lanes: Vec<NavLane>,
+}
+
+/// 一条车道（AA `NavigationLane` 的中性转写）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NavLane {
+    /// 车道方向角（度）：0 直行、负左正右、±45 缓、±90 常、±135 急、±180 掉头。
+    pub angles: Vec<i16>,
+    /// 建议方向的角度（AA `LaneDirection.is_highlighted`）；`None` = 非建议车道。
+    pub highlighted_angle: Option<i16>,
 }
 
 /// 导航快照（一次 ch6 更新的全量语义）。
@@ -97,7 +111,22 @@ pub struct AaTripToRgi {
     /// 已进入 GUIDING（首条 0x5201 state=RouteSet 是否已发）。
     guiding: bool,
     /// 上次快照的机动签名（识别机动列表推进）。
-    last_steps_sig: Vec<(i32, String)>,
+    last_steps_sig: Vec<StepSig>,
+    /// 车道窗口的下一索引（独立于机动索引，全局递增）。
+    next_lane_index: u16,
+    /// 当前机动（`steps[0]`）的车道窗口索引（它带车道时）。
+    current_lane_index: Option<u16>,
+}
+
+/// 机动签名：类型、提示词与车道（任一变化即视为列表推进）。
+type StepSig = (i32, String, Vec<(Vec<i16>, Option<i16>)>);
+
+fn step_sig(step: &NavStep) -> StepSig {
+    (
+        step.maneuver_type,
+        step.cue.clone().unwrap_or_default(),
+        step.lanes.iter().map(|l| (l.angles.clone(), l.highlighted_angle)).collect(),
+    )
 }
 
 impl AaTripToRgi {
@@ -107,6 +136,8 @@ impl AaTripToRgi {
             next_index: 0,
             guiding: false,
             last_steps_sig: Vec::new(),
+            next_lane_index: 0,
+            current_lane_index: None,
         }
     }
 
@@ -155,20 +186,23 @@ impl AaTripToRgi {
         }
 
         // 机动窗口：签名推进才发新的 0x5202（全局索引递增，[0] 为当前机动）
-        let sig: Vec<(i32, String)> = snap
-            .steps
-            .iter()
-            .map(|s| (s.maneuver_type, s.cue.clone().unwrap_or_default()))
-            .collect();
+        let sig: Vec<StepSig> = snap.steps.iter().map(step_sig).collect();
         let advanced = sig != self.last_steps_sig && !sig.is_empty();
         if advanced {
             self.last_steps_sig = sig;
+            self.current_lane_index = None;
             let total = snap.steps.len() as u16;
             let mut slots = Vec::with_capacity(snap.steps.len());
             let base = self.next_index;
             for (i, step) in snap.steps.iter().enumerate() {
                 let idx = base.wrapping_add(i as u16);
                 slots.push(idx);
+                // 车道窗口：带车道的机动各发一条 0x5204（索引独立递增），
+                // 经 0x5202 的 0x000C 与该机动关联
+                let lane_index = self.push_lane_window(&mut letter, step);
+                if i == 0 {
+                    self.current_lane_index = lane_index;
+                }
                 letter.maneuvers.push(ManeuverUpdate {
                     component_id: self.component_id,
                     index: idx,
@@ -179,7 +213,7 @@ impl AaTripToRgi {
                     distance_between_m: None,
                     // 高德 iOS 同款：junctionType=0（瘦字段集）
                     junction_type: Some(0),
-                    linked_lane_guidance_index: None,
+                    linked_lane_guidance_index: lane_index,
                     exit_info: None,
                 });
             }
@@ -188,8 +222,48 @@ impl AaTripToRgi {
             update.maneuver_total_count = Some(total);
         }
 
+        // 路线级车道指针：当前机动带车道 → 指向它的车道窗口；从带车道推进到
+        // 不带车道 → 明示"当前无车道"（车端收起上一路口的车道图）
+        if let Some(index) = self.current_lane_index {
+            update.lane_guidance_current_index = Some(index);
+            update.lane_guidance_total_count = Some(self.next_lane_index);
+            update.present_lane_guidance = Some(true);
+        } else {
+            update.present_lane_guidance = Some(false);
+        }
+
         letter.route = update;
         letter
+    }
+
+    /// 为带车道的机动追加一条 0x5204，返回其窗口索引（无车道则不发、返回 None）。
+    fn push_lane_window(&mut self, letter: &mut Letter, step: &NavStep) -> Option<u16> {
+        if step.lanes.is_empty() {
+            return None;
+        }
+        let index = self.next_lane_index;
+        self.next_lane_index = self.next_lane_index.wrapping_add(1);
+        letter.lanes.push(LaneGuidanceInformation {
+            component_id: self.component_id,
+            lane_guidance_index: index,
+            lanes: step
+                .lanes
+                .iter()
+                .take(LANE_WINDOW_MAX)
+                .map(|lane| LaneInfo {
+                    // AA 不下发不可行车道：建议车道 = 推荐，其余 = 可行
+                    status: if lane.highlighted_angle.is_some() {
+                        LaneStatus::Preferred
+                    } else {
+                        LaneStatus::Good
+                    },
+                    angles: lane.angles.clone(),
+                    highlighted_angle: lane.highlighted_angle,
+                })
+                .collect(),
+            description: None,
+        });
+        Some(index)
     }
 }
 
@@ -258,6 +332,7 @@ mod tests {
                 maneuver_type: 11,
                 road: Some("新业路".into()),
                 cue: Some("掉头".into()),
+                lanes: Vec::new(),
             }],
             distance_to_next_m: Some(1300),
             time_to_step_s: Some(339),
@@ -313,6 +388,7 @@ mod tests {
                 maneuver_type: 8,
                 road: Some("A".into()),
                 cue: Some("右转".into()),
+                lanes: Vec::new(),
             }],
             ..Default::default()
         };
@@ -330,6 +406,7 @@ mod tests {
                 maneuver_type: 11,
                 road: Some("新业路".into()),
                 cue: Some("掉头".into()),
+                lanes: Vec::new(),
             }],
             ..Default::default()
         };
@@ -352,6 +429,102 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(letter.route.state, Some(RouteGuidanceState::NoRouteSet));
+    }
+
+    fn lane(angles: &[i16], highlighted: Option<i16>) -> NavLane {
+        NavLane { angles: angles.to_vec(), highlighted_angle: highlighted }
+    }
+
+    /// 车道（规格 §3）：带车道的机动发 0x5204——先于激活它的 0x5201，经 0x5202 的
+    /// 0x000C 关联；建议车道 = 推荐状态 + 高亮角；路线级指针指向当前机动。
+    #[test]
+    fn lanes_produce_lane_window_linked_to_maneuver() {
+        let mut m = AaTripToRgi::new(0x001E);
+        let snap = NavSnapshot {
+            status: Some(NavStatus::Active),
+            steps: vec![
+                NavStep {
+                    maneuver_type: 8,
+                    road: Some("A".into()),
+                    cue: Some("右转".into()),
+                    lanes: vec![lane(&[0], None), lane(&[0, 90], Some(90)), lane(&[90], None)],
+                },
+                NavStep {
+                    maneuver_type: 8,
+                    road: Some("B".into()),
+                    cue: Some("右转".into()),
+                    lanes: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let letter = m.letters_for(&snap);
+
+        // 线序：0x5202 ×2 → 0x5204 → 0x5201
+        let encoded = letter.encode();
+        let ids: Vec<u16> = encoded.iter().map(|e| e.msg_id).collect();
+        assert_eq!(ids[0], msg_id::ROUTE_GUIDANCE_MANEUVER_INFORMATION);
+        assert_eq!(ids[1], msg_id::ROUTE_GUIDANCE_MANEUVER_INFORMATION);
+        assert_eq!(ids[2], msg_id::ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION);
+        assert_eq!(ids[3], msg_id::ROUTE_GUIDANCE_UPDATE);
+
+        assert_eq!(letter.lanes.len(), 1, "只有带车道的机动发 0x5204");
+        let window = &letter.lanes[0];
+        assert_eq!(window.lane_guidance_index, 0);
+        assert_eq!(window.lanes.len(), 3);
+        assert_eq!(window.lanes[1].status, LaneStatus::Preferred);
+        assert_eq!(window.lanes[1].angles, vec![0, 90]);
+        assert_eq!(window.lanes[1].highlighted_angle, Some(90));
+        assert_eq!(window.lanes[0].status, LaneStatus::Good);
+        assert_eq!(window.lanes[0].highlighted_angle, None);
+        // 关联与路线级指针
+        assert_eq!(letter.maneuvers[0].linked_lane_guidance_index, Some(0));
+        assert_eq!(letter.maneuvers[1].linked_lane_guidance_index, None);
+        assert_eq!(letter.route.lane_guidance_current_index, Some(0));
+        assert_eq!(letter.route.lane_guidance_total_count, Some(1));
+        assert_eq!(letter.route.present_lane_guidance, Some(true));
+
+        // 0x5204 的 TLV：三条 LaneInformation 重复组，中间一条 status=2
+        let p = &encoded[2].payload;
+        let groups = crate::tlv::parse_groups(p).unwrap();
+        let lanes: Vec<_> = groups.iter().filter(|(pid, _)| *pid == crate::msg::pid_lane::LANE_INFORMATION).collect();
+        assert_eq!(lanes.len(), 3);
+        let mid = crate::tlv::parse_groups(lanes[1].1).unwrap();
+        assert!(
+            mid.iter().any(|(pid, v)| *pid == crate::msg::pid_lane_sub::STATUS && v == &[2]),
+            "中间车道 status 应为 2（推荐）: {mid:?}"
+        );
+    }
+
+    /// 车道变化（高亮移动）也算列表推进：发新车道窗口，索引递增不复用；
+    /// 最多 8 车道；推进到不带车道的机动后明示"当前无车道"。
+    #[test]
+    fn lane_changes_advance_window_and_capped_at_eight() {
+        let mut m = AaTripToRgi::new(0x001E);
+        let with = |lanes: Vec<NavLane>| NavSnapshot {
+            status: Some(NavStatus::Active),
+            steps: vec![NavStep { maneuver_type: 8, road: None, cue: None, lanes }],
+            ..Default::default()
+        };
+        let first = m.letters_for(&with(vec![lane(&[0], None), lane(&[90], Some(90))]));
+        assert_eq!(first.lanes.len(), 1);
+
+        // 高亮移到另一条车道 → 新窗口（索引 1）
+        let second = m.letters_for(&with(vec![lane(&[0], Some(0)), lane(&[90], None)]));
+        assert_eq!(second.lanes.len(), 1);
+        assert_eq!(second.lanes[0].lane_guidance_index, 1);
+        assert_eq!(second.lanes[0].lanes[0].status, LaneStatus::Preferred);
+        assert_eq!(second.route.lane_guidance_current_index, Some(1));
+
+        // 9 条车道 → 截到 8
+        let many = m.letters_for(&with((0..9).map(|_| lane(&[0], None)).collect()));
+        assert_eq!(many.lanes[0].lanes.len(), LANE_WINDOW_MAX);
+
+        // 推进到不带车道的机动：不发 0x5204，明示当前无车道
+        let none = m.letters_for(&with(Vec::new()));
+        assert!(none.lanes.is_empty());
+        assert_eq!(none.route.present_lane_guidance, Some(false));
+        assert_eq!(none.route.lane_guidance_current_index, None);
     }
 
     // ── TLV 探针（测试用轻量匹配；TLV 组 = [2B 自含长度][2B pid][value]）──

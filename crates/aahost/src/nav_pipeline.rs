@@ -39,7 +39,8 @@ impl NavPipeline {
     ///
     /// 消息语义（aasdk NavigationStatusMessageId，实测 2026-12-04）：
     /// - `0x8003 NAVIGATION_STATUS{status}`：1=ACTIVE / 2=INACTIVE / 3=REROUTING
-    /// - `0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}}`
+    /// - `0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text},
+    ///   lanes{lane_directions{shape, is_highlighted}}}}`
     /// - `0x8007 NAVIGATION_CURRENT_POSITION{step_distance{distance{meters}, time_to_step_seconds}}`
     pub fn on_message(&mut self, msg_type: u16, body: &[u8]) -> Option<Letter> {
         use crate::proto::aap_protobuf::service::navigationstatus::message::{
@@ -58,6 +59,25 @@ impl NavPipeline {
                         maneuver_type: step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0),
                         road: step.road.as_ref().and_then(|r| r.name.clone()),
                         cue: step.cue.as_ref().and_then(|c| c.alternate_text.first().cloned()),
+                        // 车道：一条车道的多个方向 → 多角度；被高亮的方向 → 高亮角
+                        lanes: step
+                            .lanes
+                            .iter()
+                            .map(|lane| {
+                                let directions: Vec<(Option<i16>, bool)> = lane
+                                    .lane_directions
+                                    .iter()
+                                    .map(|d| (Self::lane_angle(d.shape.unwrap_or(0)), d.is_highlighted.unwrap_or(false)))
+                                    .collect();
+                                rgi::NavLane {
+                                    angles: directions.iter().filter_map(|(a, _)| *a).collect(),
+                                    highlighted_angle: directions
+                                        .iter()
+                                        .find(|(_, hit)| *hit)
+                                        .and_then(|(a, _)| *a),
+                                }
+                            })
+                            .collect(),
                     });
                 }
                 self.snap.steps = steps;
@@ -74,6 +94,23 @@ impl NavPipeline {
         }
         // 快照更新后产出信件（含打印由会话层/测试层自理——本层纯函数）
         Some(self.mapper.letters_for(&self.snap))
+    }
+
+    /// AA `LaneDirection.Shape` → 车道方向角（规格 docs/aa-to-rgi-mapping.md §3）：
+    /// 直行 0、缓 ±45、常 ±90、急 ±135、掉头 ±180；未知方向省略。
+    pub fn lane_angle(shape: i32) -> Option<i16> {
+        match shape {
+            1 => Some(0),
+            2 => Some(-45),
+            3 => Some(45),
+            4 => Some(-90),
+            5 => Some(90),
+            6 => Some(-135),
+            7 => Some(135),
+            8 => Some(-180),
+            9 => Some(180),
+            _ => None,
+        }
     }
 
     /// 把信件转 (msg_id, payload) 编码对（隧道投递形态）。
@@ -143,6 +180,63 @@ mod tests {
 
     fn windows_contains(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// 车道解码：一条 NavigationState 里的车道 → 快照的角度向量与高亮角，
+    /// 映射层据此产出 0x5204（经 0x5202 的 0x000C 关联）。
+    #[test]
+    fn lanes_decode_into_lane_window() {
+        use crate::proto::aap_protobuf::service::navigationstatus::message::{
+            NavigationLane, NavigationManeuver, NavigationState, NavigationStep,
+        };
+        use crate::proto::aap_protobuf::service::navigationstatus::message::navigation_lane::LaneDirection;
+        let dir = |shape: i32, hit: bool| LaneDirection { shape: Some(shape), is_highlighted: Some(hit) };
+        let step = |lanes: Vec<NavigationLane>| NavigationStep {
+            maneuver: Some(NavigationManeuver { r#type: Some(8), ..Default::default() }),
+            lanes,
+            ..Default::default()
+        };
+        let state = NavigationState {
+            steps: vec![
+                step(vec![
+                    NavigationLane { lane_directions: vec![dir(1, false)] },
+                    NavigationLane { lane_directions: vec![dir(1, false), dir(5, true)] },
+                    NavigationLane { lane_directions: vec![dir(0, false), dir(4, false)] },
+                ]),
+                step(Vec::new()),
+            ],
+            ..Default::default()
+        };
+        let mut body = Vec::new();
+        state.encode(&mut body);
+        let mut p = NavPipeline::new();
+        let letter = p.on_message(0x8006, &body).expect("有状态的快照应产信件");
+
+        let steps = &p.snapshot().steps;
+        assert_eq!(steps.len(), 2);
+        let lanes = &steps[0].lanes;
+        assert_eq!(lanes.len(), 3);
+        assert_eq!((lanes[0].angles.clone(), lanes[0].highlighted_angle), (vec![0], None));
+        assert_eq!((lanes[1].angles.clone(), lanes[1].highlighted_angle), (vec![0, 90], Some(90)));
+        // 未知方向（shape 0）省略，车道保序
+        assert_eq!((lanes[2].angles.clone(), lanes[2].highlighted_angle), (vec![-90], None));
+        assert!(steps[1].lanes.is_empty());
+
+        // 信件：只有第一条机动带 0x5204，且与其关联
+        assert_eq!(letter.lanes.len(), 1);
+        assert_eq!(letter.lanes[0].lanes.len(), 3);
+        assert_eq!(letter.maneuvers[0].linked_lane_guidance_index, Some(letter.lanes[0].lane_guidance_index));
+        assert_eq!(letter.maneuvers[1].linked_lane_guidance_index, None);
+        let ids: Vec<u16> = letter.encode().iter().map(|m| m.msg_id).collect();
+        assert_eq!(ids, vec![0x5202, 0x5202, 0x5204, 0x5201]);
+    }
+
+    /// 方向角映射表（规格 §3）。
+    #[test]
+    fn lane_angle_table() {
+        let table = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(NavPipeline::lane_angle);
+        assert_eq!(table, [Some(0), Some(-45), Some(45), Some(-90), Some(90), Some(-135), Some(135), Some(-180), Some(180)]);
+        assert_eq!(NavPipeline::lane_angle(0), None);
     }
 
     /// 状态机：REROUTING 快照 → 0x5201 state=5。

@@ -50,6 +50,11 @@ pub struct Config {
     pub car: Option<CarTarget>,
     /// CarPlay 配对记录文件（本机身份 + 已配对车机）。`None` = 仅内存。
     pub car_pairing: Option<PathBuf>,
+    /// 向手机声明仪表显示屏（服务发现追加仪表视频 sink 与其输入源）。支持
+    /// 仪表板屏的导航 App 会为这块屏单独建会话并推送画面。
+    pub cluster_display: bool,
+    /// 仪表显示屏视频落盘文件（Annex-B，每次会话覆盖；形态与 `video_dump` 相同）。
+    pub cluster_dump: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -72,6 +77,8 @@ impl Default for Config {
             developer_identity: None,
             car: None,
             car_pairing: None,
+            cluster_display: false,
+            cluster_dump: None,
         }
     }
 }
@@ -91,6 +98,8 @@ pub const USAGE: &str = "aacourier —— AA 无感建链 + 接收（常驻守�
   --port <n>            adb 形态的本地转发端口（默认 5278）
   --no-bringup          adb 形态只做端口转发，不拉起 / 不回收 AA 进程
   --video-dump <file>   视频落盘（Annex-B，每次会话覆盖）
+  --cluster-display     向手机声明仪表显示屏（导航 App 可为它单独推一路画面）
+  --cluster-dump <file> 仪表显示屏视频落盘（Annex-B，每次会话覆盖）
   --audio-dump <prefix> 音频落盘（<prefix>-media.pcm / -guidance.pcm）
   --letters-dump <file> 导航信件日志（追加）
   --input-file <file>   车机输入注入文件（每行：tap x,y / key <按键名>，
@@ -157,6 +166,8 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
             }
             "--no-bringup" => bringup = false,
             "--video-dump" => cfg.video_dump = Some(PathBuf::from(value("--video-dump")?)),
+            "--cluster-display" => cfg.cluster_display = true,
+            "--cluster-dump" => cfg.cluster_dump = Some(PathBuf::from(value("--cluster-dump")?)),
             "--audio-dump" => cfg.audio_dump = Some(PathBuf::from(value("--audio-dump")?)),
             "--letters-dump" => cfg.letters_dump = Some(PathBuf::from(value("--letters-dump")?)),
             "--input-file" => cfg.input_file = Some(PathBuf::from(value("--input-file")?)),
@@ -262,6 +273,16 @@ mod tests {
         // --help 以用法文本作为错误返回
         let err = parse_args(&args(&["--help"])).unwrap_err();
         assert!(err.starts_with("aacourier ——"));
+    }
+
+    /// 仪表显示屏：默认不声明；`--cluster-display` 开启，画面可单独落盘。
+    #[test]
+    fn cluster_flags() {
+        let off = parse_args(&args(&[])).unwrap();
+        assert!(!off.cluster_display && off.cluster_dump.is_none());
+        let on = parse_args(&args(&["--cluster-display", "--cluster-dump", "cluster.h264"])).unwrap();
+        assert!(on.cluster_display);
+        assert_eq!(on.cluster_dump.as_deref(), Some(std::path::Path::new("cluster.h264")));
     }
 
     /// CarPlay 连线参数：固定地址 / 自动发现（接口可指定）、配对记录文件。

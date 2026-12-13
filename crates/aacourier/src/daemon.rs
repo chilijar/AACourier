@@ -131,6 +131,7 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         session.set_verbose(cfg.verbose);
         session.set_developer_identity(cfg.developer_identity.unwrap_or(false));
+        session.set_cluster_display(cfg.cluster_display);
         session.set_ping_interval(Some(cfg.ping_interval));
         session.set_stall_timeout(Some(cfg.stall_timeout));
         {
@@ -141,7 +142,10 @@ pub fn run(cfg: Config) -> RunSummary {
         stats.attach(&cfg, &mut session);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
         let nth = sup.stats.sessions;
-        eprintln!("[aacourier] 会话 #{nth} 建立（{} 个通道待开）", 9);
+        eprintln!(
+            "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
+            9 + if cfg.cluster_display { 2 } else { 0 }
+        );
 
         let budget = match cfg.run_for {
             Some(d) => d.saturating_sub(start.elapsed()),

@@ -24,7 +24,8 @@ pub enum VideoEvent {
 /// 同一容器格式，见 [`crate::nav_pipeline::load_replay`]）。
 pub use crate::nav_pipeline::load_replay;
 
-/// AV 消息 → 视频事件（仅 ch2 的 CODEC_CONFIG/DATA 两族；其余 None）。
+/// AV 消息 → 视频事件（仅视频通道——主屏 ch2 与仪表显示屏
+/// [`crate::session::CLUSTER_VIDEO_CHANNEL`]——的 CODEC_CONFIG/DATA 两族；其余 None）。
 ///
 /// **DATA 体格式**（body = 消息载荷剥去 2B msg_id 后；aa-proxy overlay.rs
 /// 的 `frame_data[2..10]`/`[10..]` 是全消息坐标，换算到 body 即减 2，
@@ -35,7 +36,7 @@ pub use crate::nav_pipeline::load_replay;
 /// false → 全帧被 needs_keyframe 拒。
 pub fn on_av_message(channel: u8, msg_type: u16, body: &[u8]) -> Option<VideoEvent> {
     use crate::session::av_msg;
-    if channel != 2 {
+    if channel != 2 && channel != crate::session::CLUSTER_VIDEO_CHANNEL {
         return None;
     }
     match msg_type {
@@ -106,6 +107,8 @@ mod tests {
         );
         // ch4/ch5 的 CODEC_CONFIG 非视频事件（音频编解码配置）
         assert_eq!(on_av_message(4, 0x0001, &cfg), None);
+        // 仪表显示屏通道的视频消息同样是视频事件（形态与主屏一致）
+        assert_eq!(on_av_message(crate::session::CLUSTER_VIDEO_CHANNEL, 0x0001, &cfg), Some(VideoEvent::Config(cfg.to_vec())));
 
         // DATA：[8B 时戳 µs BE][Annex-B]——剥 8B；IDR（0x65）→ keyframe
         let idr = [

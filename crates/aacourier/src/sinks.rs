@@ -1,8 +1,9 @@
 //! 接收出口：会话事件 → 落盘文件 / 运行计数。
 //!
-//! 会话的三路出口（视频 / 音频 / 信件）是无界通道，必须有人持续排空——
-//! 每路一个排空线程：写文件（配置了才写）并累计计数。反向输入（ch3）
-//! 不经过这里：它由会话自己轮询注入文件（[`aahost::AaHostSession::set_input_file`]）。
+//! 会话的四路出口（主屏视频 / 仪表显示屏视频 / 音频 / 信件）是无界通道，
+//! 必须有人持续排空——每路一个排空线程：写文件（配置了才写）并累计计数。
+//! 反向输入（ch3）不经过这里：它由会话自己轮询注入文件
+//! （[`aahost::AaHostSession::set_input_file`]）。
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -23,6 +24,10 @@ pub struct Stats {
     pub video_frames: AtomicU64,
     pub video_keyframes: AtomicU64,
     pub video_bytes: AtomicU64,
+    /// 仪表显示屏（手机为它单独推的一路画面）的帧 / 关键帧 / 字节数。
+    pub cluster_frames: AtomicU64,
+    pub cluster_keyframes: AtomicU64,
+    pub cluster_bytes: AtomicU64,
     pub audio_media_events: AtomicU64,
     pub audio_media_samples: AtomicU64,
     pub audio_guidance_events: AtomicU64,
@@ -40,10 +45,12 @@ impl Stats {
     pub fn snapshot(&self) -> String {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
-            "视频 {} 帧（关键帧 {}，{:.1}MB）｜音频 媒体 {} 事件/{} 样本、导航 {} 事件/{} 样本｜信件 {} 封",
+            "视频 {} 帧（关键帧 {}，{:.1}MB）｜仪表视频 {} 帧（关键帧 {}）｜音频 媒体 {} 事件/{} 样本、导航 {} 事件/{} 样本｜信件 {} 封",
             get(&self.video_frames),
             get(&self.video_keyframes),
             get(&self.video_bytes) as f64 / 1e6,
+            get(&self.cluster_frames),
+            get(&self.cluster_keyframes),
             get(&self.audio_media_events),
             get(&self.audio_media_samples),
             get(&self.audio_guidance_events),
@@ -75,9 +82,11 @@ impl Sinks {
     /// 落盘文件打不开不算失败——记一行后继续（接收与计数照常）。
     pub fn attach(&self, cfg: &Config, session: &mut AaHostSession) {
         let (video_tx, video_rx) = mpsc::channel();
+        let (cluster_tx, cluster_rx) = mpsc::channel();
         let (audio_tx, audio_rx) = mpsc::channel();
         let (letter_tx, letter_rx) = mpsc::channel();
         session.set_video_sink(video_tx);
+        session.set_cluster_video_sink(cluster_tx);
         session.set_audio_sink(audio_tx);
         session.set_letter_sink(letter_tx);
 
@@ -86,9 +95,18 @@ impl Sinks {
             .name("video-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
-                move || drain_video(video_rx, video, stats)
+                move || drain_video(video_rx, video, stats, VideoStream::Main)
             })
             .expect("spawn video sink");
+
+        let cluster = cfg.cluster_dump.as_deref().and_then(|p| open(p, false));
+        std::thread::Builder::new()
+            .name("cluster-sink".into())
+            .spawn({
+                let stats = Arc::clone(&self.stats);
+                move || drain_video(cluster_rx, cluster, stats, VideoStream::Cluster)
+            })
+            .expect("spawn cluster sink");
 
         let audio = cfg.audio_dump.as_deref().map(|prefix| {
             let stem = prefix.with_extension(""); // 前缀里的点不当扩展名
@@ -139,19 +157,35 @@ fn with_suffix(stem: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(text)
 }
 
-fn drain_video(rx: mpsc::Receiver<VideoEvent>, mut out: Option<File>, stats: Arc<Stats>) {
+/// 两路视频共用一套排空逻辑，各记各的计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoStream {
+    Main,
+    Cluster,
+}
+
+fn drain_video(
+    rx: mpsc::Receiver<VideoEvent>,
+    mut out: Option<File>,
+    stats: Arc<Stats>,
+    stream: VideoStream,
+) {
+    let (frames, keyframes, bytes_total) = match stream {
+        VideoStream::Main => (&stats.video_frames, &stats.video_keyframes, &stats.video_bytes),
+        VideoStream::Cluster => (&stats.cluster_frames, &stats.cluster_keyframes, &stats.cluster_bytes),
+    };
     for ev in rx {
         let (bytes, keyframe) = match &ev {
             VideoEvent::Config(sps) => (sps.as_slice(), None),
             VideoEvent::Frame { data, is_keyframe, .. } => (data.as_slice(), Some(*is_keyframe)),
         };
         if let Some(kf) = keyframe {
-            Stats::bump(&stats.video_frames, 1);
+            Stats::bump(frames, 1);
             if kf {
-                Stats::bump(&stats.video_keyframes, 1);
+                Stats::bump(keyframes, 1);
             }
         }
-        Stats::bump(&stats.video_bytes, bytes.len() as u64);
+        Stats::bump(bytes_total, bytes.len() as u64);
         if let Some(f) = out.as_mut() {
             let _ = f.write_all(bytes);
         }
@@ -220,7 +254,7 @@ mod tests {
         tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0, 0, 0, 1, 0x65], is_keyframe: true }).unwrap();
         tx.send(VideoEvent::Frame { pts_us: 2, data: vec![0, 0, 0, 1, 0x41], is_keyframe: false }).unwrap();
         drop(tx);
-        drain_video(rx, open(&path, false), Arc::clone(&stats));
+        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Main);
         assert_eq!(std::fs::read(&path).unwrap(), vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0, 0, 0, 1, 0x41]);
         assert_eq!(stats.video_frames.load(Ordering::Relaxed), 2);
         assert_eq!(stats.video_keyframes.load(Ordering::Relaxed), 1);
@@ -257,10 +291,30 @@ mod tests {
         let stats = Arc::new(Stats::default());
         tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0; 10], is_keyframe: false }).unwrap();
         drop(tx);
-        drain_video(rx, None, Arc::clone(&stats));
+        drain_video(rx, None, Arc::clone(&stats), VideoStream::Main);
         assert_eq!(stats.video_frames.load(Ordering::Relaxed), 1);
         let text = stats.snapshot();
         assert!(text.contains("视频 1 帧") && text.contains("0.0MB"), "{text}");
+    }
+
+    /// 仪表显示屏视频：与主屏同一事件类型，但落盘与计数各自独立。
+    #[test]
+    fn cluster_video_drains_into_own_file_and_counters() {
+        let dir = std::env::temp_dir().join(format!("aacourier-test-{}-cluster", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cluster.h264");
+        let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(Stats::default());
+        tx.send(VideoEvent::Config(vec![0, 0, 0, 1, 0x67])).unwrap();
+        tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0, 0, 0, 1, 0x65], is_keyframe: true }).unwrap();
+        drop(tx);
+        drain_video(rx, open(&path, false), Arc::clone(&stats), VideoStream::Cluster);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65]);
+        assert_eq!((stats.cluster_frames.load(Ordering::Relaxed), stats.cluster_keyframes.load(Ordering::Relaxed)), (1, 1));
+        assert_eq!(stats.video_frames.load(Ordering::Relaxed), 0, "主屏计数不受影响");
+        let text = stats.snapshot();
+        assert!(text.contains("仪表视频 1 帧（关键帧 1）"), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 信件日志行：编码后的消息 ID 与字节数。

@@ -42,6 +42,12 @@ pub mod control_msg {
     pub const BYEBYE_RESPONSE: u16 = 16;
 }
 
+/// 仪表显示屏的视频 sink 通道：SDR 服务 10（`display_type = CLUSTER` 的媒体
+/// sink，见 [`AaHostSession::set_cluster_display`]）。手机经它送仪表板屏画面。
+pub const CLUSTER_VIDEO_CHANNEL: ChannelId = 10;
+/// 仪表显示屏的输入通道：SDR 服务 11（方向键 + 副触屏）。
+pub const CLUSTER_INPUT_CHANNEL: ChannelId = 11;
+
 /// AV 通道消息 ID（0x8000 族，aasdk MediaMessageId）。
 pub mod av_msg {
     pub const DATA: u16 = 0x0000;
@@ -233,6 +239,12 @@ pub struct SessionReport {
     pub nav_maneuvers: usize,
     /// 收到的位置/剩余距离拍数（0x8007 CurrentPosition）。
     pub nav_positions: usize,
+    /// 手机宣告仪表会话开始的次数（0x8001 InstrumentClusterStart）。
+    pub cluster_starts: usize,
+    /// 手机宣告仪表会话结束的次数（0x8002 InstrumentClusterStop）。
+    pub cluster_stops: usize,
+    /// 已弃用的转向 / 距离事件条数（0x8004 / 0x8005，ENUM 型仪表用的消息）。
+    pub nav_turn_events: usize,
     pub pings: usize,
     /// 收到的保活应答数（本端主动 PING_REQUEST 的 PING_RESPONSE）。
     pub ping_responses: usize,
@@ -465,6 +477,12 @@ pub struct AaHostSession {
     letter_sink: Option<std::sync::mpsc::Sender<rgi::Letter>>,
     /// 视频事件出口（Phase 2：AirPlay 屏幕流转发方注入；None 时仅 AADUMP 落盘）。
     video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
+    /// 是否向手机声明仪表显示屏（SDR 追加服务 10 / 11）。须在连接前设置——
+    /// 改变服务集对手机而言是另一台车机。
+    cluster_display: bool,
+    /// 仪表显示屏的视频事件出口（与 `video_sink` 同一事件类型，画面来自
+    /// [`CLUSTER_VIDEO_CHANNEL`]）。
+    cluster_video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
     /// 反向输入入口（Phase 2：AirPlay HID 解码事件经此注入 ch3；run 泵吸）。
     input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
     /// 音频事件出口（Phase 2：ch4/ch5 PCM → AirPlay 音频流转发方）。
@@ -684,6 +702,8 @@ impl AaHostSession {
             nav_flush_letter: None,
             letter_sink: None,
             video_sink: None,
+            cluster_display: false,
+            cluster_video_sink: None,
             input_rx: None,
             audio_sink: None,
             stall_timeout: None,
@@ -719,6 +739,34 @@ impl AaHostSession {
     /// 注入视频事件出口（Phase 2：ch2 编码配置/帧经此送 AirPlay 屏幕流转发方）。
     pub fn set_video_sink(&mut self, sink: std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>) {
         self.video_sink = Some(sink);
+    }
+
+    /// 是否向手机声明仪表显示屏。默认不声明（九服务形态，与 DHU 2.0 实抓一致）；
+    /// 声明后 SDR 追加两项服务——仪表显示屏的视频 sink（[`CLUSTER_VIDEO_CHANNEL`]：
+    /// 800x480@30，`display_type = CLUSTER`）与它的输入源（[`CLUSTER_INPUT_CHANNEL`]：
+    /// 方向键 + 副触屏）。支持仪表板屏的导航 App 会为这块屏单独建会话并推画面。
+    pub fn set_cluster_display(&mut self, enabled: bool) {
+        self.cluster_display = enabled;
+    }
+
+    /// 注入仪表显示屏的视频事件出口（编码配置 / 帧，形态与主屏相同）。
+    pub fn set_cluster_video_sink(
+        &mut self,
+        sink: std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>,
+    ) {
+        self.cluster_video_sink = Some(sink);
+    }
+
+    /// 按通道取视频事件出口：主屏 → `video_sink`，仪表显示屏 → `cluster_video_sink`。
+    fn video_sink_for(
+        &self,
+        channel: ChannelId,
+    ) -> Option<&std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>> {
+        if channel == CLUSTER_VIDEO_CHANNEL {
+            self.cluster_video_sink.as_ref()
+        } else {
+            self.video_sink.as_ref()
+        }
     }
 
     /// 注入反向输入入口（Phase 2：车机触摸/dpad 经 AirPlay HID 解码后由
@@ -1193,8 +1241,9 @@ impl AaHostSession {
                     &proto::nav_focus_notification_bytes(&resp)?,
                 )?;
             }
-            // AV 通道 setup 请求（ch2 视频 H264 / ch4 媒体音频 / ch5 导航语音 PCM）
-            (2..=5, av_msg::SETUP_REQUEST) => {
+            // AV 通道 setup 请求（ch2 视频 H264 / ch4 媒体音频 / ch5 导航语音 PCM /
+            // 仪表显示屏视频——同一套应答）
+            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::SETUP_REQUEST) => {
                 // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`，
                 // Config proto 权威语义（aasdk media/shared/message/Config.proto）：
                 //   field1 status=2（STATUS_READY）、field2 max_unacked=2、
@@ -1210,6 +1259,12 @@ impl AaHostSession {
                     let focus = vec![0x08, 0x01, 0x10, 0x01];
                     self.send_encrypted(2, av_msg::VIDEO_FOCUS_NOTIFICATION, &focus)?;
                 }
+                if channel == CLUSTER_VIDEO_CHANNEL {
+                    // 仪表显示屏同理：配置就绪后主动宣告焦点（DHU 2.1 的仪表板屏
+                    // 配置 StartupFocus=true——手机只在焦点授予后才为这块屏出画面）
+                    let focus = vec![0x08, 0x01, 0x10, 0x01];
+                    self.send_encrypted(CLUSTER_VIDEO_CHANNEL, av_msg::VIDEO_FOCUS_NOTIFICATION, &focus)?;
+                }
             }
             // ch1 传感器请求：手机请求 HU 提供传感器数据
             // （实测 type=13 DRIVING_STATUS / type=10 NIGHT_MODE，period=0 尽快）
@@ -1224,31 +1279,33 @@ impl AaHostSession {
                 self.send_sensor_batch()?;
             }
             // AV 流开始（手机→HU）：Start{session_id, configuration_index}
-            (2..=5, av_msg::START_INDICATION) => {
+            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::START_INDICATION) => {
                 // proto: field1 session_id(varint)、field2 configuration_index(varint)
                 let sid = proto_varint(body, 1).unwrap_or(0);
                 self.av_sessions.insert(channel, (sid as i32, 0));
             }
             // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）
-            (2..=5, av_msg::CODEC_CONFIG) => {
-                if channel == 2 {
+            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::CODEC_CONFIG) => {
+                if channel == 2 || channel == CLUSTER_VIDEO_CHANNEL {
                     // Phase 2：视频事件出口（编码配置 → AirPlay 屏幕流转发方）
                     if let (Some(ev), Some(sink)) = (
                         crate::video_pipeline::on_av_message(channel, msg_type, body),
-                        self.video_sink.as_ref(),
+                        self.video_sink_for(channel),
                     ) {
                         let _ = sink.send(ev);
                     }
+                    if channel == 2 {
                     if let Some(path) = std::env::var("AADUMP").ok() {
                         use std::io::Write;
                         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                             let _ = f.write_all(body);
                         }
                     }
+                    }
                 }
             }
             // AV 数据消息：累计 ACK（流控必需——缺 ACK 手机 2s 丢帧并拆会话）
-            (2..=5, av_msg::DATA) => {
+            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::DATA) => {
                 // AADUMP：视频流落盘（Annex-B 原样，跳过 DATA 头 8B 时戳）
                 if channel == 2 && body.len() > 8 {
                     if let Some(path) = std::env::var("AADUMP").ok() {
@@ -1267,10 +1324,10 @@ impl AaHostSession {
                     push_varint(&mut b, *ack as u64);
                     self.send_encrypted(channel, av_msg::ACK, &b)?;
                 }
-                // Phase 2：视频事件出口（帧 → AirPlay 屏幕流转发方；仅 ch2）
+                // Phase 2：视频事件出口（帧 → AirPlay 屏幕流转发方；主屏与仪表显示屏）
                 if let (Some(ev), Some(sink)) = (
                     crate::video_pipeline::on_av_message(channel, msg_type, body),
-                    self.video_sink.as_ref(),
+                    self.video_sink_for(channel),
                 ) {
                     let _ = sink.send(ev);
                 }
@@ -1282,20 +1339,20 @@ impl AaHostSession {
                     let _ = sink.send(ev);
                 }
             }
-            // ch2 视频焦点请求：手机请求投屏焦点（mode=1 PROJECTED）
-            (2, av_msg::VIDEO_FOCUS_REQUEST) => {
+            // ch2 / 仪表显示屏视频焦点请求：手机请求投屏焦点（mode=1 PROJECTED）
+            (2 | CLUSTER_VIDEO_CHANNEL, av_msg::VIDEO_FOCUS_REQUEST) => {
                 // VideoFocusRequestNotification{mode, reason} → 回 VideoFocusNotification：
                 // focus=1（VIDEO_FOCUS_PROJECTED 授予）+ unsolicited=false
                 // 帧类型 = SPECIFIC（aasdk VideoMediaSinkService::sendVideoFocusIndication）
                 let resp = vec![0x08, 0x01, 0x10, 0x00];
-                self.send_encrypted(2, av_msg::VIDEO_FOCUS_NOTIFICATION, &resp)?;
+                self.send_encrypted(channel, av_msg::VIDEO_FOCUS_NOTIFICATION, &resp)?;
             }
-            // ch3 按键绑定请求：手机声明它可注入的键码表（packed int32）
-            (3, input_msg::KEY_BINDING_REQUEST) => {
+            // ch3（主屏）/ ch11（仪表显示屏）按键绑定请求：手机声明它可注入的键码表
+            (3 | CLUSTER_INPUT_CHANNEL, input_msg::KEY_BINDING_REQUEST) => {
                 // KeyBindingRequest{keycodes} → KeyBindingResponse{status=0}
                 // 帧类型 = SPECIFIC（aasdk InputSourceService 49/62 行）
                 let resp = vec![0x08, 0x00];
-                self.send_encrypted(3, input_msg::KEY_BINDING_RESPONSE, &resp)?;
+                self.send_encrypted(channel, input_msg::KEY_BINDING_RESPONSE, &resp)?;
             }
             // ch6 导航状态（Trip 数据，NavigationStatusMessageId 族）——结构化解码
             // + Trip→RGI 映射（1c 真数据链：ch6 语义 → rgi::aa_trip → 信件字节）
@@ -1303,10 +1360,23 @@ impl AaHostSession {
             //   0x8003 NAVIGATION_STATUS{status: 0=UNAVAILABLE/1=ACTIVE/2=INACTIVE/3=REROUTING}
             //   0x8006 NAVIGATION_STATE{steps{maneuver{type}, road{name}, cue{alternate_text}}, destinations}
             //   0x8007 NAVIGATION_CURRENT_POSITION{step_distance{distance{meters,display_value,display_units}, time_to_step_seconds}}
-            (6, 0x8003..=0x8007) => {
+            (6, 0x8001..=0x8007) => {
                 // ch6 NavigationStatus 族 → NavPipeline（与回放/测试共用实现）。
                 // 观测日志与 report 计数保留在会话层（协议侧职责）
                 match msg_type {
+                    // 仪表会话起止：手机在支持图像的仪表上开始 / 停止投送（无需应答）
+                    0x8001 => {
+                        self.report.cluster_starts += 1;
+                        eprintln!("[aahost] NAV 仪表：手机开始仪表会话（InstrumentClusterStart）");
+                    }
+                    0x8002 => {
+                        self.report.cluster_stops += 1;
+                        eprintln!("[aahost] NAV 仪表：手机结束仪表会话（InstrumentClusterStop）");
+                    }
+                    // 已弃用的转向 / 距离事件（ENUM 型仪表消费）：只计数
+                    0x8004 | 0x8005 => {
+                        self.report.nav_turn_events += 1;
+                    }
                     0x8003 => {
                         use proto::aap_protobuf::service::navigationstatus::message::NavigationStatus;
                         if let Ok(m) = NavigationStatus::decode(body) {
@@ -1324,7 +1394,20 @@ impl AaHostSession {
                                 let mtype = step.maneuver.as_ref().and_then(|x| x.r#type).unwrap_or(0);
                                 let road = step.road.as_ref().and_then(|r| r.name.clone());
                                 let cue = step.cue.as_ref().and_then(|c| c.alternate_text.first().cloned());
-                                eprintln!("[aahost] NAV step 机动=type:{mtype} 道路={road:?} 提示={cue:?}");
+                                let lanes: Vec<String> = step
+                                    .lanes
+                                    .iter()
+                                    .map(|l| {
+                                        format!(
+                                            "{:?}",
+                                            l.lane_directions.iter().map(|d| (d.shape, d.is_highlighted)).collect::<Vec<_>>()
+                                        )
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "[aahost] NAV step 机动=type:{mtype} 道路={road:?} 提示={cue:?} 车道={lanes:?} ({}B)",
+                                    body.len()
+                                );
                             }
                             self.report.nav_maneuvers += 1;
                         }
@@ -1342,6 +1425,18 @@ impl AaHostSession {
                     }
                     _ => {}
                 }
+                // AACH6DUMP=<file>：ch6 原始消息落盘（与回放 fixture 同一容器格式，
+                // `nav_pipeline::load_replay` 可读）——实抓字段形状用
+                if let Ok(path) = std::env::var("AACH6DUMP") {
+                    use std::io::Write as _;
+                    let mut record = Vec::with_capacity(6 + body.len());
+                    record.extend_from_slice(&msg_type.to_be_bytes());
+                    record.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                    record.extend_from_slice(body);
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = f.write_all(&record);
+                    }
+                }
                 if let Some(letter) = self.nav_pipeline.on_message(msg_type, body) {
                     self.nav_flush_letter = Some(letter);
                     self.flush_nav_snapshot();
@@ -1357,6 +1452,25 @@ impl AaHostSession {
         Ok(())
     }
 
+    /// 主屏的视频配置：800x480@60fps H264_BP、密度 160（DHU 623B 实抓同值）。
+    /// 仪表显示屏沿用同一配置，只把帧率改成 30。
+    fn main_video_config() -> proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
+        use proto::aap_protobuf::service::media::shared::message::UiConfig;
+        proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
+            codec_resolution: Some(1),   // VIDEO_800x480
+            frame_rate: Some(1),         // VIDEO_FPS_60
+            width_margin: Some(0),
+            height_margin: Some(0),
+            density: Some(160),
+            decoder_additional_depth: Some(0),
+            viewing_distance: Some(500),
+            pixel_aspect_ratio_e4: Some(10000),
+            real_density: Some(160),
+            video_codec_type: Some(3),   // MEDIA_CODEC_VIDEO_H264_BP
+            ui_config: Some(UiConfig::default()),
+        }
+    }
+
     /// 构造并发送服务发现响应（九服务全集 + 导航 IMAGE 型）。
     /// 构造我方 SDR（默认形态）——服务集/配置逐字段对齐 DHU 623B 实抓
     /// （手机已验证接受的形态），身份换 AACourier。
@@ -1369,13 +1483,14 @@ impl AaHostSession {
     ///   navstatus(6: IMAGE 型 500ms) / phone(7: 空声明) / vendor(8: 白名单) /
     ///   mic source(9: PCM 16k)
     /// - PingConfiguration{3000, 1000, 200, 5}
-    fn build_our_sdr(developer_identity: bool) -> proto::ServiceDiscoveryResponse {
+    fn build_our_sdr(
+        developer_identity: bool,
+        cluster_display: bool,
+    ) -> proto::ServiceDiscoveryResponse {
         use proto::aap_protobuf::service::control::message::{
             ConnectionConfiguration, HeadUnitInfo, PingConfiguration,
         };
-        use proto::aap_protobuf::service::media::shared::message::UiConfig;
         use proto::aap_protobuf::service::media::shared::message::AudioConfiguration;
-        use proto::aap_protobuf::service::media::sink::message::VideoConfiguration;
         use proto::aap_protobuf::service::media::sink::MediaSinkService;
         use proto::aap_protobuf::service::media::source::MediaSourceService;
         use proto::aap_protobuf::service::inputsource::InputSourceService;
@@ -1406,19 +1521,7 @@ impl AaHostSession {
 
         // ② video sink（服务 2）：800x480@60fps H264_BP、密度 160
         let video = MediaSinkService {
-            video_configs: vec![VideoConfiguration {
-                codec_resolution: Some(1),   // VIDEO_800x480
-                frame_rate: Some(1),         // VIDEO_FPS_60
-                width_margin: Some(0),
-                height_margin: Some(0),
-                density: Some(160),
-                decoder_additional_depth: Some(0),
-                viewing_distance: Some(500),
-                pixel_aspect_ratio_e4: Some(10000),
-                real_density: Some(160),
-                video_codec_type: Some(3),   // MEDIA_CODEC_VIDEO_H264_BP
-                ui_config: Some(UiConfig::default()),
-            }],
+            video_configs: vec![Self::main_video_config()],
             display_id: Some(0),
             display_type: Some(0),           // DISPLAY_TYPE_MAIN
             ..Default::default()
@@ -1505,18 +1608,53 @@ impl AaHostSession {
             available_while_in_call: None,
         };
 
+        let mut channels = vec![
+            Service { id: 1, sensor_source_service: Some(sensor), ..Default::default() },
+            Service { id: 2, media_sink_service: Some(video), ..Default::default() },
+            Service { id: 3, input_source_service: Some(input), ..Default::default() },
+            Service { id: 4, media_sink_service: Some(guidance_audio), ..Default::default() },
+            Service { id: 5, media_sink_service: Some(media_audio), ..Default::default() },
+            Service { id: 6, navigation_status_service: Some(nav), ..Default::default() },
+            Service { id: 7, phone_status_service: Some(phone), ..Default::default() },
+            Service { id: 8, vendor_extension_service: Some(vendor), ..Default::default() },
+            Service { id: 9, media_source_service: Some(mic), ..Default::default() },
+        ];
+        if cluster_display {
+            // ⑩/⑪ 仪表显示屏（可选）：display_id = 1、display_type = CLUSTER 的第二个
+            // 视频 sink + 它的输入源（方向键 + 副触屏）。形态对齐 DHU 2.1 的
+            // 仪表板屏配置（800x480@30）与 aa-proxy-rs 的 display injection。
+            channels.push(Service {
+                id: CLUSTER_VIDEO_CHANNEL as i32,
+                media_sink_service: Some(MediaSinkService {
+                    available_type: Some(3), // H264_BP
+                    video_configs: vec![proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
+                        frame_rate: Some(2), // VIDEO_FPS_30
+                        ..Self::main_video_config()
+                    }],
+                    display_id: Some(1),
+                    display_type: Some(1), // DISPLAY_TYPE_CLUSTER
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            channels.push(Service {
+                id: CLUSTER_INPUT_CHANNEL as i32,
+                input_source_service: Some(InputSourceService {
+                    keycodes_supported: vec![19, 20, 21, 22, 23], // 方向键 + 确认
+                    touchscreen: vec![TouchScreen {
+                        width: 800,
+                        height: 480,
+                        r#type: Some(2),
+                        is_secondary: Some(true),
+                    }],
+                    display_id: Some(1),
+                    ..Default::default() },
+                ),
+                ..Default::default()
+            });
+        }
         proto::ServiceDiscoveryResponse {
-            channels: vec![
-                Service { id: 1, sensor_source_service: Some(sensor), ..Default::default() },
-                Service { id: 2, media_sink_service: Some(video), ..Default::default() },
-                Service { id: 3, input_source_service: Some(input), ..Default::default() },
-                Service { id: 4, media_sink_service: Some(guidance_audio), ..Default::default() },
-                Service { id: 5, media_sink_service: Some(media_audio), ..Default::default() },
-                Service { id: 6, navigation_status_service: Some(nav), ..Default::default() },
-                Service { id: 7, phone_status_service: Some(phone), ..Default::default() },
-                Service { id: 8, vendor_extension_service: Some(vendor), ..Default::default() },
-                Service { id: 9, media_source_service: Some(mic), ..Default::default() },
-            ],
+            channels,
             // 身份：AACourier（非 DHU 伪装；deprecated 字段同步填齐——部分
             // AA 版本仍读旧字段）。开发者身份只换品牌/型号四处
             make: Some(make.into()),
@@ -1563,7 +1701,7 @@ impl AaHostSession {
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
         } else {
-            let sdr = Self::build_our_sdr(self.developer_identity);
+            let sdr = Self::build_our_sdr(self.developer_identity, self.cluster_display);
             proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
@@ -1670,7 +1808,7 @@ mod sdr_tests {
     #[test]
     fn our_sdr_full_form_matches_dhu_service_set() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false);
+        let ours = AaHostSession::build_our_sdr(false, false);
         let bytes = ours.encode_to_vec();
         // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
         assert!(
@@ -1730,12 +1868,39 @@ mod sdr_tests {
         assert_eq!(dhu_dec.make.as_deref(), Some("Google"));
     }
 
+    /// 仪表显示屏声明：在九服务之后追加服务 10（视频 sink：display_id=1、
+    /// display_type=CLUSTER、800x480@30 H264）与 11（输入源：方向键 + 副触屏）；
+    /// 原有九项不变。
+    #[test]
+    fn cluster_display_appends_video_and_input_services() {
+        use prost::Message as _;
+        let ours = AaHostSession::build_our_sdr(false, true);
+        let ids: Vec<i32> = ours.channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let cluster = &ours.channels[9];
+        let sink = cluster.media_sink_service.as_ref().expect("服务 10 应是媒体 sink");
+        assert_eq!(sink.display_id, Some(1));
+        assert_eq!(sink.display_type, Some(1), "DISPLAY_TYPE_CLUSTER");
+        assert_eq!(sink.available_type, Some(3), "H264_BP");
+        let cfg = &sink.video_configs[0];
+        assert_eq!((cfg.codec_resolution, cfg.frame_rate, cfg.video_codec_type), (Some(1), Some(2), Some(3)));
+        let input = &ours.channels[10];
+        let source = input.input_source_service.as_ref().expect("服务 11 应是输入源");
+        assert_eq!(source.display_id, Some(1));
+        assert_eq!(source.keycodes_supported, vec![19, 20, 21, 22, 23]);
+        assert_eq!(source.touchscreen[0].is_secondary, Some(true));
+        // 主屏不受影响；SDR 可编码
+        let main = ours.channels[1].media_sink_service.as_ref().unwrap();
+        assert_eq!((main.display_id, main.display_type), (Some(0), Some(0)));
+        assert!(ours.encode_to_vec().len() > 400);
+    }
+
     /// 开发者身份：只换品牌/型号（含 headunit_info 旧字段），服务集与
     /// AACourier 身份逐项一致。
     #[test]
     fn developer_identity_only_swaps_make_and_model() {
-        let ours = AaHostSession::build_our_sdr(false);
-        let dev = AaHostSession::build_our_sdr(true);
+        let ours = AaHostSession::build_our_sdr(false, false);
+        let dev = AaHostSession::build_our_sdr(true, false);
         assert_eq!(dev.make.as_deref(), Some(crate::DEVELOPER_MAKE));
         assert_eq!(dev.model.as_deref(), Some(crate::DEVELOPER_MODEL));
         assert_eq!(dev.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));
