@@ -9,7 +9,8 @@
 //! - [`labcar`]：实验室车机（rx 侧全真实现，回环 TCP），阶段可观测。
 //! - [`tunnel`]：**W4——AirPlay 会话内的 iAP2 控制隧道**（RGI 信件的无线承载）：
 //!   识别/认证/订阅/信件投递/停订全链，两侧会话逻辑为我方实现（骑 catplay
-//!   link 引擎，帧经 `Command::IApSendMessage` 往返）。
+//!   link 引擎，帧经 `Command::IApSendMessage` 往返）。[`tunnel::run_idle`]
+//!   只做握手、不投递内容（守护进程的 CarPlay 连线）。
 //!
 //! W1（经典蓝牙 RFCOMM 发现/配对）与 W2（WiFi 入网）在会话之前，见
 //! docs/wireless-protocol.md §5 的分块；W3/W4 实测记录见其 §6/§7。
@@ -40,4 +41,6 @@ pub mod video;
 
 pub use client::{Session, SessionError, SessionSummary, connect, connect_known, summarize};
 pub use labcar::{CarIdentity, CarReport, LabCar, LabCarError, LabMode};
-pub use tunnel::{CarTunnelMode, CarTunnelReport, Check, TunnelError, TunnelReport, run_script, run_tunnel};
+pub use tunnel::{
+    CarTunnelMode, CarTunnelReport, Check, TunnelError, TunnelReport, run_idle, run_script, run_tunnel,
+};

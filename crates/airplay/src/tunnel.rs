@@ -705,6 +705,84 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
+/// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道，**只握手、不投递任何内容**
+/// （守护进程的 CarPlay 连线）。
+///
+/// 车机在 AirPlay 会话建立后立刻发起 iAP2 链路握手（DETECT / SYN）并等待
+/// 识别与认证；不应答它就一直重发（实验室车机实测：每秒数十帧）。本泵与
+/// [`run_full`] 用同一套引擎和手机侧会话逻辑，但没有信件 / 视频 / 音频 /
+/// 输入源；车机的订阅（0x5200）与停订（0x5203）也都不结束隧道——只有会话
+/// 关闭、出错或到达 `timeout` 才返回。中途丢弃本 future 即停止（无需收尾）。
+///
+/// `on_progress` 在识别、认证、订阅各自首次达成时被调用一次，参数是当时的
+/// 报告快照。
+pub async fn run_idle<F: FnMut(&TunnelReport)>(
+    transmitter: &AirPlayTransmitterProxyRef,
+    timeout: Duration,
+    mut on_progress: F,
+) -> Result<TunnelReport, TunnelError> {
+    let report = Arc::new(Mutex::new(TunnelReport::default()));
+    let phone_session = PhoneCsmSession::new(report.clone());
+    // 手机 = iAP2 链路服务端（server=true，对齐 catplay 无线/USB 手机角色）：
+    // 车机引擎（server=false）发起 DETECT/SYN，我方应答。
+    let (mut iap2, mut drain) =
+        AsyncClient::new(true, CsmRemote::airplay(), Box::new(phone_session));
+
+    let deadline = Instant::now() + timeout;
+    let (mut seen_identified, mut seen_authenticated, mut seen_subscribed) = (false, false, false);
+    // 车机消失时命令队列不一定报"关闭"（实测：对端走掉后 `pop_command`
+    // 一直挂起），会话关闭事件才是可靠的结束信号。
+    let closed = transmitter.closed();
+    tokio::pin!(closed);
+    loop {
+        if Instant::now() > deadline {
+            return Err(TunnelError::Timeout(timeout));
+        }
+        let pending = tokio::select! {
+            _ = &mut closed => return Err(TunnelError::Closed),
+            cmd = transmitter.pop_command() => match cmd {
+                Some(p) => Some(p),
+                None => return Err(TunnelError::Closed),
+            },
+            _ = iap2.sleep() => None,
+            _ = drain.sleep() => None,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+        };
+        if let Some(mut pending) = pending {
+            if let Command::IApSendMessage(c) = pending.command() {
+                iap2.read_frame_buf(c.data.as_ref());
+            }
+            // 对称于车机侧处理（catplay receiver 同款：恒 Ok）
+            pending.respond_ok();
+        }
+
+        // 引泵：链路事件 → 会话回调（识别/认证）；出站帧入 drain
+        iap2.reconcile().await?;
+
+        // 出站：drain → IApSendMessage 发回车机
+        while let Some(frame) = drain.take() {
+            transmitter.send_command_noresp(
+                &Command::IApSendMessage(CommandIApSendMessage {
+                    data: frame.frame.as_slice().to_vec().into(),
+                }),
+                CMD_SEND_TIMEOUT,
+            )?;
+        }
+
+        let snapshot = report.lock().unwrap().clone();
+        for (flag, seen) in [
+            (snapshot.identified, &mut seen_identified),
+            (snapshot.authenticated, &mut seen_authenticated),
+            (snapshot.subscribed, &mut seen_subscribed),
+        ] {
+            if flag && !*seen {
+                *seen = true;
+                on_progress(&snapshot);
+            }
+        }
+    }
+}
+
 /// [`run_full`] 的信件单流形态（无视频）——行为与历史版本一致。
 pub async fn run_live(
     transmitter: &AirPlayTransmitterProxyRef,
