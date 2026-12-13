@@ -16,7 +16,9 @@
 第二步 = CarPlay 通道，分两段：第一段 = 连线（守护进程以手机角色连车机，
 建立 AirPlay 会话并完成 iAP2 控制隧道握手，配对记录落盘、断线重连，`--car`
 开启，**已完成并在实验室车机验证**，不发送媒体和信件）；第二段 = 把四路
-出口接到这条会话上（未开始）。1a/1b/1c 的实验室闭环
+出口接到这条会话上——主屏画面、声音、导航信件、车机输入回传已接入
+（`--car-forward`，**已在实验室车机验证**），仪表显示屏的画面尚未接到
+CarPlay 侧。1a/1b/1c 的实验室闭环
 （固定信件 / 假导航回放 / 真数据上 HUD）见 PLAN.md。
 
 ## 技术栈
@@ -57,7 +59,8 @@ crates/
 ├── aacourier/ # **守护进程**（pi 板部署形态）：组装无感建链 + 会话 + 四路
 │              #   接收出口（视频/音频/信件落盘与计数、车机按键注入文件）；
 │              #   carlink.rs = CarPlay 连线（定位车机 / 配对记录落盘 +
-│              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连）
+│              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连 /
+│              #   会话上的转发泵）；forward.rs = AA 侧出口 → 车机会话的桥
 ├── courier/   # Courier 客户端：TCP 实验室模式 demo
 └── vendor/    # catplay 树（路径依赖，exclude 出测试面）+ carplayd 元数据
 ```
@@ -120,6 +123,18 @@ crates/
   MEDIA=3 / TELEPHONY=4`。SDR 服务 4（ch4）是**导航播报**（单声道 16k/48k），
   服务 5（ch5）才是**媒体音乐**（48k 双声道）——与 DHU 623B 实抓一致。
   2026-12-13 之前的代码把两者标反，已更正（`audio_pipeline` 模块文档）。
+- **仪表显示屏（2026-12-13 模拟器实测）**：服务发现里追加一项
+  `display_type = CLUSTER`、`display_id = 1` 的视频 sink（800x480@30）和一项
+  `display_id = 1` 的输入源（方向键 + 副触屏），手机连上后即打开这两个通道。
+  **Setup 后必须主动给这块屏发 VideoFocusNotification（PROJECTED），手机才
+  开始出画面**——不发是 0 帧，发了之后 App 的仪表会话一启动就有画面
+  （导航开始前即有）。画面形态与主屏相同（Annex-B，DATA 头 8B 时戳）。
+- **导航数据里没有车道**（2026-12-13 模拟器实测，AA 17.8）：amapilot 的行程
+  带车道（其日志 `lanes=2 +img`），但手机发来的 NavigationState 每步只有
+  `maneuver.type`、`road.name`、`cue.alternate_text`（约 47 字节），没有
+  `lanes`；原因未定位。每条消息只含当前一步。CurrentPosition 的距离带
+  `display_value` / `display_units`。车道 → 0x5204 的解码与映射已就绪
+  （`nav_pipeline::lane_angle`、`rgi::AaTripToRgi`），线上有车道即生效。
 - **车机按键 → 手机**：全部经 ch3 `KeyEvent{keycode, down}`，键码 = AA
   `KeyCode` 枚举（与 Android keycode 同值）。翻译表 `aahost::input::HID_KEYS`
   + SDR 的 `keycodes_supported` 自动包含全部可译键码。真机实测有效的有：
@@ -177,12 +192,17 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
-cargo test --workspace            # 全仓测试（当前 238 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 250 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
 #     CarPlay 连线：以手机角色连车机，建立 AirPlay 会话并完成 iAP2 握手
 #     （auto = mDNS 发现；只连接，不发送媒体和信件）
+#   --car-forward       在车机会话上转发主屏画面、声音、导航信件，车机按键
+#                       回传手机（须与 --car 同用；仪表画面不转发）
+#   --cluster-display [--cluster-dump c.h264]
+#     向手机声明仪表显示屏（导航 App 单独推一路画面），可单独落盘
+#   调试：AACH6DUMP=<file> 把手机发来的导航原始消息按回放格式落盘
 #   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
 #   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
 #   `key next` / `key play-pause` / `key voice` / `tap x,y` …
@@ -222,7 +242,18 @@ cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信
    会不会被车机断开，都要上车才知道。实验室里强制配对路径撞 catplay
    rx 的会话锁（已知问题 1），所以"配对记录落盘 → 重连走快路径"是用预配对
    的车机验证的（`crates/aacourier/tests/carlink.rs`）。`--car auto` 的
-   mDNS 发现在本机无法验证（WSL2 NAT 组播受限）。
+   mDNS 发现在本机无法验证（WSL2 NAT 组播受限）。转发（`--car-forward`）
+   同样只在实验室车机验证过。
+9. **HUD 的车道指引拿不到数据**：手机发来的导航数据不含车道（见「AA 侧」）。
+   要让 HUD 显示车道箭头，要么查清 AA 在什么条件下才发车道，要么让 amapilot
+   把车道写进能过 AA 的文本字段。车机的 HUD 是否画车道也尚未在真车上确认。
+10. **仪表显示屏的画面还没有送到 CarPlay**：AA 侧已能收到（`--cluster-display`），
+    CarPlay 侧的第二路屏幕（catplay `setup_alt_screen`，需车机启用 AltScreen
+    特征）尚未接入；实验室车机不支持这路屏幕，接入时需要先给它加上
+    （属于车机侧代码）。
+11. **转发遇到慢车机时会丢事件**：AA 侧到车机会话的通道有容量上限（64），
+    满了就丢弃（画面跳帧、声音断续），不让数据在内存里堆积。真实车机上的
+    表现未测。
 
 ## 构建与调试环境
 
