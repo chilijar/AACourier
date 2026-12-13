@@ -61,6 +61,7 @@ crates/
 │              #   carlink.rs = CarPlay 连线（定位车机 / 配对记录落盘 +
 │              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连 /
 │              #   会话上的转发泵）；forward.rs = AA 侧出口 → 车机会话的桥
+│              #   （留存编码配置、车机中途接入时请手机补发关键帧）
 ├── courier/   # Courier 客户端：TCP 实验室模式 demo
 └── vendor/    # catplay 树（路径依赖，exclude 出测试面）+ carplayd 元数据
 ```
@@ -129,6 +130,20 @@ crates/
   **Setup 后必须主动给这块屏发 VideoFocusNotification（PROJECTED），手机才
   开始出画面**——不发是 0 帧，发了之后 App 的仪表会话一启动就有画面
   （导航开始前即有）。画面形态与主屏相同（Annex-B，DATA 头 8B 时戳）。
+- **编码配置与关键帧只在画面流开始时发一次**（2026-12-13 模拟器实测，AA 17.8）：
+  三场 110–200s 的会话里，主屏的编码配置各 1 次、关键帧各 1 个，仪表屏的
+  关键帧 1–2 个。车机晚于手机接入时等不到它们，转发泵也就一直没有画面可送。
+  补救办法（与 aa-proxy-rs 相同）：在该通道上连发两条**主动**的
+  `VideoFocusNotification`，先 NATIVE（focus=2）再 PROJECTED（focus=1），手机
+  随即 `StopIndication` → `StartIndication` → 重新发编码配置 → 关键帧，会话
+  不断。注意 `VideoFocusMode` 是 PROJECTED=1 / NATIVE=2（NATIVE 不是 0）。
+  会话层入口是 `AaHostSession::set_control_rx` + `SessionControl::VideoKeyframe`。
+- **转发桥与建链顺序无关**：手机与车机谁先连上不受控制，任何一侧重连都会
+  再出现另一种顺序。所以桥（`aacourier::forward::ForwardHub`）留存主屏最近
+  一次的编码配置，新的车机会话建立时先补发给转发泵；转发泵拿到配置后仍在等
+  关键帧时，经 `ForwardHub::request_video_keyframe` 请手机补发（间隔 2s、至多
+  3 次；车机发来 `forceKeyFrame` 时同样转给手机）。车机侧的第二路屏幕则相反：
+  车机有第二块屏且启用了 `altScreen` 才建立，不先建再丢。
 - **导航数据里没有车道**（2026-12-13 模拟器实测，AA 17.8）：amapilot 的行程
   带车道（其日志 `lanes=2 +img`），但手机发来的 NavigationState 每步只有
   `maneuver.type`、`road.name`、`cue.alternate_text`（约 47 字节），没有
@@ -192,7 +207,7 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
-cargo test --workspace            # 全仓测试（当前 250 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 257 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -205,7 +220,8 @@ cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 s
 #   调试：AACH6DUMP=<file> 把手机发来的导航原始消息按回放格式落盘
 #   --video-dump v.h264 --audio-dump a --letters-dump l.log --input-file tap
 #   向 --input-file 写指令即可模拟车机输入：`key media` / `key nav` /
-#   `key next` / `key play-pause` / `key voice` / `tap x,y` …
+#   `key next` / `key play-pause` / `key voice` / `tap x,y` …；
+#   `keyframe` = 请手机补发一个主屏关键帧（调试用）
 cargo run --bin aahost-demo 127.0.0.1:5278        # AA 宿主调试（逐消息日志）
 cargo run --bin testcar           # iAP2 层闭环（假车机）
 cargo run --bin courier-demo      #   + Courier 客户端（TCP 模式）
@@ -243,7 +259,8 @@ cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信
    rx 的会话锁（已知问题 1），所以"配对记录落盘 → 重连走快路径"是用预配对
    的车机验证的（`crates/aacourier/tests/carlink.rs`）。`--car auto` 的
    mDNS 发现在本机无法验证（WSL2 NAT 组播受限）。转发（`--car-forward`）
-   同样只在实验室车机验证过。
+   同样只在实验室车机验证过；车机中途接入时的关键帧补发，手机一侧在模拟器
+   上验证过、车机一侧只在实验室车机上验证过。
 9. **HUD 的车道指引拿不到数据**：手机发来的导航数据不含车道（见「AA 侧」）。
    要让 HUD 显示车道箭头，要么查清 AA 在什么条件下才发车道，要么让 amapilot
    把车道写进能过 AA 的文本字段。车机的 HUD 是否画车道也尚未在真车上确认。
@@ -254,6 +271,9 @@ cargo run --bin courier-air-demo <addr> [replay]  #   + 手机角色（固定信
 11. **转发遇到慢车机时会丢事件**：AA 侧到车机会话的通道有容量上限（64），
     满了就丢弃（画面跳帧、声音断续），不让数据在内存里堆积。真实车机上的
     表现未测。
+12. **车机在导航进行中接入时，收到的第一封导航信件不是"路线开始"那一封**：
+    信件是按手机发来的导航数据逐封生成的，车机中途接入只能收到之后的。
+    真车是否接受没有测过。
 
 ## 构建与调试环境
 
