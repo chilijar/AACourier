@@ -1,0 +1,166 @@
+//! 守护主循环：建链 → 接收 → 断线处置 → 重连，直到运行时限。
+//!
+//! ```text
+//! ┌─ acquire（bring-up → 连接 → 握手；失败时回收对端重试一次）─┐
+//! │ 失败：退避后重来                                          │
+//! └─ 成功 ─▶ 接上接收出口 ─▶ 会话运行 ─▶ 结束原因？            │
+//!                                        │ 计划内（到时限）→ 退出 │
+//!                                        │ 其余 → release（是否回收对端 + 退避时长）→ 重连
+//! ```
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aahost::link::{LinkError, LinkStats, LinkSupervisor};
+use aahost::session::SessionEnd;
+
+use crate::config::Config;
+use crate::sinks::Sinks;
+
+/// 握手 / 单次等待手机连入的时限（真机握手远小于 1s；对端楔死时不应久等）。
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建链失败后的固定等待。
+const RETRY_WAIT: Duration = Duration::from_secs(2);
+/// 单次 `run` 的上限（"一直运行"用足够大的值，避免 Instant 加法溢出）。
+const FOREVER: Duration = Duration::from_secs(3600 * 24 * 365);
+
+/// 链路状态（心跳线程读取）。
+#[derive(Debug, Default)]
+struct LinkState {
+    /// 当前会话的建立时刻（未连接为 None）。
+    connected_since: Mutex<Option<Instant>>,
+}
+
+/// 一次守护运行的结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    /// 运行时长。
+    pub ran: Duration,
+    /// 握手成功的会话数。
+    pub sessions: usize,
+    /// 建链尝试次数。
+    pub attempts: usize,
+    /// 回收对端 head unit server 的次数。
+    pub recycles: usize,
+    /// 最后一个会话的结束原因。
+    pub last_end: Option<SessionEnd>,
+}
+
+impl From<&LinkStats> for RunSummary {
+    fn from(s: &LinkStats) -> Self {
+        Self { attempts: s.attempts, sessions: s.sessions, recycles: s.recycles, ..Default::default() }
+    }
+}
+
+/// 运行守护进程，直到 [`Config::run_for`] 时限（`None` = 一直运行）。
+pub fn run(cfg: Config) -> RunSummary {
+    let stats = Sinks::new();
+    let state = Arc::new(LinkState::default());
+    {
+        let heartbeat_cfg = cfg.clone();
+        let stats = Arc::clone(&stats.stats);
+        let state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("heartbeat".into())
+            .spawn(move || heartbeat(&heartbeat_cfg, &state, &stats))
+            .expect("spawn heartbeat");
+    }
+
+    // 车机侧输入注入（车机按键 / 触摸的模拟入口；真车上由 CarPlay HID 通路
+    // 喂同一个入口）。发送端按会话更换，断开期间的输入直接丢弃。
+    let input_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>>> =
+        Arc::new(Mutex::new(None));
+    if let Some(path) = cfg.input_file.clone() {
+        crate::input::spawn(path, Arc::clone(&input_tx));
+        eprintln!("[aacourier] 车机输入注入：监听文件 {}", cfg.input_file.as_ref().unwrap().display());
+    }
+
+    let start = Instant::now();
+    let expired = || cfg.run_for.is_some_and(|d| start.elapsed() >= d);
+    let mut summary = RunSummary::default();
+    // 建链方式里可能带着本端监听地址——先执行 bring-up 把它打印出来
+    let mut sup = LinkSupervisor::new(cfg.link.clone());
+    if let Err(e) = sup.prepare() {
+        eprintln!("[aacourier] 初始 bring-up 未成：{e}（稍后随建链重试）");
+    }
+    if let Some(addr) = sup.listen_addr() {
+        eprintln!("[aacourier] 监听 {addr}，等待手机连入…");
+    }
+    eprintln!(
+        "[aacourier] 启动：建链方式 {:?}｜车机身份 {}",
+        cfg.link,
+        if cfg.developer_identity.unwrap_or(false) { "开发者身份（DHU）" } else { "AACourier" }
+    );
+
+    loop {
+        if expired() {
+            break;
+        }
+        let mut session = match sup.acquire(IO_TIMEOUT) {
+            Ok(s) => s,
+            Err(LinkError::NoPeer(_)) => continue, // 监听形态：没有手机不是故障，继续等
+            Err(e) => {
+                eprintln!("[aacourier] 建链未成：{e}——{}s 后重试", RETRY_WAIT.as_secs());
+                std::thread::sleep(RETRY_WAIT);
+                continue;
+            }
+        };
+        session.set_verbose(cfg.verbose);
+        session.set_developer_identity(cfg.developer_identity.unwrap_or(false));
+        session.set_ping_interval(Some(cfg.ping_interval));
+        session.set_stall_timeout(Some(cfg.stall_timeout));
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.set_input_rx(rx);
+            *input_tx.lock().unwrap() = Some(tx);
+        }
+        stats.attach(&cfg, &mut session);
+        *state.connected_since.lock().unwrap() = Some(Instant::now());
+        let nth = sup.stats.sessions;
+        eprintln!("[aacourier] 会话 #{nth} 建立（{} 个通道待开）", 9);
+
+        let budget = match cfg.run_for {
+            Some(d) => d.saturating_sub(start.elapsed()),
+            None => FOREVER,
+        };
+        let report = session.run(budget);
+        drop(session);
+        *input_tx.lock().unwrap() = None;
+        *state.connected_since.lock().unwrap() = None;
+
+        summary.sessions += 1;
+        summary.last_end = Some(report.end);
+        eprintln!(
+            "[aacourier] 会话 #{nth} 结束：{:?}｜通道 {:?}｜信件 {}｜{}",
+            report.end,
+            report.channels_opened,
+            report.nav_letters,
+            stats.stats.snapshot()
+        );
+        if !report.errors.is_empty() {
+            eprintln!("[aacourier] 会话错误（{} 条，前 3 条）：{:?}", report.errors.len(), &report.errors[..report.errors.len().min(3)]);
+        }
+        if report.end == SessionEnd::Deadline && expired() {
+            break;
+        }
+        let wait = sup.release(report.end);
+        eprintln!("[aacourier] {}s 后重连", wait.as_secs());
+        std::thread::sleep(wait);
+    }
+    summary.ran = start.elapsed();
+    summary.attempts = sup.stats.attempts;
+    summary.recycles = sup.stats.recycles;
+    summary
+}
+
+/// 心跳：按配置间隔打印一行链路与接收状态。
+fn heartbeat(cfg: &Config, state: &LinkState, stats: &crate::sinks::Stats) {
+    loop {
+        std::thread::sleep(cfg.heartbeat);
+        let link = match *state.connected_since.lock().unwrap() {
+            Some(since) => format!("已连接 {}s", since.elapsed().as_secs()),
+            None => "待命（未连接）".to_string(),
+        };
+        eprintln!("[aacourier] 心跳：{link}｜{}", stats.snapshot());
+    }
+}

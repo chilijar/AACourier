@@ -1,0 +1,274 @@
+//! 接收出口：会话事件 → 落盘文件 / 运行计数。
+//!
+//! 会话的三路出口（视频 / 音频 / 信件）是无界通道，必须有人持续排空——
+//! 每路一个排空线程：写文件（配置了才写）并累计计数。反向输入（ch3）
+//! 不经过这里：它由会话自己轮询注入文件（[`aahost::AaHostSession::set_input_file`]）。
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aahost::audio_pipeline::AudioEvent;
+use aahost::video_pipeline::VideoEvent;
+use aahost::AaHostSession;
+
+use crate::config::Config;
+
+/// 运行计数（心跳与收尾报告的数据源）。
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub video_frames: AtomicU64,
+    pub video_keyframes: AtomicU64,
+    pub video_bytes: AtomicU64,
+    pub audio_media_events: AtomicU64,
+    pub audio_media_samples: AtomicU64,
+    pub audio_guidance_events: AtomicU64,
+    pub audio_guidance_samples: AtomicU64,
+    /// 产出的 RGI 信件封数（映射层每次快照变化产出的一封）。
+    pub letters: AtomicU64,
+}
+
+impl Stats {
+    fn bump(counter: &AtomicU64, by: u64) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// 一行摘要。
+    pub fn snapshot(&self) -> String {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            "视频 {} 帧（关键帧 {}，{:.1}MB）｜音频 媒体 {} 事件/{} 样本、导航 {} 事件/{} 样本｜信件 {} 封",
+            get(&self.video_frames),
+            get(&self.video_keyframes),
+            get(&self.video_bytes) as f64 / 1e6,
+            get(&self.audio_media_events),
+            get(&self.audio_media_samples),
+            get(&self.audio_guidance_events),
+            get(&self.audio_guidance_samples),
+            get(&self.letters),
+        )
+    }
+}
+
+/// 本会话的接收出口。
+pub struct Sinks {
+    /// 运行计数（跨会话累计）。
+    pub stats: Arc<Stats>,
+}
+
+impl Default for Sinks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sinks {
+    pub fn new() -> Self {
+        Self { stats: Arc::new(Stats::default()) }
+    }
+
+    /// 把三路出口接到会话上并启动排空线程。
+    ///
+    /// 落盘文件打不开不算失败——记一行后继续（接收与计数照常）。
+    pub fn attach(&self, cfg: &Config, session: &mut AaHostSession) {
+        let (video_tx, video_rx) = mpsc::channel();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        let (letter_tx, letter_rx) = mpsc::channel();
+        session.set_video_sink(video_tx);
+        session.set_audio_sink(audio_tx);
+        session.set_letter_sink(letter_tx);
+
+        let video = cfg.video_dump.as_deref().and_then(|p| open(p, false));
+        std::thread::Builder::new()
+            .name("video-sink".into())
+            .spawn({
+                let stats = Arc::clone(&self.stats);
+                move || drain_video(video_rx, video, stats)
+            })
+            .expect("spawn video sink");
+
+        let audio = cfg.audio_dump.as_deref().map(|prefix| {
+            let stem = prefix.with_extension(""); // 前缀里的点不当扩展名
+            (
+                open(&with_suffix(&stem, "-media.pcm"), false),
+                open(&with_suffix(&stem, "-guidance.pcm"), false),
+            )
+        });
+        std::thread::Builder::new()
+            .name("audio-sink".into())
+            .spawn({
+                let stats = Arc::clone(&self.stats);
+                move || drain_audio(audio_rx, audio, stats)
+            })
+            .expect("spawn audio sink");
+
+        let letters = cfg.letters_dump.as_deref().and_then(|p| open(p, true));
+        std::thread::Builder::new()
+            .name("letters-sink".into())
+            .spawn({
+                let stats = Arc::clone(&self.stats);
+                move || drain_letters(letter_rx, letters, stats)
+            })
+            .expect("spawn letters sink");
+    }
+}
+
+/// 打开落盘文件；失败时记一行并返回 `None`。
+fn open(path: &Path, append: bool) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    if append {
+        opts.append(true).create(true);
+    } else {
+        opts.write(true).create(true).truncate(true);
+    }
+    match opts.open(path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("[aacourier] 落盘文件 {} 无法打开：{e}（该路只计数不落盘）", path.display());
+            None
+        }
+    }
+}
+
+fn with_suffix(stem: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut text = stem.to_string_lossy().into_owned();
+    text.push_str(suffix);
+    std::path::PathBuf::from(text)
+}
+
+fn drain_video(rx: mpsc::Receiver<VideoEvent>, mut out: Option<File>, stats: Arc<Stats>) {
+    for ev in rx {
+        let (bytes, keyframe) = match &ev {
+            VideoEvent::Config(sps) => (sps.as_slice(), None),
+            VideoEvent::Frame { data, is_keyframe, .. } => (data.as_slice(), Some(*is_keyframe)),
+        };
+        if let Some(kf) = keyframe {
+            Stats::bump(&stats.video_frames, 1);
+            if kf {
+                Stats::bump(&stats.video_keyframes, 1);
+            }
+        }
+        Stats::bump(&stats.video_bytes, bytes.len() as u64);
+        if let Some(f) = out.as_mut() {
+            let _ = f.write_all(bytes);
+        }
+    }
+}
+
+fn drain_audio(
+    rx: mpsc::Receiver<AudioEvent>,
+    mut out: Option<(Option<File>, Option<File>)>,
+    stats: Arc<Stats>,
+) {
+    for ev in rx {
+        let (is_media, data) = match &ev {
+            AudioEvent::Media { data, .. } => (true, data),
+            AudioEvent::Guidance { data, .. } => (false, data),
+        };
+        let counter = if is_media { &stats.audio_media_events } else { &stats.audio_guidance_events };
+        Stats::bump(counter, 1);
+        let samples = if is_media { &stats.audio_media_samples } else { &stats.audio_guidance_samples };
+        Stats::bump(samples, (data.len() / 2) as u64);
+        if let Some((media, guidance)) = out.as_mut() {
+            let _ = if is_media { media.as_mut() } else { guidance.as_mut() }.map(|f| f.write_all(data));
+        }
+    }
+}
+
+/// 一封信件的日志行：时间戳 + 结构摘要 + 编码后的消息清单。
+fn letter_line(letter: &rgi::Letter) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let msgs: Vec<String> = letter
+        .encode()
+        .iter()
+        .map(|m| format!("0x{:04X} {}B", m.msg_id, m.payload.len()))
+        .collect();
+    format!("{} maneuvers={} lanes={} msgs=[{}]", ts, letter.maneuvers.len(), letter.lanes.len(), msgs.join(", "))
+}
+
+fn drain_letters(rx: mpsc::Receiver<rgi::Letter>, mut out: Option<File>, stats: Arc<Stats>) {
+    for letter in rx {
+        Stats::bump(&stats.letters, 1);
+        let line = letter_line(&letter);
+        eprintln!("[aacourier] 信件 {line}");
+        if let Some(f) = out.as_mut() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// 帧与编码配置都原样落盘，计数按帧累计（配置不计帧）。
+    #[test]
+    fn video_drain_writes_annexb_and_counts_frames() {
+        let dir = std::env::temp_dir().join(format!("aacourier-test-{}-video", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.h264");
+        let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(Stats::default());
+        tx.send(VideoEvent::Config(vec![0, 0, 0, 1, 0x67])).unwrap();
+        tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0, 0, 0, 1, 0x65], is_keyframe: true }).unwrap();
+        tx.send(VideoEvent::Frame { pts_us: 2, data: vec![0, 0, 0, 1, 0x41], is_keyframe: false }).unwrap();
+        drop(tx);
+        drain_video(rx, open(&path, false), Arc::clone(&stats));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0, 0, 0, 1, 0x41]);
+        assert_eq!(stats.video_frames.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.video_keyframes.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.video_bytes.load(Ordering::Relaxed), 15);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 媒体与导航音频分文件、分计数；样本数按 i16 计。
+    #[test]
+    fn audio_drain_splits_media_and_guidance() {
+        let dir = std::env::temp_dir().join(format!("aacourier-test-{}-audio", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media_path = dir.join("a-media.pcm");
+        let guidance_path = dir.join("a-guidance.pcm");
+        let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(Stats::default());
+        tx.send(AudioEvent::Media { pts_us: 1, data: vec![1, 0, 2, 0, 3, 0, 4, 0] }).unwrap();
+        tx.send(AudioEvent::Guidance { pts_us: 2, data: vec![9, 0, 8, 0] }).unwrap();
+        drop(tx);
+        drain_audio(rx, Some((open(&media_path, false), open(&guidance_path, false))), Arc::clone(&stats));
+        assert_eq!(std::fs::read(&media_path).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
+        assert_eq!(std::fs::read(&guidance_path).unwrap(), vec![9, 0, 8, 0]);
+        assert_eq!(stats.audio_media_events.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.audio_media_samples.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.audio_guidance_events.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.audio_guidance_samples.load(Ordering::Relaxed), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 没配落盘文件时只计数（出口仍被排空——通道不会积压）。
+    #[test]
+    fn drains_count_without_files() {
+        let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(Stats::default());
+        tx.send(VideoEvent::Frame { pts_us: 1, data: vec![0; 10], is_keyframe: false }).unwrap();
+        drop(tx);
+        drain_video(rx, None, Arc::clone(&stats));
+        assert_eq!(stats.video_frames.load(Ordering::Relaxed), 1);
+        let text = stats.snapshot();
+        assert!(text.contains("视频 1 帧") && text.contains("0.0MB"), "{text}");
+    }
+
+    /// 信件日志行：编码后的消息 ID 与字节数。
+    #[test]
+    fn letter_line_lists_encoded_messages() {
+        let letter = rgi::letter::fixed_letter();
+        let line = letter_line(&letter);
+        assert!(line.contains("maneuvers="), "{line}");
+        assert!(line.contains("0x5201"), "固定信件应含 0x5201：{line}");
+    }
+}

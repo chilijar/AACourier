@@ -1,0 +1,18 @@
+[package]
+name = "aacourier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AACourier 守护进程（pi 板部署形态）：AA 无感建链 + 接收——常驻运行、断线重连，视频 / 音频 / 导航信件 / 反向输入四路出口；CarPlay 转发在第二步接入"
+
+[dependencies]
+aahost = { path = "../aahost" }
+rgi = { path = "../rgi" }
+
+[lib]
+name = "aacourier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aacourier"
+path = "src/main.rs"
