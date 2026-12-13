@@ -44,6 +44,7 @@ pub mod proto;
 pub mod session;
 pub mod video_pipeline;
 pub mod wire;
+pub mod wireless;
 
 pub use session::{AaHostSession, SessionEnd, SessionReport};
 

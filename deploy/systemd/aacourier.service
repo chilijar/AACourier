@@ -1,0 +1,21 @@
+[Unit]
+Description=AACourier Android Auto to CarPlay bridge
+After=network.target
+
+[Service]
+Type=exec
+User=aacourier
+Group=aacourier
+EnvironmentFile=/etc/aacourier/aacourier.conf
+ExecStart=/usr/local/bin/aacourier --link ${AA_LINK} --car ${CAR_TARGET} $CAR_OPTIONS --car-forward --car-pairing /var/lib/aacourier/pairing
+Restart=on-failure
+RestartSec=2s
+StateDirectory=aacourier
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

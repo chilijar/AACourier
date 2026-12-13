@@ -61,6 +61,7 @@
 | [docs/mock-car-design.md](docs/mock-car-design.md) | mock 车机（CarPlay 配件角色模拟器）设计 |
 | [docs/verification.md](docs/verification.md) | 验证计划：测试金字塔、盒子三形态、CI |
 | [docs/hardware.md](docs/hardware.md) | 硬件要求 |
+| [docs/zero-3w.md](docs/zero-3w.md) | Zero 3W 安装、systemd 服务与只读根目录布局 |
 | [docs/box-recon.md](docs/box-recon.md) | 既有转接盒的侦察清单 |
 | [docs/references.md](docs/references.md) | 参考仓库、证据日志、许可证与来源核查 |
 | [docs/real-car.md](docs/real-car.md) | 真车实验 runbook（1c 实车交付形态：流程/判据/风险） |
