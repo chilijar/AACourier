@@ -1,15 +1,15 @@
 //! # audio — Phase 2：AA 音频流 → CarPlay 音频流转发
 //!
-//! **零转码 PCM 直投**：本仓 SDR 的音频 sink 声明即 PCM（媒体 16k/48k
-//! 单声道 / 导航 48k 双声道）——AA App 因此直接发 PCM，我们原样写入
-//! CarPlay 音频流的 PCM 环。
+//! **零转码 PCM 直投**：本仓 SDR 的音频 sink 声明即 PCM（ch4 导航播报
+//! 16k/48k 单声道 / ch5 媒体音乐 48k 双声道）——AA App 因此直接发 PCM，
+//! 我们原样写入 CarPlay 音频流的 PCM 环。
 //!
 //! ```text
 //! aahost（ch4/ch5）                          AirPlay 手机角色
 //!   DATA(0x0000) [8B 时戳][PCM i16 LE] ──→ AudioEvent
 //!                                            │
-//!              setup_audio(MainAudio, Media, PCM_48000_MONO) ← ch4 媒体
-//!              setup_audio(AltAudio,  Default, PCM_48000_STEREO) ← ch5 导航
+//!              setup_audio(MainAudio, Media, PCM_48000_STEREO) ← ch5 媒体音乐
+//!              setup_audio(AltAudio,  Default, PCM_48000_MONO) ← ch4 导航播报
 //!                                            │
 //!   RelayRecorder.init(ring, control) ← catplay RTP 任务（环生产者交我）
 //!                                            │ ring.write(样本) + control
@@ -164,13 +164,18 @@ pub struct AudioPump {
 }
 
 impl AudioPump {
-    /// 建双流：媒体（MainAudio/Media/48k 单声道）+ 导航（AltAudio/48k 双声道）。
+    /// 建双流：媒体音乐（MainAudio/Media/48k 双声道 ← AA ch5）+ 导航播报
+    /// （AltAudio/48k 单声道 ← AA ch4）。声道数随 AA 侧的声明（2026-12-13
+    /// 真机更正通道语义后的配对）。
+    ///
+    /// 待办（CarPlay 第二步）：格式应从车机 `/info` 声明的各流类型可用
+    /// 格式里选取并与 AA 侧声道数对齐——真车未必同时接受这两种 PCM 形态。
     pub async fn start(transmitter: &AirPlayTransmitterProxyRef) -> Result<Self, AudioError> {
         let media = AudioStream::setup(
             transmitter,
             StreamType::MainAudio,
             AudioType::Media,
-            AudioFormat::PCM_48000_MONO,
+            AudioFormat::PCM_48000_STEREO,
             "media",
         )
         .await?;
@@ -178,7 +183,7 @@ impl AudioPump {
             transmitter,
             StreamType::AltAudio,
             AudioType::Default,
-            AudioFormat::PCM_48000_STEREO,
+            AudioFormat::PCM_48000_MONO,
             "guidance",
         )
         .await?;

@@ -1,0 +1,335 @@
+//! 无感建链集成测试：假手机（AA 手机侧）× 假 adb × 真实 `LinkSupervisor` +
+//! `AaHostSession`。零模拟器依赖——覆盖模拟器上只能人工验证的几条路径：
+//! 自动拉起、握手失败回收、断开后重连、停滞看门狗、监听形态、大消息分片重组、
+//! 四流接收与反向输入。
+
+mod support;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aahost::audio_pipeline::AudioEvent;
+use aahost::input::InputEvent;
+use aahost::link::{LinkStrategy, LinkSupervisor};
+use aahost::session::SessionEnd;
+use aahost::video_pipeline::VideoEvent;
+use aahost::AaHostSession;
+use prost::Message as _;
+
+use support::mock_adb::MockAdb;
+use support::mock_phone::MockPhone;
+use support::free_port;
+
+/// 握手 / 等待连入的时限。
+const IO: Duration = Duration::from_secs(10);
+/// 一轮会话的观察窗口（够手机发完 fixture 流并应答几次 ping）。
+const RUN: Duration = Duration::from_secs(4);
+
+/// adb 受管形态的 supervisor（本地端口 = 空闲端口）。
+fn adb_supervisor(adb: MockAdb) -> (LinkSupervisor<MockAdb>, u16) {
+    let local = free_port();
+    let strategy = LinkStrategy::Adb { serial: None, local_port: local, bringup: true };
+    (LinkSupervisor::with_adb(strategy, adb), local)
+}
+
+/// 会话的三路出口（视频 / 音频 / 信件）。
+struct Taps {
+    video: std::sync::mpsc::Receiver<VideoEvent>,
+    audio: std::sync::mpsc::Receiver<AudioEvent>,
+    letters: std::sync::mpsc::Receiver<rgi::Letter>,
+}
+
+fn tap(session: &mut AaHostSession) -> Taps {
+    let (vt, vr) = std::sync::mpsc::channel();
+    let (at, ar) = std::sync::mpsc::channel();
+    let (lt, lr) = std::sync::mpsc::channel();
+    session.set_video_sink(vt);
+    session.set_audio_sink(at);
+    session.set_letter_sink(lt);
+    session.set_verbose(false);
+    // 常驻运行形态：车机主动保活 + 看门狗
+    session.set_ping_interval(Some(Duration::from_secs(1)));
+    Taps { video: vr, audio: ar, letters: lr }
+}
+
+impl Taps {
+    fn drain(&self) -> (Vec<VideoEvent>, Vec<AudioEvent>, Vec<rgi::Letter>) {
+        (
+            self.video.try_iter().collect(),
+            self.audio.try_iter().collect(),
+            self.letters.try_iter().collect(),
+        )
+    }
+}
+
+fn force_stops(calls: &[String]) -> usize {
+    calls.iter().filter(|c| c.starts_with("am force-stop")).count()
+}
+
+/// 等假手机走完九通道 + Config（媒体流已开始）。
+fn wait_streaming(phone: &MockPhone) {
+    assert!(
+        phone.wait_for(IO, |o| o.channels_opened.len() == 9 && o.configs == 1),
+        "手机未进入媒体流阶段：{:?}",
+        phone.obs()
+    );
+}
+
+/// 完整流程：server 不在听 → 自动拉起 → 端口转发 → 握手 → 九通道 →
+/// 视频 / 音频 / 导航三路数据到达，手机侧收到 ACK 与 ping 应答；SDR 是
+/// 我方构造（默认形态）。
+#[test]
+fn adb_bringup_forwards_then_full_handshake_and_streams() {
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    let listening = adb.listening.clone();
+    let (mut sup, local) = adb_supervisor(adb);
+    assert!(!listening.load(Ordering::Relaxed), "初始：head unit server 未运行");
+
+    let mut session = sup.acquire(IO).expect("首连");
+    assert!(listening.load(Ordering::Relaxed), "建链前应把 server 拉起来");
+    assert_eq!((sup.stats.bringups, sup.stats.recycles), (1, 0));
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|c| c.starts_with(
+            "am start-foreground-service -n com.google.android.projection.gearhead/.companion.DeveloperHeadUnitNetworkService"
+        )),
+        "应以服务 intent 直启：{calls:?}"
+    );
+    assert!(calls.contains(&format!("forward tcp:{local} tcp:5277")), "{calls:?}");
+    assert_eq!(force_stops(&calls), 0, "首连不需要回收");
+
+    let taps = tap(&mut session);
+    let report = session.run(RUN);
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let mut opened = report.channels_opened.clone();
+    opened.sort_unstable();
+    assert_eq!(opened, (1..=9).collect::<Vec<u8>>());
+
+    // 四流到达
+    let (video, audio, letters) = taps.drain();
+    assert!(matches!(video.first(), Some(VideoEvent::Config(_))), "首事件应为编码配置");
+    let frames: Vec<&VideoEvent> = video
+        .iter()
+        .filter(|e| matches!(e, VideoEvent::Frame { .. }))
+        .collect();
+    assert!(frames.len() >= 12, "视频帧数 {}", frames.len());
+    let media = audio.iter().filter(|e| matches!(e, AudioEvent::Media { .. })).count();
+    let guidance = audio.iter().filter(|e| matches!(e, AudioEvent::Guidance { .. })).count();
+    // 通道语义：ch4 = 导航播报（fixture 前 6 条）、ch5 = 媒体音乐（后 4 条）
+    assert!(guidance >= 6 && media >= 4, "音频事件 导航播报 {guidance} / 媒体 {media}");
+    assert!(!letters.is_empty(), "导航 fixture 应产出 RGI 信件");
+
+    // 手机侧观测：九通道开、数据被累计确认、ping 被应答
+    let obs = phone.obs();
+    assert_eq!(obs.channels_opened.len(), 9);
+    assert_eq!(obs.configs, 1);
+    assert_eq!(obs.sensor_responses, 1);
+    // 存活探测由车机发起：主动 ping 被手机应答
+    assert!(report.ping_responses >= 2, "保活应答 {} 次", report.ping_responses);
+    assert_eq!(report.pings, 0, "手机不主动 ping 车机");
+    assert!(!obs.acks.is_empty(), "视频/音频 DATA 应收到 ACK");
+    assert!(obs.pings_answered >= 3, "ping 应答 {} 次", obs.pings_answered);
+    let sdr = aahost::proto::ServiceDiscoveryResponse::decode(obs.sdr_response.as_deref().unwrap())
+        .expect("SDR 可解码");
+    assert_eq!(sdr.make.as_deref(), Some("AACourier"), "默认 SDR = 我方构造");
+    assert_eq!(sdr.channels.len(), 9);
+}
+
+/// 首连授权：手机上挂着 AA 的欢迎授权页 → 自动点 Continue → 回收对端重开
+/// 投影（授权前启动的投影生命周期不干净）→ 返回重开后的会话。
+#[test]
+fn first_connection_consent_is_accepted_then_projection_restarts() {
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    let consent = Arc::clone(&adb.consent);
+    consent.store(true, Ordering::Relaxed);
+    let (mut sup, _) = adb_supervisor(adb);
+
+    let mut session = sup.acquire(IO).expect("授权后应建链成功");
+    assert!(!consent.load(Ordering::Relaxed), "授权页应已被点掉");
+    let calls = calls.lock().unwrap().clone();
+    assert!(calls.contains(&"input tap 865 2190".to_string()), "{calls:?}");
+    assert_eq!(force_stops(&calls), 1, "授权后重开投影（回收一次）");
+    assert_eq!(sup.stats.sessions, 1, "授权前建立的连接不作为会话交出（被丢弃重开）");
+
+    // 重开后的会话正常工作
+    let taps = tap(&mut session);
+    let report = session.run(Duration::from_secs(2));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(!taps.drain().0.is_empty());
+}
+
+/// 没有授权页时不做任何多余动作。
+#[test]
+fn no_consent_dialog_means_no_extra_device_actions() {
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    let (mut sup, _) = adb_supervisor(adb);
+    let _session = sup.acquire(IO).expect("acquire");
+    let calls = calls.lock().unwrap().clone();
+    assert!(!calls.iter().any(|c| c.starts_with("input tap")), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("uiautomator")), "{calls:?}");
+    assert_eq!(sup.stats.sessions, 1);
+}
+
+/// 对端楔死（接受连接但不应答）→ 握手失败 → 回收一次（force-stop + 重启）
+/// → 重试成功；回收恰好一次。
+#[test]
+fn handshake_failure_recycles_server_once_then_recovers() {
+    let phone = Arc::new(MockPhone::spawn());
+    phone.set_wedged(true);
+    let mut adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    {
+        let phone = Arc::clone(&phone);
+        adb.on_force_stop = Some(Box::new(move || phone.set_wedged(false)));
+    }
+    let (mut sup, _) = adb_supervisor(adb);
+
+    let mut session = sup.acquire(IO).expect("回收后应建链成功");
+    assert_eq!(sup.stats.recycles, 1, "握手失败后回收一次");
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(force_stops(&calls), 1, "{calls:?}");
+    assert_eq!(phone.obs().connections, 2, "楔死连接 + 重试连接");
+
+    let taps = tap(&mut session);
+    let report = session.run(Duration::from_secs(2));
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(!taps.drain().0.is_empty(), "重试后的会话正常收流");
+}
+
+/// 手机端断开（TCP 层）→ 会话以 PeerClosed 结束 → 直接重连成功，不回收
+/// server（模拟器实测：TCP 断开后无须 force-stop）。
+#[test]
+fn peer_close_reconnects_without_recycling() {
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let calls = adb.calls.clone();
+    let (mut sup, _) = adb_supervisor(adb);
+
+    let mut session = sup.acquire(IO).expect("首连");
+    {
+        let phone = Arc::clone(&phone);
+        std::thread::spawn(move || {
+            assert!(phone.wait_for(IO, |o| o.authed >= 1));
+            phone.close();
+        });
+    }
+    session.set_verbose(false);
+    let report = session.run(IO);
+    assert_eq!(report.end, SessionEnd::PeerClosed, "{:?}", report.errors);
+    let wait = sup.release(report.end);
+    assert!(!wait.is_zero(), "非计划内结束应退避");
+
+    let _session = sup.acquire(IO).expect("直接重连");
+    assert_eq!(sup.stats.recycles, 0, "TCP 层断开不回收");
+    assert_eq!(force_stops(&calls.lock().unwrap().clone()), 0);
+    assert_eq!(phone.obs().connections, 2);
+}
+
+/// 对端沉默但 TCP 未断 → 停滞看门狗结束会话（Stalled）→ 归为协议级失败，
+/// 下次建链前回收 server。
+#[test]
+fn stall_watchdog_ends_session_and_schedules_recycle() {
+    let phone = Arc::new(MockPhone::spawn());
+    let adb = MockAdb::new(vec![("emulator-5554", "device")], phone.addr);
+    let (mut sup, _) = adb_supervisor(adb);
+
+    let mut session = sup.acquire(IO).expect("首连");
+    tap(&mut session);
+    session.set_stall_timeout(Some(Duration::from_secs(2)));
+    {
+        let phone = Arc::clone(&phone);
+        std::thread::spawn(move || {
+            assert!(phone.wait_for(IO, |o| o.authed >= 1));
+            phone.set_paused(true);
+        });
+    }
+    let report = session.run(IO);
+    assert_eq!(report.end, SessionEnd::Stalled, "{:?}", report.errors);
+    drop(session); // 旧会话释放后手机侧才会回到接受连接的状态
+    sup.release(report.end);
+
+    let _session = sup.acquire(IO).expect("回收后重新建链");
+    assert_eq!(sup.stats.recycles, 1, "协议级失败 → 建链前回收");
+}
+
+/// 盒子形态的连接方向：本端监听，手机连入；协议角色不变。四流 + 反向输入
+/// 全部到达。
+#[test]
+fn listen_form_accepts_phone_and_receives_every_stream() {
+    let port = free_port();
+    let mut sup = LinkSupervisor::new(
+        LinkStrategy::Listen(format!("127.0.0.1:{port}").parse().unwrap()),
+    );
+    sup.prepare().expect("bind");
+    let addr = sup.listen_addr().expect("监听地址");
+    let phone = Arc::new(MockPhone::spawn());
+    phone.connect_to(addr);
+
+    let mut session = sup.acquire(IO).expect("手机连入 + 握手");
+    let taps = tap(&mut session);
+    // 反向输入：九通道开成后由"车机屏"注入一个按键
+    let (input_tx, input_rx) = std::sync::mpsc::channel();
+    session.set_input_rx(input_rx);
+    {
+        let phone = Arc::clone(&phone);
+        std::thread::spawn(move || {
+            wait_streaming(&phone);
+            input_tx
+                .send(InputEvent::Key { keycode: 19, down: true })
+                .expect("input channel");
+        });
+    }
+    let report = session.run(RUN);
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let (video, audio, letters) = taps.drain();
+    assert!(video.iter().filter(|e| matches!(e, VideoEvent::Frame { .. })).count() >= 12);
+    assert!(!audio.is_empty() && !letters.is_empty());
+    let obs = phone.obs();
+    assert_eq!(obs.input_reports, 1, "反向输入应到达手机：{obs:?}");
+    assert!(obs.pings_answered >= 3);
+}
+
+/// 大消息分片：手机把一条 100KB 的消息拆成 13 片（FIRST / MIDDLE×11 / LAST，
+/// 每片独立 TLS 记录）→ 宿主重组为一条完整消息，并回累计 ACK。
+#[test]
+fn large_message_fragments_are_reassembled() {
+    let phone = Arc::new(MockPhone::spawn());
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let taps = tap(&mut session);
+    let payload = 100_000usize;
+    {
+        let phone = Arc::clone(&phone);
+        std::thread::spawn(move || {
+            wait_streaming(&phone);
+            phone.send(2, false, 0x0000, vec![0xab; payload]);
+        });
+    }
+    let report = session.run(RUN);
+    assert_eq!(report.end, SessionEnd::Deadline);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let (video, _, _) = taps.drain();
+    let whole = video.iter().find_map(|e| match e {
+        VideoEvent::Frame { data, .. } if data.len() == payload - 8 => Some(data.clone()),
+        _ => None,
+    });
+    let data = whole.expect("应重组出一条完整的 100KB 消息（DATA 体 = 8B 时戳 + 载荷）");
+    assert!(data.iter().all(|&b| b == 0xab), "重组内容应逐字节一致");
+    let obs = phone.obs();
+    assert!(
+        obs.acks.iter().any(|(ch, ack)| *ch == 2 && *ack >= 25),
+        "分片消息也应被累计确认：{:?}",
+        obs.acks
+    );
+}

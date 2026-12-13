@@ -27,18 +27,25 @@
 //! - 实抓：`~/tmp/aa-capture-proxy.py` 夹在 adb forward 与 DHU 之间（本机
 //!   模拟器 + AA 17.8 + DHU 2.0 + faketime 链路）
 //!
+//! ## 会话从哪里来
+//!
+//! [`session::AaHostSession::connect`] 直连一个地址；常驻运行用 [`link`]——
+//! 它负责会话之前的那一段（自动拉起开发版 head unit server、端口转发、
+//! 断线重连与楔死回收），并支持本端监听等手机连入的盒子形态。
+//!
 //! 许可证注意：proto 定义与开发证书（headunit.crt/key，GAL dev CA 签发、
 //! 2045 到期）来自 aasdk（GPL-3.0），本仓整体 GPL-3.0，相容。
 
 pub mod audio_pipeline;
 pub mod input;
+pub mod link;
 pub mod nav_pipeline;
 pub mod proto;
 pub mod session;
 pub mod video_pipeline;
 pub mod wire;
 
-pub use session::{AaHostSession, SessionReport};
+pub use session::{AaHostSession, SessionEnd, SessionReport};
 
 pub const AASDK_MAJOR: u16 = 1;
 pub const AASDK_MINOR: u16 = 7;
@@ -46,4 +53,10 @@ pub const AASDK_MINOR: u16 = 7;
 /// 开发证书（PEM，aasdk cert/ 原样内嵌）。
 pub const HEADUNIT_CRT: &str = include_str!("../certs/headunit.crt");
 /// 开发私钥（PEM）。
+
+/// SDR 开发者身份的品牌字段（官方开发用机 DHU 的身份——见
+/// [`session::AaHostSession::set_developer_identity`]）。
+pub const DEVELOPER_MAKE: &str = "Google";
+/// SDR 开发者身份的型号字段。
+pub const DEVELOPER_MODEL: &str = "Desktop Head Unit";
 pub const HEADUNIT_KEY: &str = include_str!("../certs/headunit.key");

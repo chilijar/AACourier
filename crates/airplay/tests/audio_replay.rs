@@ -1,4 +1,5 @@
-//! Phase 2 音频转发端到端：合成 PCM fixture（ch4 媒体/ch5 导航 DATA 记录）
+//! Phase 2 音频转发端到端：合成 PCM fixture（ch4 导航播报 / ch5 媒体音乐
+//! DATA 记录——通道语义见 aahost::audio_pipeline）
 //! → `run_full` 音频泵 → AirPlay 双音频流（MainAudio/AltAudio）→ labcar
 //! 车侧 player 观测。
 //!
@@ -27,8 +28,8 @@ async fn pcm_fixture_relay_to_audio_streams() {
     .expect("labcar");
     let addr = car.addr();
 
-    // ① fixture → 音频事件（容器不带通道标记——前 6 条按 ch4 媒体、
-    // 后 4 条按 ch5 导航分拣，与 fixture 构建时的写入序一致）
+    // ① fixture → 音频事件（容器不带通道标记——前 6 条按 ch4 导航播报、
+    // 后 4 条按 ch5 媒体音乐分拣，与 fixture 构建时的写入序一致）
     let msgs = load_replay(include_bytes!("../../aahost/fixtures/audio-replay.bin"));
     assert!(msgs.len() >= 10, "fixture 完整性: {}", msgs.len());
     let events: Vec<AudioEvent> = msgs
@@ -75,12 +76,8 @@ async fn pcm_fixture_relay_to_audio_streams() {
     feeder.await.unwrap();
 
     // ④ 手机侧对账：事件全入环、样本零溢出（环容量充足）
-    assert_eq!(
-        media_report.audio.media_events, 6,
-        "{:?}",
-        media_report.audio
-    );
-    assert_eq!(media_report.audio.guidance_events, 4, "{:?}", media_report.audio);
+    assert_eq!(media_report.audio.guidance_events, 6, "{:?}", media_report.audio);
+    assert_eq!(media_report.audio.media_events, 4, "{:?}", media_report.audio);
     assert_eq!(media_report.audio.media_samples, total_media_samples);
     assert_eq!(media_report.audio.guidance_samples, total_guidance_samples);
     assert_eq!(media_report.audio.overflow_samples, 0, "{:?}", media_report.audio);

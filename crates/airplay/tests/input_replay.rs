@@ -45,8 +45,10 @@ async fn car_input_reaches_phone_as_events() {
     injector.send_touch(400, 240);
     injector.send_key(0x52); // dpad up
     injector.send_key(0x28); // select/enter
-    injector.send_key(0x2a); // 未映射用法（应被丢弃）
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    injector.send_key(0x39); // Caps Lock：未收录用法（应被丢弃）
+    injector.send_key(0xCD); // 媒体：播放/暂停
+    injector.send_key(0xB5); // 媒体：下一曲
+    tokio::time::sleep(Duration::from_millis(700)).await;
 
     // 断言出口事件序列
     let mut got = Vec::new();
@@ -62,8 +64,12 @@ async fn car_input_reaches_phone_as_events() {
             InputEvent::Key { keycode: 19, down: false },
             InputEvent::Key { keycode: 66, down: true },  // select
             InputEvent::Key { keycode: 66, down: false },
+            InputEvent::Key { keycode: 85, down: true },  // 播放/暂停
+            InputEvent::Key { keycode: 85, down: false },
+            InputEvent::Key { keycode: 87, down: true },  // 下一曲
+            InputEvent::Key { keycode: 87, down: false },
         ],
-        "出口事件序列（未映射 0x2a 应被丢弃）: {got:?}"
+        "出口事件序列（未收录 0x39 应被丢弃）: {got:?}"
     );
 
     // 泵收尾（letters 源尽 → 终末冲刷 → 正常 Ok 收尾）

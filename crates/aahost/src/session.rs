@@ -55,6 +55,18 @@ pub mod av_msg {
     pub const VIDEO_FOCUS_NOTIFICATION: u16 = 0x8008;
 }
 
+/// 音频 sink 的流类型（aasdk `service/media/sink/message/AudioStreamType.proto`）。
+pub mod audio_stream {
+    /// 导航播报。
+    pub const GUIDANCE: i32 = 1;
+    /// 系统音效。
+    pub const SYSTEM_AUDIO: i32 = 2;
+    /// 媒体音乐。
+    pub const MEDIA: i32 = 3;
+    /// 电话通话。
+    pub const TELEPHONY: i32 = 4;
+}
+
 /// 传感器通道消息 ID（aasdk SensorMessageId，ch1）。
 pub mod sensor_msg {
     pub const REQUEST: u16 = 0x8001;
@@ -160,6 +172,26 @@ pub enum SessionError {
     Timeout(Duration),
 }
 
+/// 会话结束原因（[`AaHostSession::run`] 返回前填入报告）。
+///
+/// 链路层（[`crate::link`]）据此决定重连前是否回收对端：只有协议级失败
+/// （停滞 / 错误）才需要，TCP 层断开可以直接重连（模拟器实测 2026-12-13：
+/// 正常关闭与 kill -9 之后均无须 force-stop）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionEnd {
+    /// 尚未结束（报告的初始值）。
+    #[default]
+    Running,
+    /// 到达运行时限——调用方计划内收尾。
+    Deadline,
+    /// 对端关闭连接（EOF / 连接被重置 / TLS 流关闭）。
+    PeerClosed,
+    /// 看门狗：[`AaHostSession::set_stall_timeout`] 窗口内没有任何入站帧。
+    Stalled,
+    /// 协议或 IO 错误（细节在 `SessionReport::errors`）。
+    Failed,
+}
+
 /// 消息日志条目（明文——我方是 TLS 端点）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
@@ -169,6 +201,11 @@ pub struct LogEntry {
     pub size: usize,
     pub encrypted: bool,
 }
+
+/// 消息日志的保留上限（环形丢弃最旧条目）。
+///
+/// 视频流约 60 消息/秒——常驻运行若无限累积，一天即上千万条。
+pub const MAX_LOG_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -197,8 +234,12 @@ pub struct SessionReport {
     /// 收到的位置/剩余距离拍数（0x8007 CurrentPosition）。
     pub nav_positions: usize,
     pub pings: usize,
+    /// 收到的保活应答数（本端主动 PING_REQUEST 的 PING_RESPONSE）。
+    pub ping_responses: usize,
     /// Trip→RGI 映射产出的信件数（0x5202+0x5201 编码消息）。
     pub nav_letters: usize,
+    /// 结束原因（`run` 返回时填充；未运行过为 [`SessionEnd::Running`]）。
+    pub end: SessionEnd,
     pub log: Vec<LogEntry>,
     pub errors: Vec<String>,
 }
@@ -378,6 +419,24 @@ fn session_err_to_io(e: SessionError) -> std::io::Error {
     }
 }
 
+/// 读路径错误 → 结束原因：TCP 层断开归 [`SessionEnd::PeerClosed`]（直接
+/// 重连即可），其余（TLS / 帧 / protobuf 错误）归 [`SessionEnd::Failed`]
+/// （对端可能已楔死，重连前须回收）。
+fn classify_end(e: &SessionError) -> SessionEnd {
+    match e {
+        SessionError::Protocol(msg) if *msg == "TLS 流关闭" => SessionEnd::PeerClosed,
+        SessionError::Io(ioe) => match ioe.kind() {
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected => SessionEnd::PeerClosed,
+            _ => SessionEnd::Failed,
+        },
+        _ => SessionEnd::Failed,
+    }
+}
+
 impl Write for TunnelIo {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.tls_out.extend_from_slice(buf);
@@ -410,16 +469,105 @@ pub struct AaHostSession {
     input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
     /// 音频事件出口（Phase 2：ch4/ch5 PCM → AirPlay 音频流转发方）。
     audio_sink: Option<std::sync::mpsc::Sender<crate::audio_pipeline::AudioEvent>>,
+    /// 停滞看门狗窗口（None = 不启用；常驻运行由守护进程设置）。
+    ///
+    /// 语义：车机主动 ping（[`Self::set_ping_interval`]）发出后超过窗口仍无
+    /// 应答 = 对端已死而 TCP 未断。
+    stall_timeout: Option<Duration>,
+    /// 主动保活间隔（None = 不发）。
+    ping_interval: Option<Duration>,
+    /// 最近一次发出 PING_REQUEST 的时刻。
+    last_ping: Instant,
+    /// 已发出、尚未收到 PING_RESPONSE 的 ping。
+    pending_ping: Option<Instant>,
+    /// 逐消息 TX/RX 调试日志开关（视频流下约 120 行/秒——常驻运行关闭）。
+    verbose: bool,
+    /// SDR 用开发者身份（见 [`Self::set_developer_identity`]）。
+    developer_identity: bool,
+    /// 实时点击注入文件（每行 "x,y" 触发一次 send_tap；None 时回落到
+    /// 环境变量 AATAPFILE）。
+    input_file: Option<std::path::PathBuf>,
 }
 
 impl AaHostSession {
-    /// 连接并完成握手序列：版本交换 → TLS → AUTH_COMPLETE。
+    /// 连接对端并完成握手序列：版本交换 → TLS → AUTH_COMPLETE。
     pub fn connect(addr: &str, timeout: Duration) -> Result<Self, SessionError> {
         let stream = TcpStream::connect(addr)?;
+        Self::from_stream(stream, timeout)
+    }
+
+    /// 在已有连接上完成握手（版本交换 → TLS → AUTH_COMPLETE）。
+    ///
+    /// 会话层与连接方向无关：无论本端是 TCP 客户端（直连 / adb 转发）还是
+    /// 服务端（盒子无线形态——手机连入后由本端发起 VERSION_REQUEST），
+    /// 入口都是这里。
+    pub fn from_stream(stream: TcpStream, timeout: Duration) -> Result<Self, SessionError> {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
         Self::handshake(stream)
+    }
+
+    /// 设置停滞看门狗：主动 ping 发出后超过 `window` 仍无应答即结束会话
+    /// （结束原因 [`SessionEnd::Stalled`]）。`None` 关闭看门狗。
+    ///
+    /// 不能用"一段时间没有入站帧"判断存活——画面静止时手机不发视频帧，
+    /// 且手机不主动 ping 车机（AA 17.8 真机采样：静屏 20s 零 ping 帧）。
+    /// 看门狗需要探测信号，须同时启用 [`Self::set_ping_interval`]。
+    pub fn set_stall_timeout(&mut self, window: Option<Duration>) {
+        self.stall_timeout = window;
+    }
+
+    /// 设置主动保活：每 `interval` 发一个 PING_REQUEST（明文 ch0——aasdk
+    /// `ControlServiceChannel::sendPingRequest` 同形态）。`None` 关闭。
+    pub fn set_ping_interval(&mut self, interval: Option<Duration>) {
+        self.ping_interval = interval;
+    }
+
+    /// 逐消息 TX/RX 调试日志开关（默认开——demo 形态靠它观察消息流）。
+    pub fn set_verbose(&mut self, verbose: bool) {
+        self.verbose = verbose;
+    }
+
+    /// 让 SDR 使用开发者身份：`make = "Google"` / `model = "Desktop Head Unit"`
+    /// （服务集与配置不变）。
+    ///
+    /// 手机把这两个身份字段认作官方开发用机（DHU）时，才允许**非 Play 安装**
+    /// 的应用出现在车机桌面。侧载调试（模拟器上的 amapilot）必须开；Play 安装
+    /// 的应用不受影响，量产形态不应冒用该身份。aa-proxy-rs 的 developer mode
+    /// 是同款改写。AA 17.8 模拟器实测（2026-12-13）：AACourier 身份下侧载的
+    /// amapilot 被 `CAR.VALIDATOR` 拒绝、桌面无图块；改身份后图块出现。
+    pub fn set_developer_identity(&mut self, on: bool) {
+        self.developer_identity = on;
+    }
+
+    /// 设置实时点击注入文件（每行 "x,y" 触发一次 send_tap——宿主输入的
+    /// 实时通道，坐标 = 视频流像素系）。`None` 回落到环境变量 AATAPFILE。
+    pub fn set_input_file(&mut self, path: Option<std::path::PathBuf>) {
+        self.input_file = path;
+    }
+
+    /// 看门狗：主动 ping 超时未应答 = 对端已死而 TCP 未断（半开连接、对端
+    /// 进程被挂起等）。只有启用主动保活时才有探测信号，看门狗随之生效。
+    fn stalled(&self) -> bool {
+        match (self.stall_timeout, self.pending_ping) {
+            (Some(window), Some(sent)) => sent.elapsed() > window,
+            _ => false,
+        }
+    }
+
+    /// 发一个主动保活 ping（同一时刻只挂一个未应答的 ping）。
+    fn send_ping(&mut self) -> Result<(), SessionError> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.send_plain_control(control_msg::PING_REQUEST, &proto::ping_request_bytes(&proto::PingRequest {
+            timestamp: ts as i64,
+            ..Default::default()
+        })?)?;
+        self.pending_ping = Some(Instant::now());
+        Ok(())
     }
 
     fn handshake(stream: TcpStream) -> Result<Self, SessionError> {
@@ -487,6 +635,9 @@ impl AaHostSession {
         let key = PKey::private_key_from_pem(crate::HEADUNIT_KEY.as_bytes())?;
         let mut ctx = SslContext::builder(SslMethod::tls())?;
         ctx.set_verify(openssl::ssl::SslVerifyMode::NONE); // phone 证书不校验（开发模式）
+        // 对端不发 close_notify 直接断 TCP 时按正常 EOF 上报（否则 OpenSSL 3
+        // 报 unexpected eof 协议错误——会被误判为需要回收对端的协议级失败）
+        ctx.set_options(openssl::ssl::SslOptions::IGNORE_UNEXPECTED_EOF);
         ctx.set_certificate(&cert)?;
         ctx.set_private_key(&key)?;
         let ssl = Ssl::new(&ctx.build())?;
@@ -535,15 +686,34 @@ impl AaHostSession {
             video_sink: None,
             input_rx: None,
             audio_sink: None,
+            stall_timeout: None,
+            ping_interval: None,
+            last_ping: Instant::now(),
+            pending_ping: None,
+            verbose: true,
+            developer_identity: false,
+            input_file: None,
         })
     }
 
-    /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
-    ///
-    /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
     /// 注入信件出口（Live 模式：每封映射产出的信件经此送 AirPlay 隧道投递方）。
     pub fn set_letter_sink(&mut self, sink: std::sync::mpsc::Sender<rgi::Letter>) {
         self.letter_sink = Some(sink);
+    }
+
+    /// 记一条错误（上限 256 条——逐消息持续失败时防止无限累积）。
+    fn push_error(&mut self, msg: String) {
+        if self.report.errors.len() < 256 {
+            self.report.errors.push(msg);
+        }
+    }
+
+    /// 记一条消息日志（环形：超过 [`MAX_LOG_ENTRIES`] 丢弃最旧的）。
+    fn push_log(&mut self, entry: LogEntry) {
+        if self.report.log.len() >= MAX_LOG_ENTRIES {
+            self.report.log.remove(0);
+        }
+        self.report.log.push(entry);
     }
 
     /// 注入视频事件出口（Phase 2：ch2 编码配置/帧经此送 AirPlay 屏幕流转发方）。
@@ -597,6 +767,9 @@ impl AaHostSession {
         }
     }
 
+    /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
+    ///
+    /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
     fn send_sensor_batch(&mut self) -> Result<(), SessionError> {
         let mut night = Vec::new();
         push_varint_field(&mut night, 1, 0); // night_mode = false（白天）
@@ -635,23 +808,51 @@ impl AaHostSession {
         Ok(())
     }
 
-    /// 消息泵：跑到超时/断连。处理 SD 请求、开通道、ping；记录一切明文。
+    /// 消息泵：跑到时限/断连/停滞。处理 SD 请求、开通道、ping；记录一切明文。
     ///
     /// AADUMP 环境变量：视频流（ch2 DATA/CODEC_CONFIG 的 H264 载荷）写入该文件
     /// （Annex-B 原样追加），供离线解码判读 launcher 画面。
+    ///
+    /// 返回的报告里 `end` 是结束原因（时限 / 对端关闭 / 停滞看门狗 / 错误）——
+    /// 链路层据此选择重连策略。
     pub fn run(&mut self, duration: Duration) -> SessionReport {
         let deadline = Instant::now() + duration;
         let mut last_sensor = Instant::now() - Duration::from_secs(8);
-        // AATAPFILE：会话期间轮询该文件（每行 "x,y" 触发一次 send_tap）——
-        // 宿主输入注入的实时通道（车机屏点击，视频流 800x480 坐标系）
-        let tapfile = std::env::var("AATAPFILE").ok();
+        // 实时点击注入文件：会话期间轮询（每行 "x,y" 触发一次 send_tap）——
+        // 宿主输入注入的实时通道（车机屏点击，视频流 800x480 坐标系）。
+        // 显式 set_input_file 优先，否则回落环境变量 AATAPFILE
+        let tapfile: Option<std::path::PathBuf> = self
+            .input_file
+            .clone()
+            .or_else(|| std::env::var_os("AATAPFILE").map(std::path::PathBuf::from));
         let mut tap_content = String::new();
         self.ssl.get_ref().stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        let mut end = SessionEnd::Deadline;
         loop {
             if Instant::now() > deadline {
                 break;
             }
-            // ⓪ 实时点击：AATAPFILE 有新行即注入
+            // ⓪ 停滞看门狗：主动 ping 超时无应答 = 对端已死而 TCP 未断
+            if self.stalled() {
+                let idle = self.pending_ping.map(|s| s.elapsed()).unwrap_or_default();
+                self.push_error(format!(
+                    "看门狗：保活 ping {}s 无应答（窗口 {}s）",
+                    idle.as_secs(),
+                    self.stall_timeout.map(|w| w.as_secs()).unwrap_or(0)
+                ));
+                end = SessionEnd::Stalled;
+                break;
+            }
+            // ⓪' 主动保活：按间隔发 PING_REQUEST（同一时刻只挂一个未应答的）
+            if let Some(interval) = self.ping_interval {
+                if self.pending_ping.is_none() && self.last_ping.elapsed() >= interval {
+                    self.last_ping = Instant::now();
+                    if let Err(e) = self.send_ping() {
+                        self.push_error(format!("PING: {e}"));
+                    }
+                }
+            }
+            // ⓪'' 实时点击：注入文件有新行即注入
             if let Some(tf) = tapfile.as_ref() {
                 if let Ok(content) = std::fs::read_to_string(tf) {
                     if content != tap_content {
@@ -668,35 +869,35 @@ impl AaHostSession {
                     }
                 }
             }
-            // ⓪' 反向输入（Phase 2）：AirPlay HID 解码事件 → ch3 InputReport
+            // ⓪'' 反向输入（Phase 2）：AirPlay HID 解码事件 → ch3 InputReport
             //     （触摸/dpad——车机屏/旋钮的回程；take/put 规避借用交叉）
             if self.input_rx.is_some() {
                 let rx = self.input_rx.take().expect("input_rx is_some");
                 while let Ok(ev) = rx.try_recv() {
                     if let Err(e) = self.send_input_event(&ev) {
-                        self.report.errors.push(format!("INPUT: {e}"));
+                        self.push_error(format!("INPUT: {e}"));
                     }
                 }
                 self.input_rx = Some(rx);
             }
-            // ⓪ 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
-            // 停发会让 AA 回落保守态（launcher 不渲染）
+            // ⓪''' 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
+            //     停发会让 AA 回落保守态（launcher 不渲染）
             if last_sensor.elapsed() >= Duration::from_secs(10) {
                 last_sensor = Instant::now();
                 if let Err(e) = self.send_sensor_batch() {
-                    self.report.errors.push(format!("SENSOR_BATCH: {e}"));
+                    self.push_error(format!("SENSOR_BATCH: {e}"));
                 }
             }
             // ① 侧队列里的 PLAIN 控制帧
             while let Some(frame) = self.ssl.get_mut().plain_queue.pop_front() {
                 if let Err(e) = self.handle_plain_control(frame) {
-                    self.report.errors.push(format!("PLAIN 控制消息处理: {e}"));
+                    self.push_error(format!("PLAIN 控制消息处理: {e}"));
                 }
             }
             // ② 密文帧（500ms 读超时轮询，穿插侧队列检查）
             match self.read_encrypted_message() {
                 Ok(Some((channel, msg_type, body))) => {
-                    self.report.log.push(LogEntry {
+                    self.push_log(LogEntry {
                         dir: Direction::Rx,
                         channel,
                         msg_type,
@@ -704,17 +905,19 @@ impl AaHostSession {
                         encrypted: true,
                     });
                     if let Err(e) = self.handle_encrypted(channel, msg_type, &body) {
-                        self.report.errors.push(format!("ch{channel}/0x{msg_type:04X}: {e}"));
+                        self.push_error(format!("ch{channel}/0x{msg_type:04X}: {e}"));
                     }
                 }
                 Ok(None) => continue, // 读超时，回到循环头
                 Err(e) => {
                     // 断连/致命错误 → 结束
-                    self.report.errors.push(format!("{e}"));
+                    self.push_error(format!("{e}"));
+                    end = classify_end(&e);
                     break;
                 }
             }
         }
+        self.report.end = end;
         self.report.clone()
     }
 
@@ -786,12 +989,14 @@ impl AaHostSession {
         if n < 2 {
             return (channel, 0, Vec::new());
         }
-        eprintln!(
-            "[aahost] RX {}B ch{} hex: {}",
-            n,
-            channel,
-            whole[..n.min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
+        if self.verbose {
+            eprintln!(
+                "[aahost] RX {}B ch{} hex: {}",
+                n,
+                channel,
+                whole[..n.min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+        }
         let msg_type = u16::from_be_bytes([whole[0], whole[1]]);
         (channel, msg_type, whole[2..].to_vec())
     }
@@ -806,14 +1011,16 @@ impl AaHostSession {
         // SslStream::flush → 我们的 flush 是 no-op；显式 flush_tls_out
         self.ssl.get_mut().flush_tls_out()?;
         // 调试：TX 对称日志（与 RX 同格式，验证应答确实发出）
-        eprintln!(
-            "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
-            channel,
-            msg_type,
-            body.len(),
-            msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        self.report.log.push(LogEntry {
+        if self.verbose {
+            eprintln!(
+                "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
+                channel,
+                msg_type,
+                body.len(),
+                msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+        }
+        self.push_log(LogEntry {
             dir: Direction::Tx,
             channel,
             msg_type,
@@ -832,14 +1039,16 @@ impl AaHostSession {
         self.ssl.write_all(&msg)?;
         self.ssl.get_mut().flush_tls_out()?;
         // 调试：TX 对称日志（CONTROL 帧，验证应答确实发出）
-        eprintln!(
-            "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
-            channel,
-            msg_type,
-            body.len(),
-            msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        self.report.log.push(LogEntry {
+        if self.verbose {
+            eprintln!(
+                "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
+                channel,
+                msg_type,
+                body.len(),
+                msg[..msg.len().min(48)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+        }
+        self.push_log(LogEntry {
             dir: Direction::Tx,
             channel,
             msg_type,
@@ -852,11 +1061,14 @@ impl AaHostSession {
     /// 发一条 PLAIN 控制消息。
     fn send_plain_control(&mut self, msg_type: u16, body: &[u8]) -> Result<(), SessionError> {
         let msg = wire::build_control_message(msg_type, body);
+        if self.verbose {
+            eprintln!("[aahost] TX ch0 plain type=0x{msg_type:04X} {}B", body.len());
+        }
         self.ssl
             .get_mut()
             .stream
             .write_all(&wire::build_bulk_frame(CHANNEL_CONTROL, 0, &msg))?;
-        self.report.log.push(LogEntry {
+        self.push_log(LogEntry {
             dir: Direction::Tx,
             channel: 0,
             msg_type,
@@ -866,10 +1078,16 @@ impl AaHostSession {
         Ok(())
     }
 
+    /// 收到对保活 ping 的应答。
+    fn on_ping_response(&mut self) {
+        self.report.ping_responses += 1;
+        self.pending_ping = None;
+    }
+
     fn handle_plain_control(&mut self, frame: Frame) -> Result<(), SessionError> {
         let mt = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
         let body = &frame.payload[2..];
-        self.report.log.push(LogEntry {
+        self.push_log(LogEntry {
             dir: Direction::Rx,
             channel: 0,
             msg_type: mt,
@@ -885,6 +1103,9 @@ impl AaHostSession {
                 };
                 self.report.pings += 1;
                 self.send_plain_control(control_msg::PING_RESPONSE, &proto::ping_response_bytes(&resp)?)?;
+            }
+            control_msg::PING_RESPONSE => {
+                self.on_ping_response();
             }
             control_msg::ENCAPSULATED_SSL => {
                 // 握手期由 Read 路径处理；此处不应到达
@@ -938,6 +1159,9 @@ impl AaHostSession {
                     control_msg::PING_RESPONSE,
                     &proto::ping_response_bytes(&resp)?,
                 )?;
+            }
+            (CHANNEL_CONTROL, control_msg::PING_RESPONSE) => {
+                self.on_ping_response();
             }
             (CHANNEL_CONTROL, control_msg::AUDIO_FOCUS_REQUEST) => {
                 // 手机请求音频焦点 → 回应镜像状态（RELEASE→LOSS(3)；GAIN 类→GAIN(1)）。
@@ -1140,11 +1364,12 @@ impl AaHostSession {
     /// 字段值出处：fixtures/dhu-sdr.bin 的字段级解析（wireless-protocol.md §8.2
     /// 记录）+ aasdk proto 权威语义：
     /// - 9 服务：sensor(1: location/night/driving) / video(2: 800x480@60 H264
-    ///   density160) / input(3: 38 键码 + 触屏 800x480 电容) / media_audio(4:
-    ///   PCM 16k/48k) / guidance(5: PCM 48k 双声道) / navstatus(6: IMAGE 型
-    ///   500ms) / phone(7: 空声明) / vendor(8: 白名单) / mic source(9: PCM 16k)
+    ///   density160) / input(3: 键码表 + 触屏 800x480) / 导航播报(4: GUIDANCE，
+    ///   PCM 16k/48k 单声道) / 媒体音乐(5: MEDIA，PCM 48k 双声道) /
+    ///   navstatus(6: IMAGE 型 500ms) / phone(7: 空声明) / vendor(8: 白名单) /
+    ///   mic source(9: PCM 16k)
     /// - PingConfiguration{3000, 1000, 200, 5}
-    fn build_our_sdr() -> proto::ServiceDiscoveryResponse {
+    fn build_our_sdr(developer_identity: bool) -> proto::ServiceDiscoveryResponse {
         use proto::aap_protobuf::service::control::message::{
             ConnectionConfiguration, HeadUnitInfo, PingConfiguration,
         };
@@ -1157,6 +1382,11 @@ impl AaHostSession {
         use proto::aap_protobuf::service::inputsource::input_source_service::TouchScreen;
         use proto::aap_protobuf::service::navigationstatus::NavigationStatusService;
         use proto::aap_protobuf::service::phonestatus::PhoneStatusService;
+        let (make, model) = if developer_identity {
+            (crate::DEVELOPER_MAKE, crate::DEVELOPER_MODEL)
+        } else {
+            ("AACourier", "courier-host")
+        };
         use proto::aap_protobuf::service::sensorsource::message::Sensor;
         use proto::aap_protobuf::service::sensorsource::SensorSourceService;
         use proto::aap_protobuf::service::vendorextension::VendorExtensionService;
@@ -1194,13 +1424,19 @@ impl AaHostSession {
             ..Default::default()
         };
 
-        // ③ input（服务 3）：DHU 实抓的 38 键码 + 电容触屏 800x480
+        // ③ input（服务 3）：键码表 = DHU 实抓的 38 键码 ∪ CarPlay HID 翻译表
+        //    能产出的全部键码（媒体 / 音量 / 语音 / 导航 / 文字输入——
+        //    crate::input::translated_keycodes）。手机只接受已声明的键码。
+        let mut keycodes: Vec<i32> = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            21, 22, 23, 81, 84, 85, 87, 88, 126, 127, 268, 269, 270, 271, 65536,
+            65537, 65538, 65540,
+        ];
+        keycodes.extend(crate::input::translated_keycodes());
+        keycodes.sort_unstable();
+        keycodes.dedup();
         let input = InputSourceService {
-            keycodes_supported: vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                21, 22, 23, 81, 84, 85, 87, 88, 126, 127, 268, 269, 270, 271, 65536,
-                65537, 65538, 65540,
-            ],
+            keycodes_supported: keycodes,
             touchscreen: vec![TouchScreen {
                 width: 800,
                 height: 480,
@@ -1211,19 +1447,22 @@ impl AaHostSession {
             ..Default::default()
         };
 
-        // ④/⑤ 音频 sink（服务 4/5）：media_audio 16k+48k、guidance 48k 双声道
-        let media_audio = MediaSinkService {
+        // ④/⑤ 音频 sink（服务 4/5）。audio_type = AA `AudioStreamType`
+        //    （GUIDANCE=1 / SYSTEM_AUDIO=2 / MEDIA=3 / TELEPHONY=4）：
+        //    服务 4 = 导航播报（16k/48k 单声道），服务 5 = 媒体音乐（48k 双声道）。
+        //    2026-12-13 真机更正：此前把两者标反（见 audio_pipeline 模块文档）。
+        let guidance_audio = MediaSinkService {
             available_type: Some(1),           // PCM
-            audio_type: Some(1),
+            audio_type: Some(audio_stream::GUIDANCE),
             audio_configs: vec![
                 AudioConfiguration { sampling_rate: 16000, number_of_bits: 16, number_of_channels: 1 },
                 AudioConfiguration { sampling_rate: 48000, number_of_bits: 16, number_of_channels: 1 },
             ],
             ..Default::default()
         };
-        let guidance_audio = MediaSinkService {
+        let media_audio = MediaSinkService {
             available_type: Some(1),
-            audio_type: Some(3),
+            audio_type: Some(audio_stream::MEDIA),
             audio_configs: vec![AudioConfiguration {
                 sampling_rate: 48000,
                 number_of_bits: 16,
@@ -1271,22 +1510,22 @@ impl AaHostSession {
                 Service { id: 1, sensor_source_service: Some(sensor), ..Default::default() },
                 Service { id: 2, media_sink_service: Some(video), ..Default::default() },
                 Service { id: 3, input_source_service: Some(input), ..Default::default() },
-                Service { id: 4, media_sink_service: Some(media_audio), ..Default::default() },
-                Service { id: 5, media_sink_service: Some(guidance_audio), ..Default::default() },
+                Service { id: 4, media_sink_service: Some(guidance_audio), ..Default::default() },
+                Service { id: 5, media_sink_service: Some(media_audio), ..Default::default() },
                 Service { id: 6, navigation_status_service: Some(nav), ..Default::default() },
                 Service { id: 7, phone_status_service: Some(phone), ..Default::default() },
                 Service { id: 8, vendor_extension_service: Some(vendor), ..Default::default() },
                 Service { id: 9, media_source_service: Some(mic), ..Default::default() },
             ],
             // 身份：AACourier（非 DHU 伪装；deprecated 字段同步填齐——部分
-            // AA 版本仍读旧字段）
-            make: Some("AACourier".into()),
-            model: Some("courier-host".into()),
+            // AA 版本仍读旧字段）。开发者身份只换品牌/型号四处
+            make: Some(make.into()),
+            model: Some(model.into()),
             year: Some("2026".into()),
             vehicle_id: Some("aacourier-0001-0001-0001-000000000001".into()),
             driver_position: Some(0),
-            head_unit_make: Some("AACourier".into()),
-            head_unit_model: Some("courier-host".into()),
+             head_unit_make: Some(make.into()),
+             head_unit_model: Some(model.into()),
             head_unit_software_build: Some("2026-12-04".into()),
             head_unit_software_version: Some("0.1.0".into()),
             session_configuration: Some(0),
@@ -1303,12 +1542,12 @@ impl AaHostSession {
                 ..Default::default()
             }),
             headunit_info: Some(HeadUnitInfo {
-                make: Some("AACourier".into()),
-                model: Some("courier-host".into()),
+                make: Some(make.into()),
+                model: Some(model.into()),
                 year: Some("2026".into()),
                 vehicle_id: Some("aacourier-0001-0001-0001-000000000001".into()),
-                head_unit_make: Some("AACourier".into()),
-                head_unit_model: Some("courier-host".into()),
+                head_unit_make: Some(make.into()),
+                head_unit_model: Some(model.into()),
                 head_unit_software_build: Some("2026-12-04".into()),
                 head_unit_software_version: Some("0.1.0".into()),
             }),
@@ -1324,7 +1563,7 @@ impl AaHostSession {
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
         } else {
-            let sdr = Self::build_our_sdr();
+            let sdr = Self::build_our_sdr(self.developer_identity);
             proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
@@ -1431,7 +1670,7 @@ mod sdr_tests {
     #[test]
     fn our_sdr_full_form_matches_dhu_service_set() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr();
+        let ours = AaHostSession::build_our_sdr(false);
         let bytes = ours.encode_to_vec();
         // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
         assert!(
@@ -1458,10 +1697,62 @@ mod sdr_tests {
         assert_eq!(ours.make.as_deref(), Some("AACourier"));
         assert_eq!(ours.model.as_deref(), Some("courier-host"));
         assert_eq!(ours.display_name.as_deref(), Some("AACourier"));
+        // 音频通道语义（2026-12-13 真机更正）：服务 4 = 导航播报、服务 5 = 媒体。
+        // 与 DHU 623B 实抓逐项对上，并钉住通道 → 流类型的对应关系。
+        let audio_type = |sdr: &proto::ServiceDiscoveryResponse, id: i32| -> i32 {
+            sdr.channels
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.media_sink_service.as_ref())
+                .and_then(|m| m.audio_type)
+                .unwrap_or(-1)
+        };
+        assert_eq!(audio_type(&ours, 4), audio_stream::GUIDANCE, "服务 4 应是导航播报");
+        assert_eq!(audio_type(&ours, 5), audio_stream::MEDIA, "服务 5 应是媒体音乐");
+        let dhu_bytes = include_bytes!("../fixtures/dhu-sdr.bin");
+        let dhu_now = proto::ServiceDiscoveryResponse::decode(&dhu_bytes[2..]).unwrap();
+        assert_eq!(audio_type(&dhu_now, 4), audio_stream::GUIDANCE, "DHU 实抓：服务 4 = GUIDANCE");
+        assert_eq!(audio_type(&dhu_now, 5), audio_stream::MEDIA, "DHU 实抓：服务 5 = MEDIA");
+        // 管道层的通道归属与之一致
+        let sample = [0u8; 10];
+        assert!(matches!(
+            crate::audio_pipeline::on_av_message(4, 0x0000, &sample),
+            Some(crate::audio_pipeline::AudioEvent::Guidance { .. })
+        ));
+        assert!(matches!(
+            crate::audio_pipeline::on_av_message(5, 0x0000, &sample),
+            Some(crate::audio_pipeline::AudioEvent::Media { .. })
+        ));
         // DHU 重放资产保持可解码（A/B 基线）
         let dhu = include_bytes!("../fixtures/dhu-sdr.bin");
         let dhu_dec = proto::ServiceDiscoveryResponse::decode(&dhu[2..]).unwrap();
         assert_eq!(dhu_dec.channels.len(), 9);
         assert_eq!(dhu_dec.make.as_deref(), Some("Google"));
+    }
+
+    /// 开发者身份：只换品牌/型号（含 headunit_info 旧字段），服务集与
+    /// AACourier 身份逐项一致。
+    #[test]
+    fn developer_identity_only_swaps_make_and_model() {
+        let ours = AaHostSession::build_our_sdr(false);
+        let dev = AaHostSession::build_our_sdr(true);
+        assert_eq!(dev.make.as_deref(), Some(crate::DEVELOPER_MAKE));
+        assert_eq!(dev.model.as_deref(), Some(crate::DEVELOPER_MODEL));
+        assert_eq!(dev.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));
+        assert_eq!(dev.head_unit_model.as_deref(), Some(crate::DEVELOPER_MODEL));
+        let info = dev.headunit_info.as_ref().unwrap();
+        assert_eq!(info.make.as_deref(), Some(crate::DEVELOPER_MAKE));
+        assert_eq!(info.model.as_deref(), Some(crate::DEVELOPER_MODEL));
+        assert_eq!(info.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));
+        assert_eq!(info.head_unit_model.as_deref(), Some(crate::DEVELOPER_MODEL));
+        // 服务集不变
+        let ids = |s: &proto::ServiceDiscoveryResponse| {
+            s.channels.iter().map(|c| c.id).collect::<Vec<i32>>()
+        };
+        assert_eq!(ids(&ours), ids(&dev));
+        assert_eq!(dev.channels.len(), 9);
+        assert_eq!(dev.display_name.as_deref(), Some("AACourier"));
+        assert_eq!(ours.make.as_deref(), Some("AACourier"));
+        assert_eq!(ours.model.as_deref(), Some("courier-host"));
     }
 }
