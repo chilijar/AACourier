@@ -1,0 +1,5 @@
+# catplay_audio 默认动态链接 libopus，构建出的程序运行时需要 libopus.so.0
+# （板子上得另外安装）。libopus_sys 支持用这个环境变量改为静态链接，
+# 发布形态因此不依赖系统里的 libopus。
+[env]
+OPUS_STATIC = "1"
