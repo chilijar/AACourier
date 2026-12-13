@@ -702,6 +702,38 @@ pub async fn run_script(
     Ok(final_report)
 }
 
+/// 选择循环各分支的触发次数（排查空转用）。设置环境变量 `AAC_TUNNEL_TRACE=1` 时，
+/// 每 2 秒打印一次这 2 秒内各分支触发了多少次；不设置时不打印。
+struct LoopTrace {
+    counts: [u64; 7],
+    at: Option<Instant>,
+    name: &'static str,
+}
+
+impl LoopTrace {
+    const BRANCHES: [&'static str; 7] =
+        ["车机命令", "链路引擎", "出站队列", "定时", "信件", "视频", "音频"];
+
+    fn start(name: &'static str) -> Self {
+        Self { counts: [0; 7], at: std::env::var_os("AAC_TUNNEL_TRACE").is_some().then(Instant::now), name }
+    }
+
+    fn tick(&mut self, branch: usize) {
+        self.counts[branch] += 1;
+        if self.at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            let parts: Vec<String> = Self::BRANCHES
+                .iter()
+                .zip(self.counts)
+                .filter(|(_, count)| *count > 0)
+                .map(|(name, count)| format!("{name} {count}"))
+                .collect();
+            eprintln!("[airplay] {}泵最近 2 秒的唤醒：{}", self.name, parts.join("，"));
+            self.counts = [0; 7];
+            self.at = Some(Instant::now());
+        }
+    }
+}
+
 /// 到点即醒（无 deadline 则永久挂起）。
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
@@ -739,19 +771,20 @@ pub async fn run_idle<F: FnMut(&TunnelReport)>(
     // 一直挂起），会话关闭事件才是可靠的结束信号。
     let closed = transmitter.closed();
     tokio::pin!(closed);
+    let mut trace = LoopTrace::start("连线");
     loop {
         if Instant::now() > deadline {
             return Err(TunnelError::Timeout(timeout));
         }
         let pending = tokio::select! {
             _ = &mut closed => return Err(TunnelError::Closed),
-            cmd = transmitter.pop_command() => match cmd {
+            cmd = transmitter.pop_command() => { trace.tick(0); match cmd {
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
-            },
-            _ = iap2.sleep() => None,
-            _ = drain.sleep() => None,
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+            } },
+            _ = iap2.sleep() => { trace.tick(1); None },
+            _ = drain.sleep() => { trace.tick(2); None },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => { trace.tick(3); None },
         };
         if let Some(mut pending) = pending {
             if let Command::IApSendMessage(c) = pending.command() {
@@ -823,22 +856,25 @@ impl KeyframePoll {
         Self::default()
     }
 
+    /// 冷却是否已过（可以再请求）。
+    fn ready(&self) -> bool {
+        self.next.is_none_or(|at| Instant::now() >= at)
+    }
+
     /// 转发泵在等关键帧时调用：冷却已过、次数未用完就请手机补发。
-    /// 返回下一次该醒来检查的时刻（`None` = 不必为它安排唤醒）。
+    /// 返回下一次该醒来检查的时刻。次数用完后不再返回时刻——那之后的冷却时间
+    /// 终会过去，带着它去睡会立刻醒来，循环就空转了。
     fn starved(
         &mut self,
         waiting: bool,
         pump: Option<&mut crate::video::VideoPump>,
         request: Option<KeyframeRequest<'_>>,
     ) -> Option<Instant> {
-        if waiting
-            && self.tries < KEYFRAME_REQUEST_TRIES
-            && self.next.is_none_or(|at| Instant::now() >= at)
-        {
+        if waiting && self.tries < KEYFRAME_REQUEST_TRIES && self.ready() {
             self.ask(None, pump, request);
             self.tries += 1;
         }
-        self.next
+        (waiting && self.tries < KEYFRAME_REQUEST_TRIES).then_some(self.next).flatten()
     }
 
     /// 请手机补发并开始冷却。入口不存在或请求未送达时同样冷却——不在同一次等待里
@@ -990,6 +1026,7 @@ pub async fn run_full(
     let mut audio_open = true;
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
+    let mut trace = LoopTrace::start("转发");
 
     // 关键帧补发：见 KeyframePoll。车机自己请求关键帧（forceKeyFrame）时同样转给
     // 手机——车机指明了显示 uuid 时原样带给入口，由入口决定请手机在哪一路补发。
@@ -1029,15 +1066,16 @@ pub async fn run_full(
         //    订阅生效后的信件到达、视频事件（合并形态）、绝对 deadline 兜底
         //    （无命令/无信件时也醒——超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
-            cmd = transmitter.pop_command() => match cmd {
+            cmd = transmitter.pop_command() => { trace.tick(0); match cmd {
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
-            },
-            _ = iap2.sleep() => None,
-            _ = drain.sleep() => None,
-            _ = sleep_until_opt(wake) => None,
+            } },
+            _ = iap2.sleep() => { trace.tick(1); None },
+            _ = drain.sleep() => { trace.tick(2); None },
+            _ = sleep_until_opt(wake) => { trace.tick(3); None },
             r = letters.recv(), if subscribed && letters_open => match r {
                 Some(letter) => {
+                    trace.tick(4);
                     send_letter(&letter)?;
                     None // 信件已处理，回到循环头继续 select
                 }
@@ -1049,6 +1087,7 @@ pub async fn run_full(
             },
             ev = video_rx.recv(), if video_open => match ev {
                 Some(ev) => {
+                    trace.tick(5);
                     // 视频事件 → 屏幕流（VideoPump 不碰命令循环——归本泵独占）
                     if let Some(p) = pump.as_mut() {
                         p.on_event(ev).await?;
@@ -1063,6 +1102,7 @@ pub async fn run_full(
             },
             ev = audio_rx.recv(), if audio_open => match ev {
                 Some(ev) => {
+                    trace.tick(6);
                     // 音频事件 → 双音频流（AudioPump 写 PCM 环）
                     if let Some(p) = audio_pump.as_mut() {
                         p.on_event(ev);
@@ -1089,7 +1129,7 @@ pub async fn run_full(
                     }
                 }
                 // 车机要关键帧（forceKeyFrame）→ 转请手机补发；与上面的补发共用冷却
-                Command::ForceKeyFrame(c) if keyframe_next.is_none_or(|at| Instant::now() >= at) => {
+                Command::ForceKeyFrame(c) if keyframe_poll.ready() => {
                     keyframe_poll.ask(c.uuid.as_deref(), pump.as_mut(), keyframe_request);
                 }
                 _ => {}
@@ -1559,5 +1599,39 @@ mod capacity_tests {
             checks.iter().any(|c| !c.ok && c.name.contains("车道组")),
             "7 车道 > 6 声明应被拒: {checks:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod keyframe_poll_tests {
+    use super::*;
+
+    /// 请求次数用完之后不再给出唤醒时刻：那个时刻终会过去，带着它去睡会让循环空转
+    /// （2026-12-13 实测：车机先于手机连上时，转发泵每 2 秒被唤醒 32 万次）。
+    #[test]
+    fn exhausted_poll_stops_scheduling_wake_ups() {
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let request = |_: Option<&str>| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        };
+        let request: KeyframeRequest<'_> = &request;
+        let asked = || asked.load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut poll = KeyframePoll::new();
+        assert!(poll.starved(true, None, Some(request)).is_some(), "请求之后要等冷却再检查");
+        assert!(poll.starved(true, None, Some(request)).is_some(), "冷却中：仍要为下一次检查安排唤醒");
+        assert_eq!(asked(), 1, "冷却中不重复请求");
+
+        poll.next = Some(Instant::now() - Duration::from_secs(1));
+        assert!(poll.starved(true, None, Some(request)).is_some());
+        poll.next = Some(Instant::now() - Duration::from_secs(1));
+        assert!(poll.starved(true, None, Some(request)).is_none(), "第 3 次请求是最后一次，之后不再安排唤醒");
+        assert_eq!(asked(), 3);
+        assert!(poll.starved(true, None, Some(request)).is_none());
+        assert_eq!(asked(), 3, "不再请求");
+
+        // 不在等关键帧时也不安排唤醒
+        assert!(poll.starved(false, None, Some(request)).is_none());
     }
 }
