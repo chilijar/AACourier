@@ -299,6 +299,69 @@ fn listen_form_accepts_phone_and_receives_every_stream() {
     assert!(obs.pings_answered >= 3);
 }
 
+/// 无线引导和 AA 监听必须并行：手机可以先连上 TCP、完成 AA 握手，再报告 Wi-Fi 状态。
+#[cfg(unix)]
+#[test]
+fn wireless_bootstrap_allows_tcp_handshake_before_wifi_status() {
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::os::unix::net::UnixStream;
+
+    use aahost::wireless::{bootstrap, WifiBootstrap};
+
+    let mut sup = LinkSupervisor::new(LinkStrategy::Listen("127.0.0.1:0".parse().unwrap()));
+    sup.prepare().expect("bind");
+    let Some(SocketAddr::V4(endpoint)) = sup.listen_addr() else {
+        panic!("expected IPv4 listener");
+    };
+    let (mut host_rfcomm, mut phone_rfcomm) = UnixStream::pair().unwrap();
+    for stream in [&host_rfcomm, &phone_rfcomm] {
+        stream.set_read_timeout(Some(IO)).unwrap();
+        stream.set_write_timeout(Some(IO)).unwrap();
+    }
+    let host = std::thread::spawn(move || {
+        bootstrap(
+            &mut host_rfcomm,
+            &WifiBootstrap {
+                endpoint,
+                ssid: "Test",
+                key: "testpass",
+                bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            },
+        )
+        .expect("wireless bootstrap");
+    });
+    let phone = std::thread::spawn(move || {
+        let mut header = [0; 4];
+        phone_rfcomm.read_exact(&mut header).unwrap();
+        assert_eq!(&header[2..], &[0, 1]); // WifiStartRequest
+        let mut start = vec![0; usize::from(u16::from_be_bytes([header[0], header[1]]))];
+        phone_rfcomm.read_exact(&mut start).unwrap();
+        let port = start.strip_prefix(b"\x0a\x09127.0.0.1\x10").unwrap();
+        let mut port_bytes = port;
+        let port = u16::try_from(prost::encoding::decode_varint(&mut port_bytes).unwrap()).unwrap();
+        assert!(port_bytes.is_empty());
+        assert_eq!(port, endpoint.port());
+        phone_rfcomm.write_all(b"\x00\x00\x00\x02").unwrap(); // WifiInfoRequest
+        let expected_info =
+            b"\x00\x27\x00\x03\x0a\x04Test\x12\x08testpass\x1a\x1102:11:22:33:44:55\x20\x08\x28\x01";
+        let mut info = [0; 4 + 0x27];
+        phone_rfcomm.read_exact(&mut info).unwrap();
+        assert_eq!(&info, expected_info);
+        phone_rfcomm.write_all(b"\x00\x02\x00\x07\x18\x00").unwrap(); // WifiStartResponse
+
+        let phone = MockPhone::spawn();
+        phone.connect_to(([127, 0, 0, 1], port).into());
+        assert!(phone.wait_for(IO, |o| o.authed == 1), "TCP AA 握手应先完成");
+        phone_rfcomm.write_all(b"\x00\x02\x00\x06\x08\x00").unwrap(); // WifiConnectStatus
+    });
+
+    let _session = sup.acquire(IO).expect("手机应按引导参数连到 AA 监听");
+    phone.join().unwrap();
+    host.join().unwrap();
+    assert_eq!(sup.stats.sessions, 1);
+}
+
 /// 大消息分片：手机把一条 100KB 的消息拆成 13 片（FIRST / MIDDLE×11 / LAST，
 /// 每片独立 TLS 记录）→ 宿主重组为一条完整消息，并回累计 ACK。
 #[test]
