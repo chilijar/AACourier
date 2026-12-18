@@ -154,6 +154,8 @@ pub enum TunnelError {
     Csm(#[from] CsmSessionError),
     #[error("发送 IApSendMessage 失败: {0}")]
     Send(#[from] catplay_carplay::rtsp_frame::RtspError),
+    #[error("CarPlay RECORD 失败: {0}")]
+    Record(catplay_carplay::rtsp_frame::RtspError),
     #[error("视频流转发失败: {0}")]
     Video(#[from] crate::video::VideoError),
     #[error("音频流转发失败: {0}")]
@@ -998,6 +1000,7 @@ pub async fn run_full(
     let mut drain_deadline: Option<Instant> = None;
 
     // Phase 2：可选视频流（aahost ch2 事件源）→ VideoPump（不碰命令循环）
+    let aa_size = video.as_ref().map(|(_, cfg)| (cfg.width, cfg.height));
     let (mut video_rx, mut pump) = match video {
         Some((rx, cfg)) => {
             let pump = crate::video::VideoPump::start(transmitter, cfg).await?;
@@ -1023,9 +1026,21 @@ pub async fn run_full(
             (rx, None)
         }
     };
+    if pump.is_some() || audio_pump.is_some() {
+        transmitter.record().await.map_err(TunnelError::Record)?;
+    }
+    let trace_input = std::env::var_os("AAC_INPUT_TRACE").is_some();
     let mut audio_open = true;
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
+    let mut car_input = crate::input::CarInput::default();
+    let mut input_events = Vec::new();
+    let car_info = transmitter.info_cached();
+    let car_size = car_info.displays.first().map(|d| (d.width_pixels, d.height_pixels));
+    let input_layouts: std::collections::HashMap<_, _> = car_info.hid_devices.iter().filter_map(|device| {
+        crate::input::ReportLayout::from_descriptor(device.hid_descriptor.as_ref())
+            .map(|layout| (device.uuid.as_str(), layout))
+    }).collect();
     let mut trace = LoopTrace::start("转发");
 
     // 关键帧补发：见 KeyframePoll。车机自己请求关键帧（forceKeyFrame）时同样转给
@@ -1120,12 +1135,22 @@ pub async fn run_full(
                 Command::IApSendMessage(c) => iap2.read_frame_buf(c.data.as_ref()),
                 // Phase 2 反向输入：车机触摸/dpad 的 HID 报文 → 语义事件出口
                 Command::HidSendReport(hid) => {
-                    if let (Some(ev), Some(tx)) = (
-                        hid_decoder.decode(hid.hid_report.as_ref()),
-                        input.as_ref(),
-                    ) {
-                        // 无界同步通道：输入事件稀疏（人手速度），无背压需求
-                        let _ = tx.send(ev);
+                    if let Some(tx) = input.as_ref() {
+                        if let Some(&layout) = input_layouts.get(hid.uuid.as_str()) {
+                            car_input.decode(layout, hid.hid_report.as_ref(), &mut input_events);
+                        } else {
+                            input_events.extend(hid_decoder.decode(hid.hid_report.as_ref()));
+                        }
+                        if trace_input {
+                            eprintln!("[carplay] HID 收到 {} 字节，解码 {} 条输入", hid.hid_report.as_ref().len(), input_events.len());
+                        }
+                        for event in input_events.drain(..) {
+                            let event = match car_size.zip(aa_size) {
+                                Some((from, to)) => crate::input::scale_touch(event, from, to),
+                                None => event,
+                            };
+                            let _ = tx.send(event);
+                        }
                     }
                 }
                 // 车机要关键帧（forceKeyFrame）→ 转请手机补发；与上面的补发共用冷却

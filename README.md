@@ -8,48 +8,43 @@
 
 ## 当前状态
 
-**pi 类 Linux 开发板形态，第一步已完成（2026-12-13）：Android Auto 的无感建链 + 接收能力。**
+**Radxa Zero 3W 已跑通 Android Auto → CarPlay 的台架链路。** 守护进程在 Linux 上
+以车机角色接收 Android Auto，并以手机角色把 H.264 画面、音频和导航信件送往 CarPlay。
+画面原样转发，不做视频转码；支持从车机把触摸和按键送回手机。
 
-`cargo run --bin aacourier` 起一个常驻守护进程。无参数即连模拟器，自动完成：
-拉起手机上的 AA head unit server、端口转发、首次连接的授权、断线重连，以及
-手机一端 AA 进程卡死时的恢复。它接收四路数据——视频、媒体音乐、导航播报、
-导航行程（转成 RGI 信件）——并把车机侧的按键（媒体 / 导航硬按钮、播放暂停、
-上一曲下一曲、音量、语音搜索等）送到手机。
-
-以上都在模拟器（Android 14 + AA 17.8）的真实链路上验证过。另有 250 项不依赖
-模拟器的测试，其中含一个独立实现的"假手机"，覆盖握手、分片重组、断线重连、
-连接槽卡死恢复等路径。
-
-**第二步的第一段也已完成（2026-12-13）：CarPlay 连线。** 加上
-`--car <车机 ip:port>`（或 `--car auto` 用 mDNS 发现车机）后，守护进程会以
-手机角色连上车机：建立 AirPlay 会话，并完成 iAP2 控制隧道的握手（识别与
-认证——车机在会话建立后会立刻发起握手并一直等待应答）。配对记录可用
-`--car-pairing` 落盘（之后重连不必重新配对），断线后自动重连。只加 `--car`
-时它只负责连接，不向车机发送任何内容。
-
-**转发也已接入（2026-12-13）：** 再加 `--car-forward`，守护进程会把收到的
-主屏画面、声音和导航信件经车机会话送出去，并把车机的按键和触摸回传给手机。
-车机比手机晚连上时，守护进程会请手机补发关键帧，车机上照样有画面。这部分
-已在实验室车机上验证，真实车机尚未验证。
-
-**三条通道的确认结果**（模拟器实测，即 Android Auto 能否把数据送到本机）：
-
-| 通道 | 结果 |
+| 验证项目 | 已验证的范围 |
 |---|---|
-| 中控屏 | 能。手机送来 800x480 的 H.264 画面 |
-| 仪表 | 能。连上的车机有仪表显示屏时，守护进程自动向手机声明仪表显示屏（分辨率按车机的尺寸挑最接近的一档），导航 App 单独推一路画面，经 `--car-forward` 送到车机的仪表屏；没有车机时加 `--cluster-display` 手动声明 |
-| HUD | 部分。转向类型、路名、提示文字、距离、时间都能收到；车道信息不在线上数据里，HUD 上的车道箭头暂时做不了 |
+| 无线 AA、冷启动与换机 | Zero 3W + Galaxy S22/S25：保留两台手机的配对，现有投影不会被另一台手机的普通蓝牙连接抢占；退出后可换机。断电启动后自动恢复无线 AA，也实测了手机晚到。 |
+| 长时投影 | 修正 AV ACK 后，S25 双屏加媒体持续约 14 分钟；S22 双屏持续约 48 分钟。两轮都跨过旧版约 4097 帧的断点。 |
+| 车机蓝牙引导 | 支持盒子主动连车机 `…caff`，也支持车机主动连盒子 `…cafe`。拨号方向不决定身份；由配件识别和 `0x5702` / `0x5703` 交换确认车侧角色，AirPlay 身份另由 HomeKit 验证。 |
+| 共享 Wi-Fi | Moto 上的 DiPlay 通过蓝牙 iAP2 交付家庭 Wi-Fi 凭据，Zero 3W 未手动选网即可入网。S22 使用同一网络接入 AA，Moto 实际显示主屏；点开 AA 应用列表已验证线上 HID 报文和返向输入。 |
+| 仪表、声音和 HUD | 同板实验室车机验证过双屏、媒体和导航音频、路线信件及中途接入。仪表需要车机支持第二路显示；HUD 车道数据尚未在手机侧取得。 |
 
-尚未完成：
-- pi 板上让手机连进来的真实方式（蓝牙 + WiFi，或 USB）——模拟器无法验证；
-- 在真实的 aarch64 板子上运行（交叉编译和本机模拟运行已通过，见
-  `scripts/cross-aarch64.sh`）；
-- 仪表显示屏的画面送到 CarPlay（需要车机支持第二路屏幕）；
-- HUD 的车道指引（手机发来的数据里没有车道，原因未查清）；
-- `--car auto` 的 mDNS 发现在真实网络上的验证。
+共享 Wi-Fi 服务已安装到板上，下一次启动会使用它；**尚未从冷启动用该服务完整重跑**。
+此前 DiPlay 的画面和触摸验收使用的是台架构建。真实车机、双无线并发、长时高负载、
+整卡镜像和只读根部署仍待验收。
 
-此前的实验室闭环（固定信件、假导航回放、真数据上"车"）保留，见 PLAN.md
-与 docs/wireless-protocol.md §7–§8。
+## 快速开始
+
+**开发机**（不需要开发板）：
+
+```bash
+cargo test --workspace                       # 独立假手机和实验室车机回归，不需要模拟器
+cargo run --bin aacourier                    # 默认通过 adb 连接已准备好的 Android 模拟器
+cargo run --bin aacourier -- --car auto --car-iface wlan0 --car-forward
+```
+
+在 Linux 开发机准备 Rust 和 `protoc`；ARM64 交叉编译工具链、蓝牙配对和 AP/DHCP
+配置见 [Zero 3W 部署指南](docs/zero-3w.md)。
+
+**Zero 3W**：
+
+- **独立网络**：用 [`scripts/cross-aarch64.sh`](scripts/cross-aarch64.sh) 构建；手机侧由盒子
+  开 AP，车侧可用独立 Wi-Fi。完成一次配对后，由 systemd 启动并维护两侧连接。
+- **DiPlay 共享网络台架**：用 [`scripts/build-diplay-aarch64.sh`](scripts/build-diplay-aarch64.sh)
+  构建，按部署指南运行 [`deploy/install-shared.sh`](deploy/install-shared.sh)。车侧 iAP2
+  交付凭据后才加入 Wi-Fi，端点来自 `0x4301` 或 mDNS；AA 使用 DHCP 地址和当前 AP 的
+  BSSID。无需在配置里填写手机或车机的名字、MAC、IP 或端口。
 
 ## 文档索引
 
@@ -60,8 +55,9 @@
 | [docs/aa-to-rgi-mapping.md](docs/aa-to-rgi-mapping.md) | AA Trip → RGI 逐字段映射规格 + 发送器状态机 |
 | [docs/mock-car-design.md](docs/mock-car-design.md) | mock 车机（CarPlay 配件角色模拟器）设计 |
 | [docs/verification.md](docs/verification.md) | 验证计划：测试金字塔、盒子三形态、CI |
+| [docs/wireless-protocol.md](docs/wireless-protocol.md) | 无线协议、故障对照与台架实测 |
 | [docs/hardware.md](docs/hardware.md) | 硬件要求 |
-| [docs/zero-3w.md](docs/zero-3w.md) | Zero 3W 安装、systemd 服务与只读根目录布局 |
+| [docs/zero-3w.md](docs/zero-3w.md) | Zero 3W 安装、共享 Wi-Fi、手机换机和只读根目录布局 |
 | [docs/box-recon.md](docs/box-recon.md) | 既有转接盒的侦察清单 |
 | [docs/references.md](docs/references.md) | 参考仓库、证据日志、许可证与来源核查 |
 | [docs/real-car.md](docs/real-car.md) | 真车实验 runbook（1c 实车交付形态：流程/判据/风险） |
@@ -99,16 +95,10 @@ crates/
 └── courier/   # Courier 客户端：TCP 实验室模式 demo（固定信件）
 ```
 
-```bash
-cargo run --bin aacourier      # 守护进程：连模拟器，自动拉起 AA 并保持连接
-cargo run --bin aacourier -- --car 192.168.0.10:7000   # 同时连车机（只连接）
-cargo test --workspace         # 238 项测试，不依赖模拟器
-```
-
 模拟车机侧的按键：向 `--input-file` 指定的文件写一行，例如
 `echo "key next" > tap`（下一曲）、`echo "key nav" > tap`（车机导航键）、
 `echo "tap 322,75" > tap`（点击）。全部选项见 `aacourier --help`。
 
 ## 许可证
 
-[GPL-3.0](LICENSE)（整仓）。第三方代码来源与逐仓许可证核查见 [docs/references.md](docs/references.md)。
+[GPL-3.0-or-later](LICENSE)。第三方代码来源与逐仓许可证核查见 [docs/references.md](docs/references.md)。

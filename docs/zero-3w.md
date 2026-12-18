@@ -181,7 +181,7 @@ sudo systemctl enable --now aacourier-connectable.timer aacourier-dhcp.service
 sudo install -m 0755 target/aarch64-unknown-linux-gnu/release/aac-wpp \
   target/aarch64-unknown-linux-gnu/release/aac-iap2 /usr/local/bin/
 sudo install -d /usr/local/libexec/aacourier
-sudo install -m 0644 deploy/bluez_aa.py deploy/bluez_car.py deploy/roles.py \
+sudo install -m 0644 deploy/bluez_aa.py deploy/bluez_car.py deploy/roles.py deploy/shared_wifi.py \
   deploy/pair_phone.py /usr/local/libexec/aacourier/
 sudo install -m 0755 deploy/recover-onboard-bt /usr/local/libexec/aacourier/
 sudo install -m 0644 deploy/systemd/aacourier-bluetooth.service \
@@ -228,7 +228,9 @@ Wi-Fi 接口，和 `--car-iface` 一致；不能复用 `AA_AP_IFACE`。需要 Ne
 `sudo /usr/bin/python3 -B /usr/local/libexec/aacourier/pair_phone.py --scan-car`。
 它只查找经典蓝牙 CarPlay 配件或 iAP2 服务端候选，多个候选不盲选，仍需数字确认。
 
-车侧独立请求 BlueZ `ConnectProfile`，通过 `aac-iap2` 获取 `0x5703`。当前只支持
+车侧同时注册两种 RFCOMM 方向：盒子主动连接车机的 `…caff`，或接收车机连入盒子的
+`…cafe`（DiPlay 使用后者）。两者共用一路 `aac-iap2` 引导，收到 `0x5703` 后才向
+NetworkManager 请求入网。两种方向都要求设备已配对、可信、未被阻止。未公开车机服务的已绑定设备可从 `…cafe` 进入识别；只有对端以配件角色交付有效 `0x5703` 才确认车机角色。已有 AA 手机角色不会被覆盖。当前只支持
 WPA2 过渡类型、8–63 字节口令。口令经私有管道交给 NetworkManager，本地蓝牙记录中
 不存口令；连接 UUID 由控制器及配件身份派生，不替换已占用的接口，不抢默认路由。
 车侧 iAP2 使用现有的宽放认证，**只确认协议角色，不验证配件证书**；不会据此放开媒体。
@@ -364,3 +366,56 @@ S22 首配失败时，原厂 UART 复位在当次冷启动已报超时。已有 
 收到 RFCOMM，28.16 s 建立 AA，30.96 s 的心跳已有主屏 60 帧和仪表 32 帧。沿用既有
 绑定，本轮未添加新设备。无线引导助手曾因 `org.bluez` 尚无所有者重启一次；已添加
 对 `Adapter1` 就绪的有界等待并完成回归，部署未打断 S22 投影。
+
+**DiPlay / 家庭 Wi-Fi 台架**：Moto 从 `…cafe` 连入，SYN 选择控制会话 `0x0a`；先识别，
+再认证。16 字节测试挑战使 DiPlay 在 `0xAA02` 后关闭链路，改成 MFi v3 所需的 32 字节后
+收到 `0xAA03` 和 `0x5703`。板载 AP 已暂停，板子在凭据到达后才提交临时 NetworkManager
+连接，约 2.6 秒获得家庭网 DHCP 地址，未设置默认路由。报错发生在自动入网之后：当前助手
+交付凭据后退出，尚未实现 DiPlay 等待的 `0x4300` Availability / `0x4301` StartSession
+交换。这一轮只证明自动入网，未建立 AirPlay/CarPlay 会话。
+
+补测 `0x4300/0x4301` 后，DiPlay 交付 AirPlay 端点，板子从未入网状态自动取得 DHCP
+地址，再连接该端点。DiPlay 0.2.22 的诊断报告显示：首次 SETUP 和 `/info` 通过，
+HomeKit 配对后控制连接启用加密；同一条 RTSP 连接上第二次 SETUP 返回 500，未开启
+媒体。DiPlay 公开实现的 `handleSetup` 每次都调用 `NtpClock.listen()`，后者在已启动
+时抛 `NtpClock is already running`；这是与报告匹配的候选，需 Moto 端异常栈确认。
+
+DiPlay 台架对照进一步验证：先在新 RTSP 连接上用已配对身份做 `/pair-verify`，只发
+一次加密 SETUP。DiPlay `/info` 响应有 9099 字节的加密记录（其实现上限 16 KiB），
+catplay 原接收上限 1422 字节；扩展台架接收上限后，响应的浮点数 `-1.0` 又被整数
+字段拒绝。临时构建允许范围内、可精确表示的整值浮点转为 `i8` 后，板端报告 DiPlay
+车机会话建立、一个显示屏。此对照复用了此前自动获得的 Wi-Fi，未接 AA 上游，未验证
+画面或音频。三个 AirPlay 兼容修改只在临时源码副本，仓库 vendor 未动。
+
+**家庭网全链路与反向触摸**：板载 AP 停止后，Zero 3W 沿用从 DiPlay iAP2 自动取得的
+家庭网络，用该网络的实际 BSSID 引导 S22。DiPlay 主屏声明 2400×1080，AA 选择
+1920×1080 档位，视频、触摸声明和反向坐标换算一致。车侧媒体流建立后发送 RECORD；
+此前事件通道已建立但点击不产生输入。补发 RECORD 后，在 Moto 点 AA 应用列表，板端
+记录两条 12 字节 `hidSendReport` 和两条成功发送的 ch3 `INPUT_REPORT`，Moto 显示
+应用列表。车机按键与旋钮仍待真机操作验收；家庭网长时运行中曾有 AA 保活超时后重连。
+
+
+### 共享 Wi-Fi 台架服务
+
+`scripts/build-diplay-aarch64.sh` 在独立构建树应用台架 AirPlay 兼容补丁（首个 SETUP 前配对、
+接收不超过 16 KiB 的控制记录、接收精确匹配整数的 `i8` 字段）。普通构建与 vendor 源树不变。
+把该目录 release 的 `aacourier`、`aac-iap2`、`aac-wpp` 及部署脚本安装到板子。
+`deploy/shared_wifi.py` 与蓝牙助手放在同一目录，将 `aacourier-shared.service` 安装到
+systemd 并选择启用它，替代热点模式的 `aacourier.service`、`aacourier-bluetooth.service`
+及 `aacourier-dhcp.service`。共享接口沿用 `AA_AP_IFACE`，由管理员在切换模式时停止该
+接口自启的已保存连接并释放接口。服务拒绝替换仍在使用的其他 Wi-Fi。共享服务需要
+NetworkManager 入网权限，台架单元使用系统服务账号 root，运行目录仅服务可读写。
+
+```sh
+sudo deploy/install-shared.sh target/diplay/aarch64-unknown-linux-gnu/release
+# 如需保留当前网络直到关机：加 --next-boot，冷启动时再切换服务。
+```
+
+
+- 盒子发 `0x5702`，收到对端配件识别与 `0x5703` 才认定车侧并加入网络；用的是经当前
+  BlueZ 控制器验证已绑定且信任的设备。谁拨 RFCOMM 只决定入口和握手顺序。
+- 车机主动连入时从 `0x4301` 读取同网段端点；旧式主动连接模式用 AirPlay mDNS。
+  板子从 NetworkManager 获取 DHCP 地址及当前 AP 的 BSSID 再引导 AA，凭据是临时
+  文件，配置不填设备 ID、MAC、SSID、IP 或车机端口。
+- HomeKit 配对记录持久保存，车侧 Bluetooth 角色不能替代 HomeKit 验证。共享服务
+  停止时收回自己激活的连接，保留有线管理入口。当前仅支持 IPv4 端点和 WPA2 口令。

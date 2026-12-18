@@ -50,6 +50,10 @@ pub enum Event {
 pub struct CourierSession {
     link: Link,
     sess: u8,
+    wireless_bootstrap: bool,
+    pending_syn_ack: Option<u8>,
+    identify_first: bool,
+    wireless_authenticated: bool,
     subscribed: bool,
     identified: bool,
     pump: RxPump,
@@ -65,6 +69,10 @@ impl CourierSession {
         Self {
             link: Link::new(),
             sess: Self::CONTROL_SESS,
+            wireless_bootstrap: false,
+            pending_syn_ack: None,
+            identify_first: false,
+            wireless_authenticated: false,
             subscribed: false,
             identified: false,
             pump: RxPump::new(),
@@ -75,6 +83,11 @@ impl CourierSession {
     /// 兼容旧签名：指定会话字节构造。
     pub fn with_sess(sess: u8) -> Self {
         Self { sess, ..Self::new() }
+    }
+
+    /// 蓝牙引导：接受对端的控制会话编号，等 SYN-ACK 确认后再发送认证请求。
+    pub fn wireless_bootstrap(identify_first: bool) -> Self {
+        Self { wireless_bootstrap: true, identify_first, ..Self::new() }
     }
 
     /// RGI 是否处于订阅态（决定信件是否该发）。
@@ -101,6 +114,21 @@ impl CourierSession {
         Event::Out(self.link.build_msg(self.sess, msg_id, body))
     }
 
+    /// 通知车机无线 CarPlay 可用，车机可以回 StartSession。
+    pub fn wireless_carplay_available(&mut self) -> Vec<u8> {
+        let mut wireless = rgi::tlv::TlvBuf::new();
+        wireless.push_bool(0, true);
+        let mut body = rgi::tlv::TlvBuf::new();
+        body.push_group(1, &wireless);
+        self.link.build_msg(self.sess, 0x4300, body.as_bytes())
+    }
+
+    fn request_wifi_if_supported(&mut self, events: &mut Vec<Event>) {
+        if self.ident.as_ref().is_some_and(|i| i.sendmsgs.contains(&wifi::msg_id::WIFI_CONFIG)) {
+            events.push(self.out_msg(wifi::msg_id::REQUEST_WIFI_CONFIG, &wifi::build_request_wifi_config()));
+        }
+    }
+
     /// 喂入收到的原始字节（可为残包/合并包/夹杂 DETECT 前导）。返回事件序列。
     /// 未构成完整帧的数据留在内部缓冲等待后续字节。
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
@@ -110,11 +138,49 @@ impl CourierSession {
             if rx.ctl & CTL_SYN != 0 {
                 if rx.ctl & CTL_ACK == 0 {
                     // 车机 SYN → SYN-ACK + 发起认证
-                    events.push(Event::Out(self.link.build_syn_ack(&SYN_PARAMS)));
-                    events.push(Event::LinkEstablished);
-                    events.push(self.out_msg(auth_msg_id::REQUEST_AUTH_CERT, &identify::build_request_cert()));
+                    if self.wireless_bootstrap {
+                        // SYN 固定头 10 字节，后接 (ID, 类型, 版本) 三元组；类型 0 是控制会话。
+                        let mut params = rx.payload.get(..10).unwrap_or_default().to_vec();
+                        let Some(sessions) = rx.payload.get(10..) else { continue };
+                        if sessions.len() % 3 != 0 {
+                            continue;
+                        }
+                        let mut control = sessions.chunks_exact(3).filter(|s| s[0] != 0 && s[1] == 0);
+                        let Some(session) = control.next() else { continue };
+                        if control.next().is_some() {
+                            continue;
+                        }
+                        self.identified = false;
+                        self.ident = None;
+                        self.wireless_authenticated = false;
+                        self.sess = session[0];
+                        params.extend_from_slice(session);
+                        self.pending_syn_ack = Some(self.link.my_seq);
+                        events.push(Event::Out(self.link.build_syn_ack(&params)));
+                    } else {
+                        events.push(Event::Out(self.link.build_syn_ack(&SYN_PARAMS)));
+                        events.push(Event::LinkEstablished);
+                        events.push(self.out_msg(auth_msg_id::REQUEST_AUTH_CERT, &identify::build_request_cert()));
+                    }
                 }
                 continue;
+            }
+            if self.wireless_bootstrap {
+                if let Some(seq) = self.pending_syn_ack {
+                    if rx.ctl & CTL_ACK == 0 || rx.ack != seq {
+                        continue;
+                    }
+                    self.pending_syn_ack = None;
+                    events.push(Event::LinkEstablished);
+                    if self.identify_first {
+                        events.push(self.out_msg(ident_msg_id::START_IDENTIFICATION, &identify::build_start_identification()));
+                    } else {
+                        events.push(self.out_msg(auth_msg_id::REQUEST_AUTH_CERT, &identify::build_request_cert()));
+                    }
+                }
+                if rx.payload.is_empty() || rx.sess != self.sess {
+                    continue;
+                }
             }
             // 数据帧：回裸 ACK（不消耗 seq）
             events.push(Event::Out(self.link.build_ack()));
@@ -124,10 +190,13 @@ impl CourierSession {
             let body = rx.payload[6..].to_vec();
             match mid {
                 auth_msg_id::AUTH_CERT => {
-                    // 收到证书（不验证）→ 发挑战
+                    // 先识别的 DiPlay 路径使用 MFi v3，要求 32 字节摘要。
+                    let legacy = default_challenge();
+                    let v3 = [legacy, legacy].concat();
+                    let challenge = if self.identify_first { &v3[..] } else { &legacy[..] };
                     events.push(self.out_msg(
                         auth_msg_id::REQUEST_AUTH_CHALLENGE_RESPONSE,
-                        &identify::build_challenge(&default_challenge()),
+                        &identify::build_challenge(challenge),
                     ));
                 }
                 auth_msg_id::AUTH_RESPONSE => {
@@ -136,11 +205,13 @@ impl CourierSession {
                         auth_msg_id::AUTH_SUCCEEDED,
                         &identify::build_auth_succeeded(),
                     ));
-                    events.push(self.out_msg(
-                        ident_msg_id::START_IDENTIFICATION,
-                        &identify::build_start_identification(),
-                    ));
+                    self.wireless_authenticated = true;
                     events.push(Event::Authenticated);
+                    if self.identify_first {
+                        self.request_wifi_if_supported(&mut events);
+                    } else {
+                        events.push(self.out_msg(ident_msg_id::START_IDENTIFICATION, &identify::build_start_identification()));
+                    }
                 }
                 ident_msg_id::IDENTIFICATION_INFORMATION => {
                     // 车机能力声明 → 解析 + 接受
@@ -152,16 +223,10 @@ impl CourierSession {
                         &identify::build_identification_accepted(),
                     ));
                     events.push(Event::Identified(info));
-                    // 无线能力：车机声明可发 0x5703 → 自动请求 WiFi 配置（无线配对第一步）
-                    if self
-                        .ident
-                        .as_ref()
-                        .is_some_and(|i| i.sendmsgs.contains(&wifi::msg_id::WIFI_CONFIG))
-                    {
-                        events.push(self.out_msg(
-                            wifi::msg_id::REQUEST_WIFI_CONFIG,
-                            &wifi::build_request_wifi_config(),
-                        ));
+                    if self.identify_first && !self.wireless_authenticated {
+                        events.push(self.out_msg(auth_msg_id::REQUEST_AUTH_CERT, &identify::build_request_cert()));
+                    } else {
+                        self.request_wifi_if_supported(&mut events);
                     }
                 }
                 ident_msg_id::CANCEL_IDENTIFICATION => {

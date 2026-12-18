@@ -1,4 +1,4 @@
-"""车侧 iAP2 客户端。只对已绑定、可信的配件使用独立的车侧 Wi-Fi 接口。"""
+"""车侧双向 iAP2 蓝牙引导。只对已绑定、可信的配件使用独立的车侧 Wi-Fi 接口。"""
 import os
 import subprocess
 import time
@@ -7,7 +7,7 @@ import uuid
 import dbus
 import dbus.service
 
-from roles import CAR, IAP_SERVER
+from roles import CAR, IAP_SERVER, PHONE, authorized, has_car_service
 
 BLUEZ = 'org.bluez'
 DEVICE = 'org.bluez.Device1'
@@ -16,6 +16,8 @@ PROPS = 'org.freedesktop.DBus.Properties'
 NM = 'org.freedesktop.NetworkManager'
 NM_PATH = '/org/freedesktop/NetworkManager'
 CAR_PATH = '/org/aacourier/car'
+CAR_INCOMING_PATH = '/org/aacourier/car_incoming'
+IAP_PHONE = '00000000-deca-fade-deca-deafdecacafe'
 
 
 def devices(bus):
@@ -69,10 +71,16 @@ def join_car(bus, iface, profile_id, raw):
 
 
 class Accessory(dbus.service.Object):
-    """同一控制器上独立的 RFCOMM 客户端。车侧等待不占用手机 WPP 槽。"""
-    def __init__(self, wireless, manager):
+    """同一控制器上的两个 RFCOMM 方向，共用一条车侧引导。"""
+    SUPPORTS_MULTIPLE_OBJECT_PATHS = True
+
+    def __init__(self, wireless, manager, shared=None):
         super().__init__(wireless.bus, CAR_PATH)
+        self.add_to_connection(wireless.bus, CAR_INCOMING_PATH)
         self.wireless = wireless
+        self.shared = shared
+        self.data = bytearray()
+        self.credentials_received = False
         self.bus = wireless.bus
         self.child = None
         self.owner = None
@@ -83,25 +91,44 @@ class Accessory(dbus.service.Object):
             'RequireAuthentication': True, 'RequireAuthorization': True,
         })
 
-    @dbus.service.method(PROFILE, in_signature='oha{sv}', sender_keyword='sender')
-    def NewConnection(self, device, received_fd, properties, sender=None):
+        manager.RegisterProfile(CAR_INCOMING_PATH, IAP_PHONE, {
+            'Name': 'Wireless iAP', 'Role': 'server', 'Channel': dbus.UInt16(0),
+            'RequireAuthentication': True, 'RequireAuthorization': True,
+        })
+
+    @dbus.service.method(PROFILE, in_signature='oha{sv}', sender_keyword='sender', path_keyword='path')
+    def NewConnection(self, device, received_fd, properties, sender=None, path=None):
         self.wireless.check_sender(sender)
         props = dbus.Interface(self.bus.get_object(BLUEZ, device), PROPS).GetAll(DEVICE)
-        if (self.child or device != self.owner or not self.wireless.phones.local(device)
-                or not self.wireless.roles.eligible(device, props, CAR)):
+        incoming = path == CAR_INCOMING_PATH
+        candidate = authorized(props) and self.wireless.roles.role(device) != PHONE if incoming else (
+            device == self.owner and self.wireless.roles.eligible(device, props, CAR))
+        if (self.child or not self.wireless.phones.local(device) or not candidate
+                or self.wireless.phones.owner == device or self.wireless.phones.pending == device):
             raise dbus.DBusException('Unexpected accessory', name='org.bluez.Error.Rejected')
         fd = received_fd.take()
         try:
             os.set_blocking(fd, True)
-            self.child = subprocess.Popen([self.wireless.cfg.iap2], stdin=fd, stdout=subprocess.PIPE)
-            self.deadline = time.monotonic() + 25
+            command = [self.wireless.cfg.iap2]
+            if path == CAR_INCOMING_PATH:
+                command.append('--start-session' if self.shared else '--identify-first')
+            self.child = subprocess.Popen(command, stdin=fd, stdout=subprocess.PIPE)
+            self.data.clear()
+            self.credentials_received = False
+            if self.shared and incoming:
+                os.set_blocking(self.child.stdout.fileno(), False)
+            self.owner = str(device)
+            self.connection_profile = path
+            self.deadline = time.monotonic() + (90 if self.shared else 25)
+            direction = "车机发起" if path == CAR_INCOMING_PATH else "盒子发起"
+            print(f"车侧 iAP2 RFCOMM 已接入（{direction}）")
         finally:
             os.close(fd)
 
-    @dbus.service.method(PROFILE, in_signature='o', sender_keyword='sender')
-    def RequestDisconnection(self, device, sender=None):
+    @dbus.service.method(PROFILE, in_signature='o', sender_keyword='sender', path_keyword='path')
+    def RequestDisconnection(self, device, sender=None, path=None):
         self.wireless.check_sender(sender)
-        if device == self.owner and self.child is not None:
+        if self.child is not None and device == self.owner and path == self.connection_profile:
             self.child.terminate()
 
     @dbus.service.method(PROFILE, sender_keyword='sender')
@@ -115,12 +142,34 @@ class Accessory(dbus.service.Object):
         except (OSError, ValueError, dbus.DBusException) as exc:
             # D-Bus 参数及异常可能含 Wi-Fi 凭据，只打印失败类别。
             print('车侧引导失败：', exc.get_dbus_name() if isinstance(exc, dbus.DBusException) else type(exc).__name__)
+            if self.child is not None and self.child.poll() is None:
+                self.child.kill()
+            self.data.clear()
             self.next_try = time.monotonic() + 30
         return True
 
     def step(self, now):
         roles = self.wireless.roles
         if self.child:
+            if self.shared and self.connection_profile == CAR_INCOMING_PATH:
+                self.data.extend(self.child.stdout.read1(512) or b'')
+                if not self.credentials_received and len(self.data) >= 3:
+                    size = 3 + self.data[1] + self.data[2]
+                    if len(self.data) >= size:
+                        self.accept_credentials(bytes(self.data[:size]), roles)
+                        del self.data[:size]
+                        self.credentials_received = True
+                if self.credentials_received and len(self.data) > 6:
+                    raise ValueError('车侧端点格式无效')
+                if self.credentials_received and len(self.data) == 6:
+                    self.shared.set_endpoint(bytes(self.data))
+                    self.data.clear()
+                if self.child.poll() is not None:
+                    self.child = None
+                    self.next_try = now + 15
+                elif now >= self.deadline:
+                    self.child.kill()
+                return
             if self.child.poll() is None:
                 if now >= self.deadline:
                     self.child.kill()
@@ -128,19 +177,15 @@ class Accessory(dbus.service.Object):
             child, self.child = self.child, None
             self.next_try = now + 30
             raw = child.communicate()[0]
-            if child.returncode or not roles.eligible(self.owner, devices(self.bus).get(self.owner, {}), CAR):
-                return
-            # iAP2 无线识别只证明配件角色，具体车辆仍由 AirPlay 侧独立验签。
-            roles.remember(self.owner, CAR)
-            profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:' + roles.controller + roles.key(self.owner)))
-            join_car(self.bus, self.wireless.cfg.car_iface, profile_id, raw)
-            print('已向 NetworkManager 提交车机网络连接')
+            if child.returncode == 0:
+                self.accept_credentials(raw, roles)
             return
         if now < self.next_try:
             return
         self.next_try = now + 15
         candidates = [p for p, props in devices(self.bus).items()
-                      if self.wireless.phones.local(p) and roles.eligible(p, props, CAR)]
+                      if self.wireless.phones.local(p) and roles.eligible(p, props, CAR)
+                       and has_car_service(props)]
         if not candidates:
             return
         candidates.sort(key=lambda p: (not roles.preferred(p, CAR), p))
@@ -156,3 +201,15 @@ class Accessory(dbus.service.Object):
         dbus.Interface(self.bus.get_object(BLUEZ, self.owner), DEVICE).ConnectProfile(
             IAP_SERVER, reply_handler=lambda: None,
             error_handler=lambda e: print('车机 iAP2 暂不可用：', e.get_dbus_name()), timeout=12)
+
+    def accept_credentials(self, raw, roles):
+        props = devices(self.bus).get(self.owner, {})
+        if not authorized(props) or roles.role(self.owner) == PHONE:
+            raise ValueError('车机蓝牙授权已失效')
+        profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:' + roles.controller + roles.key(self.owner)))
+        if self.shared:
+            self.shared.join(profile_id, raw, self.connection_profile == CAR_INCOMING_PATH)
+        else:
+            join_car(self.bus, self.wireless.cfg.car_iface, profile_id, raw)
+        roles.remember(self.owner, CAR)
+        print('已向 NetworkManager 提交车机网络连接')

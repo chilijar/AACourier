@@ -120,6 +120,12 @@ impl ForwardHub {
         *lock(&self.letters) = None;
     }
 
+    /// 清除上一手机会话的编码配置，避免把旧画布用于新会话。
+    pub fn clear_video_configs(&self) {
+        *lock(&self.video_config) = None;
+        *lock(&self.cluster_config) = None;
+    }
+
     /// 转发一帧主屏画面或它的编码配置；返回是否有车机会话收下了它。
     ///
     /// 编码配置同时留一份在桥里，留给之后建立的车机会话（没有车机会话时也留）。

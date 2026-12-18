@@ -1,0 +1,39 @@
+--- a/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
+@@ -541,6 +541,5 @@
+             RtspTransmitterEvent::Connected => {
+-                debug!("Connected - starting pairing flow");
+-                self.start_setup_task();
+-                // self.start_auth_setup_task();
+-                // self.start_pair_task();
++                debug!("Connected - pairing before initial SETUP");
++                self.wants_pair_setup = true;
++                self.start_pair_task();
+             }
+--- a/vendor/catplay/carplay/catplay_carplay/src/rtsp_transport/airplay_cipher_codec.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/rtsp_transport/airplay_cipher_codec.rs
+@@ -98,3 +98,3 @@
+         let len = u16::from_le_bytes([src[0], src[1]]) as usize;
+-        let tx_mtu_plain_limit = AIRPLAY_CIPHER_MTU_MAX - AIRPLAY_CIPHER_OVERHEAD_BYTES;
++        let tx_mtu_plain_limit = 16 * 1024;
+         if len > tx_mtu_plain_limit {
+@@ -145,3 +145,3 @@
+             let len = u16::from_le_bytes([src[read], src[read + 1]]) as usize;
+-            let tx_mtu_plain_limit = AIRPLAY_CIPHER_MTU_MAX - AIRPLAY_CIPHER_OVERHEAD_BYTES;
++            let tx_mtu_plain_limit = 16 * 1024;
+             if len > tx_mtu_plain_limit {
+--- a/vendor/catplay/core/catplay_plist/src/bplist/serde/decode.rs
++++ b/vendor/catplay/core/catplay_plist/src/bplist/serde/decode.rs
+@@ -263,4 +263,11 @@
+
++    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
++        match self.object()? {
++            Object::Real(v) if v >= i8::MIN as f64 && v <= i8::MAX as f64 && (v as i8) as f64 == v => visitor.visit_i8(v as i8),
++            _ => self.deserialize_any(visitor),
++        }
++    }
++
+     serde::forward_to_deserialize_any! {
+-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
++        bool i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+         seq tuple tuple_struct map unit_struct identifier

@@ -119,9 +119,137 @@ impl HidDecoder {
     }
 }
 
+/// 车机 HID 描述符中已知的报文布局。
+#[derive(Clone, Copy)]
+pub(crate) enum ReportLayout {
+    TouchSlots,
+    Knob,
+    MediaArray,
+}
+
+impl ReportLayout {
+    /// 按设备声明的 usage 与字段布局识别，不按厂商、设备名或 UUID 判断。
+    pub(crate) fn from_descriptor(descriptor: &[u8]) -> Option<Self> {
+        let has = |bytes: &[u8]| descriptor.windows(bytes.len()).any(|item| item == bytes);
+        match descriptor {
+            [0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, ..]
+                if descriptor.windows(2).filter(|w| *w == [0x09, 0x22]).count() == 2
+                    && has(&[0x09, 0x38, 0x75, 8, 0x95, 1, 0x81, 2])
+                    && has(&[0x09, 0x33, 0x75, 1, 0x95, 1, 0x81, 2]) => Some(Self::TouchSlots),
+            [0x05, 1, 0x09, 8, 0xa1, 1, ..]
+                if has(&[0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 6])
+                    && has(&[0x0a, 0x23, 2, 0x0a, 0x24, 2]) => Some(Self::Knob),
+            [0x05, 0x0c, 0x09, 1, 0xa1, 1, ..]
+                if has(&[0x0a, 0, 0, 0x0a, 0xb0, 0, 0x0a, 0xb1, 0, 0x0a, 0xcd, 0,
+                        0x0a, 0xb5, 0, 0x0a, 0xb6, 0, 0x0a, 0x9e, 2])
+                    && has(&[0x75, 8, 0x95, 1, 0x81, 0]) => Some(Self::MediaArray),
+            _ => None,
+        }
+    }
+}
+
+/// 已识别布局的触点、旋钮与媒体键状态。
+#[derive(Default)]
+pub(crate) struct CarInput {
+    touch: Option<(u8, u32, u32)>,
+    knob_buttons: u8,
+    media: HidDecoder,
+}
+
+impl CarInput {
+    pub(crate) fn decode(&mut self, layout: ReportLayout, report: &[u8], out: &mut Vec<InputEvent>) {
+        match (layout, report) {
+            (ReportLayout::TouchSlots, data) if data.len() == 12 => {
+                let contacts = data.chunks_exact(6);
+                if let Some((id, x, y)) = self.touch {
+                    // AA currently uses one pointer. Follow the same slot until it lifts.
+                    if !contacts.clone().any(|c| c[0] == id && c[1] & 1 != 0) {
+                        out.push(InputEvent::Touch { down: false, x, y });
+                        self.touch = None;
+                    }
+                }
+                let active = self.touch.map(|(id, _, _)| id);
+                if let Some(c) = contacts.filter(|c| c[1] & 1 != 0)
+                    .find(|c| active.is_none_or(|id| c[0] == id)) {
+                    let x = u16::from_le_bytes([c[2], c[3]]) as u32;
+                    let y = u16::from_le_bytes([c[4], c[5]]) as u32;
+                    let previous = self.touch.replace((c[0], x, y));
+                    match previous {
+                        None => out.push(InputEvent::Touch { down: true, x, y }),
+                        Some((_, old_x, old_y)) if (old_x, old_y) != (x, y) => out.push(InputEvent::TouchMove { x, y }),
+                        _ => {}
+                    }
+                }
+            }
+            (ReportLayout::Knob, [buttons, x, y, wheel]) => {
+                for (mask, keycode) in [(1, 66), (2, 3), (4, 4)] {
+                    if (buttons ^ self.knob_buttons) & mask != 0 {
+                        out.push(InputEvent::Key { keycode, down: buttons & mask != 0 });
+                    }
+                }
+                self.knob_buttons = *buttons;
+                for (axis, negative, positive) in [(*x, 21, 22), (*y, 19, 20), (*wheel, 21, 22)] {
+                    let delta = axis as i8;
+                    if delta != 0 {
+                        let keycode = if delta < 0 { negative } else { positive };
+                        out.extend([InputEvent::Key { keycode, down: true }, InputEvent::Key { keycode, down: false }]);
+                    }
+                }
+            }
+            (ReportLayout::MediaArray, [index]) => {
+                let key = match index {
+                    7 => self.media.press(90),
+                    8 => self.media.press(89),
+                    0 => self.media.release(),
+                    1..=6 => self.media.press(MEDIA_BUTTON_ARRAY[usize::from(*index - 1)]),
+                    _ => None,
+                };
+                out.extend(key);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 将车机绝对触摸坐标映射到 AA 视频画布。
+pub(crate) fn scale_touch(event: InputEvent, from: (u32, u32), to: (u32, u32)) -> InputEvent {
+    let scale = |v: u32, src: u32, dst: u32| {
+        if src == 0 || dst == 0 { return v; }
+        (u64::from(v.min(src)) * u64::from(dst) / u64::from(src)).min(u64::from(dst - 1)) as u32
+    };
+    match event {
+        InputEvent::Touch { down, x, y } => InputEvent::Touch { down, x: scale(x, from.0, to.0), y: scale(y, from.1, to.1) },
+        InputEvent::TouchMove { x, y } => InputEvent::TouchMove { x: scale(x, from.0, to.0), y: scale(y, from.1, to.1) },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diplay_touch_uses_one_slot_and_releases_at_the_previous_position() {
+        let mut decoder = CarInput::default();
+        let mut events = Vec::new();
+        decoder.decode(ReportLayout::TouchSlots, &[0, 1, 0xb0, 4, 0x1c, 2, 1, 1, 4, 0, 5, 0], &mut events);
+        decoder.decode(ReportLayout::TouchSlots, &[0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 5, 0], &mut events);
+        assert_eq!(scale_touch(events[0], (2400, 1080), (1920, 1080)), InputEvent::Touch { down: true, x: 960, y: 540 });
+        assert_eq!(events[1], InputEvent::Touch { down: false, x: 1200, y: 540 });
+        assert_eq!(events[2], InputEvent::Touch { down: true, x: 4, y: 5 });
+    }
+
+    #[test]
+    fn diplay_media_and_knob_reports_preserve_press_and_release() {
+        let mut decoder = CarInput::default();
+        let mut events = Vec::new();
+        decoder.decode(ReportLayout::MediaArray, &[3], &mut events);
+        decoder.decode(ReportLayout::MediaArray, &[0], &mut events);
+        decoder.decode(ReportLayout::Knob, &[4, 0, 0, 0], &mut events);
+        decoder.decode(ReportLayout::Knob, &[0, 0, 0, 0], &mut events);
+        assert_eq!(events, [InputEvent::Key { keycode: 85, down: true }, InputEvent::Key { keycode: 85, down: false },
+                            InputEvent::Key { keycode: 4, down: true }, InputEvent::Key { keycode: 4, down: false }]);
+    }
 
     /// 触摸 5B：tip 坐标两态。
     #[test]

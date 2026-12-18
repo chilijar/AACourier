@@ -43,7 +43,7 @@ export CFLAGS_aarch64_unknown_linux_gnu="${CFLAGS_aarch64_unknown_linux_gnu:-} -
 
 cargo build --release --target "$TARGET" -p aacourier -p aahost -p iap2 --bin aacourier --bin aac-wpp --bin aac-iap2
 
-BIN="target/$TARGET/release/aacourier"
+BIN="${CARGO_TARGET_DIR:-target}/$TARGET/release/aacourier"
 echo "已构建 $BIN（$(stat -c %s "$BIN") 字节）"
 if command -v readelf >/dev/null; then
     echo "运行所需的 glibc 版本：$(readelf -V "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"

@@ -78,8 +78,8 @@ impl Link {
 
     /// 构造 SYN-ACK（SYN|ACK 同置，链路建立应答，消耗一个 seq）。
     /// 手机角色收到车机 SYN 后以此应答。
-    pub fn build_syn_ack(&mut self, params: &[u8; 16]) -> Vec<u8> {
-        let total = 9 + 16 + 1;
+    pub fn build_syn_ack(&mut self, params: &[u8]) -> Vec<u8> {
+        let total = 9 + params.len() + 1;
         let mut pkt = vec![
             SOP1,
             SOP2,

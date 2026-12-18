@@ -153,9 +153,10 @@ pub fn run(cfg: Config) -> RunSummary {
         session.set_developer_identity(cfg.developer_identity.unwrap_or(false));
         // 仪表屏声明：按车机报告的来。建链期间车机的信息变了的话，这个会话不用
         let declared = plan.wanted();
-        session.set_cluster_spec(declared);
+        session.set_main_resolution(declared.main);
+        session.set_cluster_spec(declared.cluster);
         if !plan.phone_session_started(declared) {
-            eprintln!("[aacourier] 手机建链期间车机的仪表屏信息变了：这个会话不用，立即重建");
+            eprintln!("[aacourier] 手机建链期间车机的显示配置变了：这个会话不用，立即重建");
             drop(session);
             plan.phone_session_ended();
             std::thread::sleep(RETRY_WAIT);
@@ -185,9 +186,11 @@ pub fn run(cfg: Config) -> RunSummary {
         let nth = sup.stats.sessions;
         eprintln!(
             "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
-            9 + if declared.is_some() { 2 } else { 0 }
+            9 + if declared.cluster.is_some() { 2 } else { 0 }
         );
-        if let Some(resolution) = declared {
+        let (width, height) = declared.main.size();
+        eprintln!("[aacourier] 向手机声明主屏（{width}x{height}）");
+        if let Some(resolution) = declared.cluster {
             let (width, height) = resolution.size();
             eprintln!("[aacourier] 向手机声明了仪表显示屏（{width}x{height}）");
         }
@@ -198,9 +201,10 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         let report = session.run(budget);
         drop(session);
+        hub.clear_video_configs();
         plan.phone_session_ended();
         if report.end == SessionEnd::Reconfigure {
-            eprintln!("[aacourier] 手机会话为按车机的仪表屏重新声明而结束，随即重建");
+            eprintln!("[aacourier] 手机会话为按车机重新声明显示配置而结束，随即重建");
         }
         *input_tx.lock().unwrap() = None;
         *control_tx.lock().unwrap() = None;

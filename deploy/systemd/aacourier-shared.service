@@ -1,0 +1,23 @@
+[Unit]
+Description=AACourier iAP2-triggered shared Wi-Fi bridge
+Wants=bluetooth.service NetworkManager.service
+After=bluetooth.service NetworkManager.service
+Conflicts=aacourier.service aacourier-bluetooth.service aacourier-dhcp.service
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/aacourier/aacourier.conf
+StateDirectory=aacourier
+StateDirectoryMode=0700
+RuntimeDirectory=aacourier-shared
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -Bu /usr/local/libexec/aacourier/bluez_aa.py --shared --iface ${AA_AP_IFACE} --runtime-dir /run/aacourier-shared
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

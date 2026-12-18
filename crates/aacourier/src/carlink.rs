@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::cluster::ClusterPlan;
+use crate::cluster::{ClusterPlan, Displays};
 use crate::identity::{publish, PinnedCar};
 use airplay::discover::CarEndpoint;
 use catplay_carplay::common::AirPlayFeature;
@@ -295,10 +295,17 @@ async fn hold(
     // 先让手机会话按这台车机的仪表屏来声明，再开始转发——需要重建的话，这时车机
     // 屏幕上还没有我们的画面
     let alt = car_cluster(session);
+    let main = session.info_cached().displays.first()
+        .map(|display| main_resolution(display.width_pixels, display.height_pixels))
+        .unwrap_or(ClusterResolution::DEFAULT);
+    let main = if cluster.is_some() { main } else { ClusterResolution::DEFAULT };
     if let Some(plan) = cluster {
-        align_phone_session(plan, hub, stop, alt.as_ref().map(|(_, resolution)| *resolution)).await;
+        align_phone_session(plan, hub, stop, Displays { main, cluster: alt.as_ref().map(|(_, r)| *r) }).await;
+        if !plan.is_matched() {
+            return if stopped(stop) { HoldEnd::Stopped } else { HoldEnd::Closed("手机显示配置尚未就绪".into()) };
+        }
     }
-    hold_forward(session, stop, status, hub, alt).await
+    hold_forward(session, stop, status, hub, main, alt).await
 }
 
 /// 把车机的仪表屏记进 [`ClusterPlan`]；手机的当前会话与之不符时请它重建，并等它
@@ -307,12 +314,12 @@ async fn align_phone_session(
     plan: &ClusterPlan,
     hub: &ForwardHub,
     stop: &AtomicBool,
-    car: Option<ClusterResolution>,
+    car: Displays,
 ) {
     if !plan.set_car(car) {
         return;
     }
-    eprintln!("[aacourier] 车机的仪表屏与手机会话的声明不一致：请手机会话重建后再转发");
+    eprintln!("[aacourier] 车机显示配置与手机会话的声明不一致：请手机会话重建后再转发");
     if !hub.request_reconfigure() {
         eprintln!("[aacourier] 没有手机会话可请求，直接转发");
         return;
@@ -320,12 +327,12 @@ async fn align_phone_session(
     let start = Instant::now();
     while !plan.is_matched() {
         if stopped(stop) || start.elapsed() >= PHONE_REBUILD_WAIT {
-            eprintln!("[aacourier] 没等到手机会话重建完成，先转发");
+            eprintln!("[aacourier] 没等到手机会话重建完成");
             return;
         }
         tokio::time::sleep(STOP_POLL).await;
     }
-    eprintln!("[aacourier] 手机会话已按车机的仪表屏重建（{}ms）", start.elapsed().as_millis());
+    eprintln!("[aacourier] 手机会话已按车机显示配置重建（{}ms）", start.elapsed().as_millis());
 }
 
 /// 在线保持（只握手）：直到会话关闭或收到停止请求。
@@ -356,6 +363,7 @@ async fn hold_forward(
     stop: &AtomicBool,
     _status: &Arc<Mutex<CarStatus>>,
     hub: &Arc<ForwardHub>,
+    main: ClusterResolution,
     // 车机的仪表显示屏（uuid + 分辨率）：有就把仪表画面转发过去，没有则丢弃
     alt: Option<(String, ClusterResolution)>,
 ) -> HoldEnd {
@@ -402,7 +410,9 @@ async fn hold_forward(
         let pump = airplay::tunnel::run_full(
             session,
             feed.letters,
-            Some((feed.video, airplay::video::VideoRelayConfig::default())),
+            Some((feed.video, airplay::video::VideoRelayConfig {
+                width: main.size().0, height: main.size().1, ..Default::default()
+            })),
             Some(feed.input_tx),
             Some(feed.audio),
             TUNNEL_FOREVER,
@@ -471,6 +481,19 @@ async fn hold_forward(
             Err(airplay::tunnel::TunnelError::Closed) => return HoldEnd::Closed("车机端会话关闭".into()),
             Err(error) => return HoldEnd::Closed(error.to_string()),
         }
+    }
+}
+
+/// 主屏选接近车机尺寸的 AA 档位。宽屏优先 16:9，不回退到 5:3。
+fn main_resolution(width: u32, height: u32) -> ClusterResolution {
+    if width == 0 || height == 0 {
+        return ClusterResolution::DEFAULT;
+    }
+    let chosen = ClusterResolution::for_display(width, height);
+    if u64::from(width) * 7 >= u64::from(height) * 12 {
+        chosen.max(ClusterResolution::W1280H720)
+    } else {
+        chosen
     }
 }
 

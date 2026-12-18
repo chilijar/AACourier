@@ -188,6 +188,79 @@ class RolesTest(unittest.TestCase):
             self.assertEqual(choices.candidate({A: OK, B: OK}, 0, False), B)
             self.assertEqual(choices.candidate({A: OK, B: OK}, 21, False), A)
 
+    @patch('bluez_car.subprocess.Popen')
+    @patch('bluez_car.dbus.Interface')
+    def test_car_profiles_share_one_bootstrap_and_require_trust(self, interface, popen):
+        import dbus.service
+        from bluez_car import Accessory, CAR_PATH, CAR_INCOMING_PATH, IAP_PHONE
+        roles = Roles('controller')
+        wireless = Mock(roles=roles, phones=Phones(ADAPTER, roles))
+        manager = Mock()
+        with patch.object(dbus.service.Object, '__init__', return_value=None), \
+             patch.object(dbus.service.Object, 'add_to_connection'):
+            accessory = Accessory(wireless, manager)
+        self.assertEqual([c.args[:2] for c in manager.RegisterProfile.call_args_list],
+                         [(CAR_PATH, IAP_SERVER), (CAR_INCOMING_PATH, IAP_PHONE)])
+        interface.return_value.GetAll.return_value = dict(OK, Trusted=False)
+        fd = Mock()
+        with self.assertRaises(dbus.DBusException):
+            accessory.NewConnection(A, fd, {}, path=CAR_INCOMING_PATH)
+        fd.take.assert_not_called()
+        interface.return_value.GetAll.return_value = OK
+        local, remote = socket.socketpair()
+        with local, remote:
+            fd.take.return_value = local.detach()
+            accessory.NewConnection(A, fd, {}, path=CAR_INCOMING_PATH)
+        self.assertEqual(accessory.owner, A)
+        accessory.RequestDisconnection(A, path=CAR_PATH)
+        popen.return_value.terminate.assert_not_called()
+        with self.assertRaises(dbus.DBusException):
+            accessory.NewConnection(A, fd, {}, path=CAR_PATH)
+        accessory.RequestDisconnection(A, path=CAR_INCOMING_PATH)
+        popen.return_value.terminate.assert_called_once()
+        accessory.child = None
+        accessory.owner = B
+        interface.return_value.GetAll.return_value = dict(OK, UUIDs=[IAP_SERVER])
+        local, remote = socket.socketpair()
+        with local, remote:
+            fd.take.return_value = local.detach()
+            accessory.NewConnection(B, fd, {}, path=CAR_PATH)
+        self.assertEqual(accessory.owner, B)
+
+    @patch('shared_wifi.subprocess.Popen')
+    def test_shared_waits_for_runtime_endpoint_and_uses_dhcp_address(self, popen):
+        from shared_wifi import SharedWifi
+        from bluez_car import NM
+        cfg = Mock(iface='testwifi', courier='/test/aacourier', aa_port=5277)
+        shared = object.__new__(SharedWifi)
+        shared.cfg = cfg
+        shared.nic, shared.active = '/nic', '/active'
+        shared.network_pending = False
+        shared.retry_at = 0
+        shared.join_deadline = float("inf")
+        shared.expect_endpoint = True
+        shared.hint = None
+        shared.child = shared.endpoint = shared.running_target = None
+        shared.ssid = 'lab'
+        shared.key = Path('/run/test/key')
+        cfg.state_dir = Path('/var/lib/test')
+        cfg.runtime_dir = Path('/run/test')
+        values = {('/nic', NM + '.Device', 'ActiveConnection'): '/active',
+                  ('/active', NM + '.Connection.Active', 'State'): 2,
+                  ('/active', NM + '.Connection.Active', 'Ip4Config'): '/address',
+                  ('/address', NM + '.IP4Config', 'AddressData'): [{'address': '192.0.2.40', 'prefix': 24}],
+                  ('/nic', NM + '.Device.Wireless', 'ActiveAccessPoint'): '/ap',
+                  ('/ap', NM + '.AccessPoint', 'HwAddress'): '02:00:00:00:00:01'}
+        shared.props = lambda path: Mock(**{'Get.side_effect': lambda iface, prop: values[path, iface, prop]})
+        shared.update()
+        popen.assert_not_called()
+        shared.set_endpoint(bytes([192, 0, 2, 42, 0x1b, 0x58]))
+        shared.update()
+        args = popen.call_args.args[0]
+        self.assertIn('listen/192.0.2.40:5277', args)
+        self.assertIn('192.0.2.42:7000', args)
+        self.assertEqual(cfg.bssid, '02:00:00:00:00:01')
+
     def test_car_network_is_scoped_and_rejects_invalid_credentials(self):
         from bluez_car import wifi_settings
         raw = bytes([2, 3, 8]) + b'car12345678'

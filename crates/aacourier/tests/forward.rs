@@ -332,12 +332,12 @@ async fn car_without_a_cluster_display_ignores_the_cluster_picture() {
 async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
     use aahost::session::{ClusterResolution, SessionControl};
     use airplay::labcar::LabAltDisplay;
-    use aacourier::cluster::ClusterPlan;
+    use aacourier::cluster::{ClusterPlan, Displays};
 
     let hub = std::sync::Arc::new(ForwardHub::default());
     let plan = std::sync::Arc::new(ClusterPlan::new(false));
     // 手机会话已经建立，没有声明仪表屏
-    assert!(plan.phone_session_started(None));
+    assert!(plan.phone_session_started(Displays::default()));
     let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
     hub.set_input(Some(input_tx));
     let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
@@ -381,7 +381,7 @@ async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
 
     // 手机会话按车机的仪表屏重建：1440x540 的仪表屏用 1280x720 这一档
     plan.phone_session_ended();
-    assert!(plan.phone_session_started(Some(ClusterResolution::W1280H720)));
+    assert!(plan.phone_session_started(Displays { cluster: Some(ClusterResolution::W1280H720), ..plan.wanted() }));
     let opened = wait_until(Duration::from_secs(10), || {
         let report = car.report();
         report.screen_opened == 1 && report.alt_screen_opened == 1

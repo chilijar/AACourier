@@ -95,7 +95,7 @@ impl ClusterResolution {
         let area = u64::from(width) * u64::from(height);
         for candidate in Self::ALL {
             let (w, h) = candidate.size();
-            if u64::from(w) * u64::from(h) * 3 >= area * 2 {
+            if u64::from(w) * u64::from(h) >= area - area / 3 {
                 return candidate;
             }
         }
@@ -559,6 +559,7 @@ pub struct AaHostSession {
     video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
     /// 是否向手机声明仪表显示屏（SDR 追加服务 10 / 11）。须在连接前设置——
     /// 改变服务集对手机而言是另一台车机。
+    main: ClusterResolution,
     cluster: Option<ClusterResolution>,
     /// 仪表显示屏的视频事件出口（与 `video_sink` 同一事件类型，画面来自
     /// [`CLUSTER_VIDEO_CHANNEL`]）。
@@ -784,6 +785,7 @@ impl AaHostSession {
             nav_flush_letter: None,
             letter_sink: None,
             video_sink: None,
+            main: ClusterResolution::DEFAULT,
             cluster: None,
             cluster_video_sink: None,
             input_rx: None,
@@ -915,7 +917,11 @@ impl AaHostSession {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let body = crate::input::encode_input_report(ts, ev);
-        self.send_encrypted(3, input_msg::INPUT_REPORT, &body)
+        self.send_encrypted(3, input_msg::INPUT_REPORT, &body)?;
+        if std::env::var_os("AAC_INPUT_TRACE").is_some() {
+            eprintln!("[aahost] 已发送 ch3 INPUT_REPORT（{} 字节）", body.len());
+        }
+        Ok(())
     }
 
     /// 导航快照变化 → Trip→RGI 映射 → 编码信件（打印 hex，1c 真数据链的可观测输出；
@@ -1598,6 +1604,11 @@ impl AaHostSession {
         Ok(())
     }
 
+    /// 设置主屏分辨率；视频配置与触摸范围使用同一档。
+    pub fn set_main_resolution(&mut self, resolution: ClusterResolution) {
+        self.main = resolution;
+    }
+
     /// 主屏的视频配置：800x480@60fps H264_BP、密度 160（DHU 623B 实抓同值）。
     /// 仪表显示屏沿用同一配置，只把帧率改成 30。
     fn main_video_config() -> proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
@@ -1631,6 +1642,7 @@ impl AaHostSession {
     /// - PingConfiguration{3000, 1000, 200, 5}
     fn build_our_sdr(
         developer_identity: bool,
+        main: ClusterResolution,
         cluster: Option<ClusterResolution>,
     ) -> proto::ServiceDiscoveryResponse {
         use proto::aap_protobuf::service::control::message::{
@@ -1667,7 +1679,10 @@ impl AaHostSession {
 
         // ② video sink（服务 2）：800x480@60fps H264_BP、密度 160
         let video = MediaSinkService {
-            video_configs: vec![Self::main_video_config()],
+            video_configs: vec![proto::aap_protobuf::service::media::sink::message::VideoConfiguration {
+                codec_resolution: Some(main.codec_resolution()),
+                ..Self::main_video_config()
+            }],
             display_id: Some(0),
             display_type: Some(0),           // DISPLAY_TYPE_MAIN
             ..Default::default()
@@ -1684,11 +1699,12 @@ impl AaHostSession {
         keycodes.extend(crate::input::translated_keycodes());
         keycodes.sort_unstable();
         keycodes.dedup();
+        let (width, height) = main.size();
         let input = InputSourceService {
             keycodes_supported: keycodes,
             touchscreen: vec![TouchScreen {
-                width: 800,
-                height: 480,
+                width: width as i32,
+                height: height as i32,
                 r#type: Some(2),             // RESISTIVE（对齐 DHU 声明值）
                 is_secondary: Some(false),
             }],
@@ -1850,7 +1866,7 @@ impl AaHostSession {
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
         } else {
-            let sdr = Self::build_our_sdr(self.developer_identity, self.cluster);
+            let sdr = Self::build_our_sdr(self.developer_identity, self.main, self.cluster);
             proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
@@ -1957,7 +1973,7 @@ mod sdr_tests {
     #[test]
     fn our_sdr_full_form_matches_dhu_service_set() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, None);
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT, None);
         let bytes = ours.encode_to_vec();
         // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
         assert!(
@@ -2020,7 +2036,7 @@ mod sdr_tests {
     /// 仪表屏的分辨率可以指定：服务 10 的 `codec_resolution` 与输入源的副触屏尺寸随之变化。
     #[test]
     fn cluster_display_resolution_is_configurable() {
-        let ours = AaHostSession::build_our_sdr(false, Some(ClusterResolution::W1280H720));
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT, Some(ClusterResolution::W1280H720));
         let sink = ours.channels[9].media_sink_service.as_ref().expect("服务 10 是媒体 sink");
         assert_eq!(sink.video_configs[0].codec_resolution, Some(2), "VIDEO_1280x720");
         let input = ours.channels[10].input_source_service.as_ref().expect("服务 11 是输入源");
@@ -2047,7 +2063,7 @@ mod sdr_tests {
     #[test]
     fn cluster_display_appends_video_and_input_services() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, Some(ClusterResolution::DEFAULT));
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT, Some(ClusterResolution::DEFAULT));
         let ids: Vec<i32> = ours.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let cluster = &ours.channels[9];
@@ -2072,8 +2088,8 @@ mod sdr_tests {
     /// AACourier 身份逐项一致。
     #[test]
     fn developer_identity_only_swaps_make_and_model() {
-        let ours = AaHostSession::build_our_sdr(false, None);
-        let dev = AaHostSession::build_our_sdr(true, None);
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT, None);
+        let dev = AaHostSession::build_our_sdr(true, ClusterResolution::DEFAULT, None);
         assert_eq!(dev.make.as_deref(), Some(crate::DEVELOPER_MAKE));
         assert_eq!(dev.model.as_deref(), Some(crate::DEVELOPER_MODEL));
         assert_eq!(dev.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));

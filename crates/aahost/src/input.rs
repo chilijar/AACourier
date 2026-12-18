@@ -13,8 +13,10 @@
 /// 语义输入事件（AirPlay HID 解码的产物，aahost ch3 的编码输入）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
-    /// 触摸：绝对坐标（AA 视频流坐标系，800x480），down=false 即 UP。
+    /// 触摸：绝对坐标（AA 主屏视频流坐标系），down=false 即 UP。
     Touch { down: bool, x: u32, y: u32 },
+    /// 当前单指触点移动。
+    TouchMove { x: u32, y: u32 },
     /// 按键：Android keycode（KEYCODE_*），down=false 即抬起。
     Key { keycode: u32, down: bool },
 }
@@ -211,7 +213,7 @@ pub fn encode_input_report(ts_ms: u64, ev: &InputEvent) -> Vec<u8> {
     }
     let mut report = Vec::new();
     match ev {
-        InputEvent::Touch { down, x, y } => {
+        InputEvent::Touch { x, y, .. } | InputEvent::TouchMove { x, y } => {
             // TouchEvent.pointer_data（repeated，单指针）
             let mut pointer = Vec::new();
             tag(&mut pointer, 1, 0);
@@ -225,7 +227,12 @@ pub fn encode_input_report(ts_ms: u64, ev: &InputEvent) -> Vec<u8> {
             push_varint(&mut touch, pointer.len() as u64);
             touch.extend_from_slice(&pointer);
             tag(&mut touch, 3, 0);
-            push_varint(&mut touch, if *down { 0 } else { 1 }); // DOWN/UP
+            let action = match ev {
+                InputEvent::Touch { down: true, .. } => 0,
+                InputEvent::Touch { down: false, .. } => 1,
+                _ => 2,
+            };
+            push_varint(&mut touch, action);
             tag(&mut report, 1, 0);
             push_varint(&mut report, ts_ms);
             tag(&mut report, 3, 2);

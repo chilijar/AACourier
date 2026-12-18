@@ -16,6 +16,7 @@ from gi.repository import GLib
 
 from roles import PHONE, Roles
 from bluez_car import Accessory, devices
+from shared_wifi import SharedWifi
 
 AA = '4de17a00-52cb-11e6-bdf4-0800200c9a66'
 HFP_AG = '0000111f-0000-1000-8000-00805f9b34fb'
@@ -113,6 +114,7 @@ class Wireless(dbus.service.Object):
         address = dbus.Interface(bus.get_object(BLUEZ, adapter), PROPS).Get(ADAPTER, 'Address')
         self.roles = Roles(address, cfg.state_dir / 'devices.json')
         self.phones = Phones(adapter, self.roles)
+        self.car = None
         self.before = None
         self.child = None
         self.connecting = False
@@ -133,16 +135,20 @@ class Wireless(dbus.service.Object):
     @dbus.service.method(PROFILE, in_signature='oha{sv}', sender_keyword='sender')
     def NewConnection(self, device, received_fd, properties, sender=None):
         self.check_sender(sender)
+        if not self.cfg.endpoint:
+            raise Rejected('AA network not ready')
         ready, tcp = tcp_state(self.cfg.endpoint)
         if not ready:
             raise Rejected('AA listener not ready')
         props = dbus.Interface(self.bus.get_object(BLUEZ, device), PROPS).GetAll(DEVICE)
+        if self.car is not None and self.car.child is not None and self.car.owner == str(device):
+            raise Rejected('Device is establishing CarPlay')
         self.phones.begin(str(device), props, time.monotonic(), tcp)
         self.before = self.session_event()
         fd = received_fd.take()
         try:
             os.set_blocking(fd, True)
-            bssid = Path('/sys/class/net', self.cfg.iface, 'address').read_text().strip()
+            bssid = self.cfg.bssid or Path('/sys/class/net', self.cfg.iface, 'address').read_text().strip()
             self.child = subprocess.Popen([self.cfg.wpp, self.cfg.endpoint, self.cfg.ssid,
                                            bssid, self.cfg.key_file], stdin=fd, stdout=fd)
             self.deadline = time.monotonic() + 30
@@ -199,6 +205,8 @@ class Wireless(dbus.service.Object):
                 return True
             self.phones.finish(now, self.child.returncode == 0)
             self.child = None
+        if not self.cfg.endpoint:
+            return True
         ready, active = tcp_state(self.cfg.endpoint)
         if self.phones.pending is not None:
             event = self.session_event()
@@ -212,7 +220,7 @@ class Wireless(dbus.service.Object):
         try:
             # 新手机配对期间不主动召回旧手机。已建立的投影不会被抢走。
             adapter = dbus.Interface(self.bus.get_object(BLUEZ, self.phones.adapter), PROPS)
-            if adapter.Get(ADAPTER, 'Discoverable'):
+            if adapter.Get(ADAPTER, 'Pairable'):
                 return True
             known = devices(self.bus)
             device = self.phones.candidate(known, now, active)
@@ -252,26 +260,35 @@ def main():
     parser.add_argument('--runtime-dir', type=Path, default=Path('/run/aacourier'))
     parser.add_argument('--adapter', default='hci0')
     parser.add_argument('--car-iface', default='')
+    parser.add_argument('--shared', action='store_true', help='车机交付网络后，共用该 Wi-Fi 承载 AA 和 CarPlay')
+    parser.add_argument('--aa-port', type=int, default=5277)
+    parser.add_argument('--courier', default='/usr/local/bin/aacourier')
     parser.add_argument('--iap2', default='/usr/local/bin/aac-iap2')
     parser.add_argument('--iface', required=True)
-    parser.add_argument('--ssid', required=True)
-    parser.add_argument('--key-file', required=True)
-    parser.add_argument('--link', required=True)
+    parser.add_argument('--ssid', default='')
+    parser.add_argument('--key-file', default='')
+    parser.add_argument('--link', default='')
     parser.add_argument('--wpp', default='/usr/local/bin/aac-wpp')
     cfg = parser.parse_args()
-    if cfg.car_iface and (cfg.car_iface == cfg.iface or not re.fullmatch(r'[\w.-]+', cfg.car_iface)):
-        parser.error('蓝牙引导车机需要独立的车侧 Wi-Fi 接口')
-    cfg.endpoint = cfg.link.removeprefix('listen/')
-    if not cfg.link.startswith('listen/'):
-        parser.error('需要 listen/<AP IPv4>:<port>')
     if not re.fullmatch(r'hci[0-9]+', cfg.adapter) or not re.fullmatch(r'[\w.-]+', cfg.iface):
-        parser.error('控制器或热点接口名无效')
-    try:
-        ip, port = cfg.endpoint.split(':')
-        if ipaddress.IPv4Address(ip).is_unspecified or not 0 < int(port) <= 65535:
-            raise ValueError
-    except ValueError:
-        parser.error('需要明确的热点 IPv4 地址和非零端口')
+        parser.error('控制器或 Wi-Fi 接口名无效')
+    cfg.bssid = None
+    if cfg.shared:
+        if cfg.car_iface or cfg.link or not 0 < cfg.aa_port <= 65535:
+            parser.error('共享模式只配置 --iface 和可选 --aa-port')
+        cfg.car_iface = cfg.iface
+        cfg.endpoint = None
+    else:
+        if cfg.car_iface and (cfg.car_iface == cfg.iface or not re.fullmatch(r'[\w.-]+', cfg.car_iface)):
+            parser.error('双网卡模式需要独立车侧接口')
+        cfg.endpoint = cfg.link.removeprefix('listen/')
+        try:
+            ip, port = cfg.endpoint.split(':')
+            if (not cfg.link.startswith('listen/') or ipaddress.IPv4Address(ip).is_unspecified
+                    or not 0 < int(port) <= 65535 or not cfg.ssid or not cfg.key_file):
+                raise ValueError
+        except ValueError:
+            parser.error('热点模式需要明确的监听地址、SSID 和口令文件')
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     wait_for_adapter(bus, cfg.adapter)
@@ -281,16 +298,22 @@ def main():
     manager.RegisterProfile(PATH, AA, {'Name': 'AA Wireless', 'Role': 'server',
                                      'Channel': dbus.UInt16(0), 'RequireAuthentication': True,
                                      'RequireAuthorization': True})
-    car = Accessory(profile, manager) if cfg.car_iface else None
+    shared = SharedWifi(profile) if cfg.shared else None
+    car = Accessory(profile, manager, shared) if cfg.car_iface else None
+    profile.car = car
     if car:
         GLib.timeout_add_seconds(1, car.tick)
     bus.watch_name_owner(BLUEZ, lambda owner: None if owner == profile.bluez else loop.quit())
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
     GLib.timeout_add_seconds(1, profile.tick)
+    if shared:
+        GLib.timeout_add_seconds(1, shared.tick)
     print('AA Wireless 已注册')
     try:
         loop.run()
     finally:
+        if shared:
+            shared.close()
         for service in (profile, car):
             if service is not None and service.child is not None:
                 service.child.terminate()
