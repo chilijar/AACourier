@@ -226,6 +226,26 @@ class Wireless(dbus.service.Object):
         return True
 
 
+def wait_for_adapter(bus, adapter):
+    """控制器挂接后，BlueZ 的服务名和 Adapter1 可能尚未发布。"""
+    props = dbus.Interface(bus.get_object(BLUEZ, '/org/bluez/' + adapter, introspect=False,
+                                         follow_name_owner_changes=True), PROPS)
+    for attempt in range(9):
+        try:
+            props.Get(ADAPTER, 'Address', timeout=1)
+            return
+        except dbus.DBusException as exc:
+            if attempt == 8 or exc.get_dbus_name() not in (
+                'org.freedesktop.DBus.Error.NameHasNoOwner',
+                'org.freedesktop.DBus.Error.ServiceUnknown',
+                'org.freedesktop.DBus.Error.UnknownObject',
+                'org.freedesktop.DBus.Error.UnknownMethod',
+                'org.freedesktop.DBus.Error.NoReply',
+            ):
+                raise
+            time.sleep(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=Path('/var/lib/aacourier'))
@@ -254,6 +274,7 @@ def main():
         parser.error('需要明确的热点 IPv4 地址和非零端口')
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
+    wait_for_adapter(bus, cfg.adapter)
     loop = GLib.MainLoop()
     profile = Wireless(bus, cfg, loop)
     manager = dbus.Interface(bus.get_object(BLUEZ, '/org/bluez'), 'org.bluez.ProfileManager1')

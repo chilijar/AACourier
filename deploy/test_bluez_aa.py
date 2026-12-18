@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from bluez_aa import DEVICE, HFP_AG, Phones, Rejected, Wireless, tcp_state
+from bluez_aa import DEVICE, HFP_AG, Phones, Rejected, Wireless, tcp_state, wait_for_adapter
 from pair_phone import Pairing
 from roles import Roles, PHONE, CAR, CAR_EIR, IAP_SERVER
 from tempfile import TemporaryDirectory
@@ -19,6 +19,18 @@ OK = dict(Paired=True, Trusted=True, Icon='phone')
 
 
 class PhonesTest(unittest.TestCase):
+    @patch('bluez_aa.time.sleep')
+    @patch('bluez_aa.dbus.Interface')
+    def test_wait_for_adapter_during_bluez_startup(self, interface, sleep):
+        from dbus import DBusException
+        get = interface.return_value.Get
+        get.side_effect = [DBusException(name='org.freedesktop.DBus.Error.NameHasNoOwner'),
+                           DBusException(name='org.freedesktop.DBus.Error.UnknownMethod'),
+                           'controller']
+        wait_for_adapter(Mock(), 'hci0')
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     def test_reconnect_rotates_only_authorized_phones(self):
         phones = Phones(ADAPTER, Roles('controller'))
         devices = {A: OK, B: dict(OK, Icon='', Class=0x5a020c), OTHER: OK,
