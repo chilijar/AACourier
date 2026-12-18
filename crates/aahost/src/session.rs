@@ -1388,7 +1388,7 @@ impl AaHostSession {
             }
             // AV 通道 setup 请求（ch2 视频 H264 / ch4 媒体音频 / ch5 导航语音 PCM /
             // 仪表显示屏视频——同一套应答）
-            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::SETUP_REQUEST) => {
+            (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::SETUP_REQUEST) => {
                 // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`，
                 // Config proto 权威语义（aasdk media/shared/message/Config.proto）：
                 //   field1 status=2（STATUS_READY）、field2 max_unacked=2、
@@ -1424,16 +1424,16 @@ impl AaHostSession {
                 self.send_sensor_batch()?;
             }
             // AV 流开始（手机→HU）：Start{session_id, configuration_index}
-            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::START_INDICATION) => {
+            (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::START_INDICATION) => {
                 // proto: field1 session_id(varint)、field2 configuration_index(varint)
                 let sid = proto_varint(body, 1).unwrap_or(0);
                 self.av_sessions.insert(channel, sid as i32);
             }
-            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::STOP_INDICATION) => {
+            (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::STOP_INDICATION) => {
                 self.av_sessions.remove(&channel);
             }
             // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）
-            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::CODEC_CONFIG) => {
+            (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::CODEC_CONFIG) => {
                 if channel == 2 || channel == CLUSTER_VIDEO_CHANNEL {
                     // Phase 2：视频事件出口（编码配置 → AirPlay 屏幕流转发方）
                     if let (Some(ev), Some(sink)) = (
@@ -1453,7 +1453,7 @@ impl AaHostSession {
                 }
             }
             // AV 数据消息：完成重组后才确认一次，不逐片确认。
-            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::DATA) => {
+            (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::DATA) => {
                 // AADUMP：视频流落盘（Annex-B 原样，跳过 DATA 头 8B 时戳）
                 if channel == 2 && body.len() > 8 {
                     if let Some(path) = std::env::var("AADUMP").ok() {

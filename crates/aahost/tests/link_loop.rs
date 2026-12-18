@@ -128,6 +128,7 @@ fn adb_bringup_forwards_then_full_handshake_and_streams() {
     assert_eq!(obs.channels_opened.len(), 9);
     assert_eq!(obs.configs, 1);
     assert_eq!(obs.sensor_responses, 1);
+    assert_eq!(obs.key_binding_responses, vec![(3, vec![0x08, 0x00])]);
     // 存活探测由车机发起：主动 ping 被手机应答
     assert!(report.ping_responses >= 2, "保活应答 {} 次", report.ping_responses);
     assert_eq!(report.pings, 0, "手机不主动 ping 车机");

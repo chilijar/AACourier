@@ -332,6 +332,8 @@ pub struct PhoneObs {
     pub configs: usize,
     /// 收到的 ch3 InputReport 数（宿主 → 手机 的反向输入）。
     pub input_reports: usize,
+    /// 主屏按键绑定应答：(通道, 消息体)。
+    pub key_binding_responses: Vec<(u8, Vec<u8>)>,
     /// 正常走完收尾的会话数。
     pub sessions_closed: usize,
     /// 收到的画面焦点通告：(通道, 消息体)，按到达顺序。
@@ -583,11 +585,12 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                 inner.obs.lock().unwrap().channels_opened.push(channel);
                 opened += 1;
                 if opened == expected_opened {
-                    // 视频 / 媒体 / 导航三个 sink 的 Setup + 一个传感器请求
-                    let requests: [(u8, u16, &[u8]); 4] = [
+                    // 视频 / 媒体 / 导航三个 sink 的 Setup，另发按键绑定和传感器请求
+                    let requests: [(u8, u16, &[u8]); 5] = [
                         (2, AV_SETUP_REQUEST, &[0x08, 0x05]), // MEDIA_CODEC_VIDEO_H264_BP
                         (4, AV_SETUP_REQUEST, &[0x08, 0x02]), // MEDIA_CODEC_AUDIO_PCM
                         (5, AV_SETUP_REQUEST, &[0x08, 0x02]),
+                        (3, 0x8002, &[0x0a, 0x01, 0x55]), // KeyBindingRequest: packed MEDIA_PLAY_PAUSE
                         (1, SENSOR_REQUEST, &[0x08, 0x0d, 0x10, 0x00]), // DRIVING_STATUS
                     ];
                     for (ch, mt, body) in requests {
@@ -634,6 +637,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
             }
             (1, SENSOR_RESPONSE) => inner.obs.lock().unwrap().sensor_responses += 1,
             (0, PING_RESPONSE) => inner.obs.lock().unwrap().pings_answered += 1,
+            (3, 0x8003) => inner.obs.lock().unwrap().key_binding_responses.push((channel, body)),
             (3, INPUT_REPORT) => inner.obs.lock().unwrap().input_reports += 1,
             _ => {}
         }
