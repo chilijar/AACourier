@@ -18,6 +18,18 @@ AACourier 是运行在 Linux 开发板上的 **Android Auto → CarPlay 转接�
 
 **待验收：**共享 Wi-Fi 服务的完整冷启动、真实车机、双无线并发、长时高负载、整卡镜像和只读根部署。
 
+## 台架硬件
+
+| 设备 | 实验用途 |
+|---|---|
+| **Radxa Zero 3W（RK3566、1 GB RAM、无 eMMC）** | 从 microSD 启动，运行 Radxa 官方 Debian Bookworm b1；板载 AIC8800D80 提供蓝牙与 Wi-Fi。 |
+| **Samsung Galaxy S22 / S25** | Android Auto 真机，分别验证无线建链、长时投影和双机换机。 |
+| **Motorola Moto X40（XT2301-5）** | 运行 DiPlay，作为无线 CarPlay 车机模拟器，接收主屏画面并回传触摸。 |
+| **家庭双频 Wi-Fi 路由器** | 共享网络台架使用其 5 GHz Wi-Fi，Zero 3W 由车侧 iAP2 凭据引导入网。 |
+| **RTL8153 USB 千兆以太网适配器** | 接 Zero 3W 的 USB-C 2（Host），提供独立有线 SSH；USB-C 1 给板子供电。 |
+
+第二块 USB Wi-Fi 网卡及 USB Hub 属于双无线方案的备选硬件，尚未纳入上述实测台架。
+
 ## 快速开始
 
 **Zero 3W**：
