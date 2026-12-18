@@ -1,0 +1,23 @@
+[Unit]
+Description=AACourier wireless Android Auto bootstrap
+Wants=bluetooth.service aacourier.service
+After=bluetooth.service aacourier.service
+
+[Service]
+Type=exec
+User=aacourier
+Group=aacourier
+EnvironmentFile=/etc/aacourier/aacourier.conf
+StateDirectory=aacourier
+StateDirectoryMode=0700
+LoadCredential=ap-key:/etc/aacourier/ap-key
+ExecStart=/usr/bin/python3 -Bu /usr/local/libexec/aacourier/bluez_aa.py --link ${AA_LINK} --iface ${AA_AP_IFACE} --ssid ${AA_AP_SSID} --key-file %d/ap-key --car-iface ${CAR_BT_IFACE}
+Restart=always
+RestartSec=3s
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

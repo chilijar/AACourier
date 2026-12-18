@@ -96,6 +96,7 @@ async fn pair_verify_session() {
     );
 
     let report = car.report();
+    assert!(report.verified, "必须真实完成 /pair-verify");
     assert!(report.info_served, "加密会话 /info 应已处理: {report:?}");
 
     drop(session);

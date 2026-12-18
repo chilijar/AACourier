@@ -123,7 +123,7 @@ fn adb_bringup_forwards_then_full_handshake_and_streams() {
     assert!(guidance >= 6 && media >= 4, "音频事件 导航播报 {guidance} / 媒体 {media}");
     assert!(!letters.is_empty(), "导航 fixture 应产出 RGI 信件");
 
-    // 手机侧观测：九通道开、数据被累计确认、ping 被应答
+    // 手机侧观测：九通道开、数据被确认、ping 被应答
     let obs = phone.obs();
     assert_eq!(obs.channels_opened.len(), 9);
     assert_eq!(obs.configs, 1);
@@ -131,7 +131,10 @@ fn adb_bringup_forwards_then_full_handshake_and_streams() {
     // 存活探测由车机发起：主动 ping 被手机应答
     assert!(report.ping_responses >= 2, "保活应答 {} 次", report.ping_responses);
     assert_eq!(report.pings, 0, "手机不主动 ping 车机");
-    assert!(!obs.acks.is_empty(), "视频/音频 DATA 应收到 ACK");
+    // S25 AA 18.1：每条 DATA 应只返还一个音频额度；旧实现在第 2 帧就多确认，
+    // 到 4096 时手机开始拆链。按独立 fixture 的通道顺序检查确认数及 START 会话号。
+    let audio_acks: Vec<_> = obs.acks.iter().copied().filter(|(ch, _, _)| matches!(ch, 4 | 5)).collect();
+    assert_eq!(audio_acks, [vec![(4, 2, 1); 6], vec![(5, 3, 1); 4]].concat());
     assert!(obs.pings_answered >= 3, "ping 应答 {} 次", obs.pings_answered);
     let sdr = aahost::proto::ServiceDiscoveryResponse::decode(obs.sdr_response.as_deref().unwrap())
         .expect("SDR 可解码");
@@ -363,7 +366,7 @@ fn wireless_bootstrap_allows_tcp_handshake_before_wifi_status() {
 }
 
 /// 大消息分片：手机把一条 100KB 的消息拆成 13 片（FIRST / MIDDLE×11 / LAST，
-/// 每片独立 TLS 记录）→ 宿主重组为一条完整消息，并回累计 ACK。
+/// 每片独立 TLS 记录）→ 宿主重组为一条完整消息，并只确认一次。
 #[test]
 fn large_message_fragments_are_reassembled() {
     let phone = Arc::new(MockPhone::spawn());
@@ -390,11 +393,47 @@ fn large_message_fragments_are_reassembled() {
     let data = whole.expect("应重组出一条完整的 100KB 消息（DATA 体 = 8B 时戳 + 载荷）");
     assert!(data.iter().all(|&b| b == 0xab), "重组内容应逐字节一致");
     let obs = phone.obs();
-    assert!(
-        obs.acks.iter().any(|(ch, ack)| *ch == 2 && *ack >= 25),
-        "分片消息也应被累计确认：{:?}",
-        obs.acks
-    );
+    // 24 条 fixture DATA + 1 条分成 13 片的 DATA；CODEC_CONFIG 不占额度。
+    let acks: Vec<_> = obs.acks.into_iter().filter(|a| a.0 == 2).collect();
+    assert_eq!(acks, vec![(2, 1, 1); 25]);
+}
+
+/// S25 实测：先由媒体流、再由仪表流独立触发第 4097 帧掉线。交错推送两路，
+/// 检查重启后的多字节 session_id、停止后的迟到包，以及跨过边界后的流控。
+#[test]
+fn audio_and_cluster_return_one_credit_past_4096_frames() {
+    let phone = Arc::new(MockPhone::spawn());
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let _taps = tap(&mut session);
+    session.set_cluster_spec(Some(aahost::session::ClusterResolution::DEFAULT));
+    let sender = Arc::clone(&phone);
+    let feeder = std::thread::spawn(move || {
+        assert!(sender.wait_for(IO, |o| o.channels_opened.len() == 11 && o.configs == 1));
+        sender.send(5, false, 0x8002, vec![]);
+        sender.send(5, false, 0, vec![0; 12]); // 停止后不应再回旧 sid 的 ACK
+        sender.send(5, false, 0x8001, vec![0x08, 0xac, 0x02, 0x10, 0]); // sid 300
+        sender.send(10, false, 0x8001, vec![0x08, 7, 0x10, 0]);
+        for pts in 0..4100u64 {
+            let mut pcm = pts.to_be_bytes().to_vec();
+            pcm.extend_from_slice(&[0; 4]);
+            sender.send(5, false, 0, pcm);
+            let mut video = pts.to_be_bytes().to_vec();
+            video.extend_from_slice(&[0, 0, 0, 1, 0x41, 1]);
+            sender.send(10, false, 0, video);
+        }
+        let complete = sender.wait_for(IO, |o| o.acks.iter().filter(|a| a.0 == 10).count() >= 4100);
+        sender.close();
+        complete
+    });
+    let report = session.run(IO + RUN);
+    assert!(feeder.join().unwrap(), "未收到全部确认：{:?}", report.end);
+    let obs = phone.obs();
+    let acks: Vec<_> = obs.acks.into_iter().filter(|a| matches!(a.0, 5 | 10)).collect();
+    assert_eq!(acks.len(), 4 + 4100 * 2); // fixture 里有 4 条 ch5
+    for (i, pair) in acks[4..].chunks_exact(2).enumerate() {
+        assert_eq!(pair, [(5, 300, 1), (10, 7, 1)], "第 {} 对 DATA", i + 1);
+    }
 }
 
 /// 车机中途接入时请手机补发关键帧：控制入口收到 `VideoKeyframe` 后，宿主在主屏

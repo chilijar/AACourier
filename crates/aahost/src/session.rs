@@ -546,11 +546,8 @@ impl Write for TunnelIo {
 pub struct AaHostSession {
     ssl: SslStream<TunnelIo>,
     report: SessionReport,
-    /// AV 通道流控状态：channel → (session_id, 累计 ACK 计数)。
-    /// 手机在 START 声明 session_id，此后每个 DATA 消息要求累计 ACK
-    /// （open-android-auto AVMediaAck / aa-proxy display.rs 同款语义），
-    /// 缺 ACK → "Waiting for ack timeout, video frame dropped" → 会话拆。
-    av_sessions: std::collections::HashMap<ChannelId, (i32, u32)>,
+    /// 各 AV 通道当前的 START 会话号。ACK 返回本次消费的帧数，不是累计序号。
+    av_sessions: std::collections::HashMap<ChannelId, i32>,
     /// ch6 → RGI 信件管道（快照合流 + 映射，nav_pipeline 模块——会话与
     /// 回放/测试共用同一实现）。
     nav_pipeline: crate::nav_pipeline::NavPipeline,
@@ -1430,7 +1427,10 @@ impl AaHostSession {
             (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::START_INDICATION) => {
                 // proto: field1 session_id(varint)、field2 configuration_index(varint)
                 let sid = proto_varint(body, 1).unwrap_or(0);
-                self.av_sessions.insert(channel, (sid as i32, 0));
+                self.av_sessions.insert(channel, sid as i32);
+            }
+            (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::STOP_INDICATION) => {
+                self.av_sessions.remove(&channel);
             }
             // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）
             (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::CODEC_CONFIG) => {
@@ -1452,7 +1452,7 @@ impl AaHostSession {
                     }
                 }
             }
-            // AV 数据消息：累计 ACK（流控必需——缺 ACK 手机 2s 丢帧并拆会话）
+            // AV 数据消息：完成重组后才确认一次，不逐片确认。
             (2..=5 | CLUSTER_VIDEO_CHANNEL, av_msg::DATA) => {
                 // AADUMP：视频流落盘（Annex-B 原样，跳过 DATA 头 8B 时戳）
                 if channel == 2 && body.len() > 8 {
@@ -1463,14 +1463,12 @@ impl AaHostSession {
                         }
                     }
                 }
-                if let Some((sid, ack)) = self.av_sessions.get_mut(&channel) {
-                    *ack += 1;
-                    // Ack proto: field1 session_id、field2 ack（累计计数）
-                    let mut b = vec![0x08];
-                    push_varint(&mut b, *sid as u64);
-                    b.push(0x10);
-                    push_varint(&mut b, *ack as u64);
-                    self.send_encrypted(channel, av_msg::ACK, &b)?;
+                if let Some(&sid) = self.av_sessions.get(&channel) {
+                    // S25 AA 18.1：累计值达到 4096 后拆链，音频和视频均可独立触发。
+                    let mut ack = Vec::with_capacity(4);
+                    push_varint_field(&mut ack, 1, sid as u64);
+                    push_varint_field(&mut ack, 2, 1);
+                    self.send_encrypted(channel, av_msg::ACK, &ack)?;
                 }
                 // Phase 2：视频事件出口（帧 → AirPlay 屏幕流转发方；主屏与仪表显示屏）
                 if let (Some(ev), Some(sink)) = (
@@ -1479,7 +1477,7 @@ impl AaHostSession {
                 ) {
                     let _ = sink.send(ev);
                 }
-                // Phase 2：音频事件出口（ch4 媒体/ch5 导航 PCM → AirPlay 音频流）
+                // Phase 2：音频事件出口（ch4 导航/ch5 媒体 PCM → AirPlay 音频流）
                 if let (Some(ev), Some(sink)) = (
                     crate::audio_pipeline::on_av_message(channel, msg_type, body),
                     self.audio_sink.as_ref(),

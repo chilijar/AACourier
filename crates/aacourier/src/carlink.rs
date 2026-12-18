@@ -31,6 +31,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cluster::ClusterPlan;
+use crate::identity::{publish, PinnedCar};
+use airplay::discover::CarEndpoint;
+use catplay_carplay::common::AirPlayFeature;
 use crate::forward::ForwardHub;
 use aahost::session::ClusterResolution;
 use airplay::client::{self, Session, SessionSummary};
@@ -53,7 +56,7 @@ const PHONE_REBUILD_WAIT: Duration = Duration::from_secs(5);
 pub enum CarTarget {
     /// 固定地址（AirPlay RTSP 端口，CarPlay 车机通常是 7000）。
     Address(SocketAddr),
-    /// mDNS 发现：每次连接前扫描 `_airplay._tcp`，取第一个可投屏端点。
+    /// mDNS 发现：每次连接前扫描 `_airplay._tcp`，优先已配对身份，首配时只接受唯一的车载端点。
     Discover { iface: String },
 }
 
@@ -520,75 +523,106 @@ fn on_tunnel_progress(status: &Arc<Mutex<CarStatus>>, report: &airplay::tunnel::
     }
 }
 
-/// 一次连接尝试：定位车机 → 打开配对记录 → 建会话 → 记下新配对的车机身份。
-async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String), String> {
-    let peer = resolve(&cfg.target, cfg.discover_timeout).await?;
-    let storage = open_storage(cfg.pairing_file.as_deref())?;
-    let note_path = cfg.pairing_file.as_deref().map(cars_note_path);
-    let mut note = note_path.as_deref().map(|path| PairingNote::load(path)).unwrap_or_default();
-    let paired: HashSet<Uuid> = storage.paired_ids().into_iter().collect();
-    // 已配对的车机：带它的 HomeKit 身份走 /pair-verify 快路径。地址与身份的
-    // 对应关系由本模块记备忘；只配对过一台车时不必记。
-    let known = note
-        .lookup(&peer.key)
-        .filter(|id| paired.contains(id))
-        .or_else(|| (paired.len() == 1).then(|| paired.iter().next().copied()).flatten());
-    let result = match known {
-        Some(id) => client::connect_known(peer.addr, storage.clone(), id, cfg.connect_timeout).await,
-        None => client::connect(peer.addr, storage.clone(), cfg.connect_timeout).await,
-    };
-    let session = result.map_err(|error| error.to_string())?;
-    // 首次配对成功（/pair-setup 在本地落库）：把这个新身份记到该车机名下。
-    if let (Some(path), Some(new)) = (
-        note_path.as_deref(),
-        storage.paired_ids().into_iter().find(|id| !paired.contains(id)),
-    ) {
-        note.record(path, &peer.key, new);
-        eprintln!("[aacourier] 车机首次配对完成：{} ↔ {}", peer.endpoint, new);
-    }
-    let summary = client::summarize(&session);
-    Ok((session, summary, peer.endpoint))
-}
-
-/// 定位到的车机。
-struct Peer {
-    /// 配对备忘里的键：固定地址用地址串，发现的车机用实例名（地址会变）。
-    key: String,
-    /// 日志里的端点描述。
-    endpoint: String,
-    addr: SocketAddr,
-}
-
-/// 按定位方式找出车机地址。
-async fn resolve(target: &CarTarget, discover_timeout: Duration) -> Result<Peer, String> {
-    match target {
-        CarTarget::Address(addr) => Ok(Peer {
-            key: addr.to_string(),
-            endpoint: addr.to_string(),
-            addr: *addr,
-        }),
-        CarTarget::Discover { iface } => {
-            let cars = airplay::discover::scan_airplay(iface, discover_timeout)
-                .await
-                .map_err(|error| error.to_string())?;
-            let pick = cars
-                .iter()
-                .find(|car| car.features.contains(catplay_carplay::common::AirPlayFeature::SCREEN))
-                .ok_or_else(|| format!("发现的 {} 个 AirPlay 端点都不能投屏", cars.len()))?;
-            eprintln!("[aacourier] 发现 {} 个 AirPlay 端点，选用 {}", cars.len(), pick.instance);
-            Ok(Peer {
-                key: pick.instance.clone(),
-                endpoint: format!("{} @ {}", pick.instance, pick.addr),
-                addr: pick.addr,
-            })
+/// 按已保存的身份选车。Bonjour 名字和 pi 都是提示，不能替代 /pair-verify。
+fn pick_car<'a>(
+    cars: &'a [CarEndpoint],
+    paired: &HashSet<Uuid>,
+    note: &PairingNote,
+) -> Result<(&'a CarEndpoint, Option<Uuid>), String> {
+    let mut known = Vec::new();
+    let mut fresh = Vec::new();
+    for car in cars {
+        if !car.features.contains(AirPlayFeature::SCREEN) {
+            continue;
+        }
+        // pi 有值时不能因同名就把它当作另一台已绑定车机。
+        let id = car.pairing_id.or_else(|| note.lookup(&car.instance));
+        if let Some(id) = id.filter(|id| paired.contains(id)) {
+            let rank = note.entries.iter().rposition(|(_, old)| *old == id);
+            known.push((rank, car.pairing_id.is_some(), car, id));
+        } else if car.advertises_carplay() {
+            fresh.push(car);
         }
     }
+    if let Some((_, _, car, id)) = known.into_iter().max_by_key(|(rank, pi, _, _)| (*rank, *pi)) {
+        return Ok((car, Some(id)));
+    }
+    if !paired.is_empty() {
+        return Err("未发现已配对车机，等待其上线；添加新车请显式指定地址".into());
+    }
+    match fresh.as_slice() {
+        [car] => Ok((car, None)),
+        [] => Err("未发现声明 CarPlay 能力的车机".into()),
+        _ => Err("发现多台未配对车机，请显式指定地址首配".into()),
+    }
+}
+
+/// 一次连接尝试。已知车机验证失败不降级到自动重新配对。
+async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String), String> {
+    let storage = open_storage(cfg.pairing_file.as_deref())?;
+    let note_path = cfg.pairing_file.as_deref().map(cars_note_path);
+    let mut note = note_path.as_deref().map(PairingNote::load).unwrap_or_default();
+    let paired: HashSet<Uuid> = storage.paired_ids().into_iter().collect();
+    let (addr, key, known) = match &cfg.target {
+        CarTarget::Address(addr) => {
+            let key = addr.to_string();
+            let known = note.lookup(&key).filter(|id| paired.contains(id)).or_else(|| {
+                // 兼容只有一条配对、尚未建立备忘的旧部署。
+                (note.entries.is_empty() && paired.len() == 1).then(|| *paired.iter().next().unwrap())
+            });
+            (*addr, key, known)
+        }
+        CarTarget::Discover { iface } => {
+            let cars = airplay::discover::scan_airplay(iface, cfg.discover_timeout)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (car, known) = pick_car(&cars, &paired, &note)?;
+            (car.addr, car.instance.clone(), known)
+        }
+    };
+    let session = match known {
+        Some(id) => {
+            let pinned = PinnedCar::new(storage.clone(), id);
+            let session = client::connect_known(addr, pinned.clone(), id, cfg.connect_timeout)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !pinned.key_consulted() {
+                return Err("已配对车机未执行身份验证，拒绝明文会话".into());
+            }
+            session
+        }
+        None => client::connect(addr, storage.clone(), cfg.connect_timeout).await.map_err(|e| e.to_string())?,
+    };
+    let id = known.or_else(|| storage.paired_ids().into_iter().find(|id| !paired.contains(id)));
+    if matches!(cfg.target, CarTarget::Discover { .. }) && id.is_none() {
+        return Err("自动发现的车机未完成配对；明文实验室车机请指定地址".into());
+    }
+    let summary = client::summarize(&session);
+    if let (Some(path), Some(id)) = (note_path.as_deref(), id) {
+        note.record(path, &key, id);
+        let info = session.info_cached();
+        let displays: Vec<_> = info.displays.iter().map(|d| serde_json::json!({
+            "uuid": d.uuid, "width": d.width_pixels, "height": d.height_pixels,
+        })).collect();
+        let profile = serde_json::json!({
+            "role": "carplay_headunit", "homekit_id": id.to_string(), "endpoint": addr.to_string(),
+            "key": key, "manufacturer": summary.car_manufacturer, "model": summary.car_model,
+            "displays": displays, "features": summary.enabled_features,
+        });
+        let file = path.with_extension(format!("car-{id}.json"));
+        if let Err(e) = publish(&file, profile.to_string().as_bytes(), true) {
+            eprintln!("[aacourier] 保存车机档案失败：{e}");
+        }
+    }
+    let endpoint = if key == addr.to_string() { key } else { format!("{key} @ {addr}") };
+    Ok((session, summary, endpoint))
 }
 
 /// 打开配对记录：文件（不存在则新建身份）或内存。
 fn open_storage(path: Option<&Path>) -> Result<HomekitStorageRef, String> {
     match path {
-        Some(path) => HomekitStorageFile::file(&path.to_string_lossy())
+        Some(path) if fs::metadata(path).is_ok_and(|m| m.len() == 0) => Err("车机配对文件为空，保留现场等待恢复".into()),
+        Some(path) => HomekitStorageFile::file_try(&path.to_string_lossy())
             .map_err(|error| format!("配对记录 {} 打不开：{error}", path.display())),
         None => Ok(HomekitStorageFile::memory()),
     }
@@ -633,6 +667,9 @@ impl PairingNote {
 
     /// 记录并写回文件（写失败只影响下次是否走快路径，不视为错误）。
     fn record(&mut self, path: &Path, key: &str, id: Uuid) {
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return;
+        }
         self.entries.retain(|(k, _)| k != key);
         self.entries.push((key.to_string(), id));
         let text: String = self
@@ -640,7 +677,7 @@ impl PairingNote {
             .iter()
             .map(|(k, id)| format!("{k}\t{id}\n"))
             .collect();
-        if let Err(error) = fs::write(path, text) {
+        if let Err(error) = publish(path, text.as_bytes(), true) {
             eprintln!("[aacourier] 配对备忘 {} 写入失败：{error}", path.display());
         }
     }
@@ -720,6 +757,30 @@ mod tests {
             forward: None,
             cluster: None,
         }
+    }
+
+    #[test]
+    fn discovery_pins_identity_not_name_and_ignores_non_car_screens() {
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut note = PairingNote::default();
+        note.entries.push(("car".into(), id));
+        let tv = CarEndpoint {
+            instance: "TV".into(), model: "screen".into(), pairing_id: None,
+            addr: "127.0.0.1:7000".parse().unwrap(), features: AirPlayFeature::SCREEN,
+        };
+        let stranger = CarEndpoint {
+            instance: "car".into(), pairing_id: Some(other),
+            features: AirPlayFeature::SCREEN | AirPlayFeature::CAR, ..tv.clone()
+        };
+        let renamed = CarEndpoint { instance: "new name".into(), pairing_id: Some(id), ..stranger.clone() };
+        let paired = HashSet::from([id]);
+        assert!(pick_car(&[tv.clone(), stranger.clone()], &paired, &note).is_err());
+        let cars = [tv, stranger, renamed];
+        assert_eq!(pick_car(&cars, &paired, &note).unwrap(), (&cars[2], Some(id)));
+        assert!(pick_car(&cars, &HashSet::new(), &PairingNote::default()).is_err());
+        assert_eq!(pick_car(&cars[..2], &HashSet::new(), &PairingNote::default()).unwrap(), (&cars[1], None));
+        assert!(pick_car(&cars[..1], &HashSet::new(), &note).is_err());
     }
 
     /// 退避：从起点倍增到上限后不再增长；第 0 次（连上过）不等待。

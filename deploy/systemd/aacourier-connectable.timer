@@ -1,0 +1,10 @@
+[Unit]
+Description=Recheck Bluetooth Page Scan after controller or BlueZ changes
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

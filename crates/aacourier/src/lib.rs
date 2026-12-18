@@ -33,6 +33,7 @@ pub mod cluster;
 pub mod config;
 pub mod forward;
 pub mod daemon;
+mod identity;
 pub mod input;
 pub mod sinks;
 

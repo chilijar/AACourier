@@ -1,0 +1,14 @@
+[Unit]
+Description=Open a one-device AACourier phone pairing window
+Requires=bluetooth.service
+After=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -Bu /usr/local/libexec/aacourier/pair_phone.py --confirm-on-phone
+RuntimeMaxSec=135s
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict

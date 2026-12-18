@@ -182,6 +182,8 @@ ack/focus=SPECIFIC）；`ControlServiceChannel.cpp`（ch0 全 SPECIFIC）。
   ——status: 1=WAIT/2=READY；DHU 实测 `08 02 10 02 18 00` =
   READY + max_unacked=2 + 选配置索引 [0]（SDR 声明的第 0 号）
 - 0x8001 START（手机→HU）：`Start{session_id, configuration_index}`
+- 0x8002 STOP（手机→HU）：清除该 AV 通道的 `session_id`
+- 0x8004 ACK（HU→手机）：`Ack{session_id, ack}`，`ack` 为本次确认的帧数，见 §8.22
 - 0x8007 VIDEO_FOCUS_REQUEST（手机→HU）：`VideoFocusRequestNotification{disp_channel_id(deprecated), mode, reason}`——实测 `1001 1800` = mode 1(PROJECTED)+reason 0
 - 0x8008 VIDEO_FOCUS_NOTIFICATION（HU→手机）：`VideoFocusNotification{focus, unsolicited}`——应答 `08 01 10 00` = focus 1(PROJECTED 授予) + false
 
@@ -866,3 +868,36 @@ CPU 或内存开销。真手机编码输出、板上双无线并发、散热与�
 持续 50 Mbit/s 可作为首轮台架目标；约 63 + 1.54 Mbit/s 的压力档可用每侧 90 Mbit/s
 作余量目标。这些是含余量的验收建议，不是协议规格或实测值。再用真实手机与车机
 跑双屏，检查丢帧、重传、温度和 USB 复位。
+
+### 8.22 真机每隔几分钟断开：AV 确认数（2026-12-18）
+
+Zero 3W + S25（AA 18.1.664444，无线投影）。`0x8004` 的字段 1 回显本通道最近一次
+START 的 `session_id`，字段 2 表示**本次**确认的帧数。每处理一条重组完整的 DATA，
+立即回 `ack=1`；同一条消息的 TLS 分片不分别确认，CODEC_CONFIG 不占额度。STOP 后
+清除该通道的会话号，等下一次 START。例：会话号 300 时连续两条 DATA 的 ACK 明文
+（含消息 ID）都是 `80 04 08 ac 02 10 01`。
+
+旧实现从 1 开始逐帧递增。按守护进程 PID 分组、相邻会话结束计数作差，20 场里有
+15 场停在媒体事件 4097 或 4098。手机两次记录 `Received 4096 acks, but sent only
+1 frames.`，43–64 ms 后 `Teardown initiated`。让 WPP 的 RFCOMM 一直保持到投影结束，
+仍是手机先发 TCP FIN，板端报告 `PeerClosed`。三组对照：
+
+| 确认策略 | 同一 AA 会话观测 |
+|---|---|
+| 音视频均累计，保留 RFCOMM | 178.4 s，媒体 4097 个事件后断开 |
+| 仅音频改为 1 | 超额确认告警消失，媒体 6334 个事件，273.7 s 时仪表第 4097 帧断开 |
+| 全部 AV 每条 DATA 回 1 | 833 s 时媒体 19,504 个事件、仪表 12,522 帧，同一 TCP 仍在线，手机无超额确认告警和拆链 |
+
+第三组先独立接收，563 s 时媒体和仪表均已越过 8192；约 594 s 时同板实验室车机
+中途接入，手机补发关键帧。在车机接收端解出主屏画面，经输入接口选路、启动、结束
+导航。车机收到主屏 570 帧、仪表 2829 帧，Annex-B 结构错误均为 0；音频 18,041,056
+个样本，导航识别、认证、订阅、信件序列和停订通过。车机退出后 AA 仍在原连接上，
+最后由测试者重启板子。AA 接收计数和车机接收计数对应的时间窗口不同。
+
+媒体为 48 kHz 双声道，每事件 4096 个 16-bit 样本（左右声道合计），4096 个事件约
+175 s；仪表约 15 fps，4096 帧约 273 s。哪路先到边界取决于播放状态和画面变化。
+另有一次手机流量停止、RFCOMM 挂断后保活 5 s 无应答的 `Stalled`，须单独排查。
+
+回归见 `crates/aahost/tests/link_loop.rs`：独立假手机校验 ch4/ch5 实抓回放、ch2 的
+13 片大消息只回一个 ACK；另在 STOP、迟到 DATA、重新 START 后交错发送 ch5 和 ch10
+各 4100 条 DATA，逐项核对通道、会话号和确认数。

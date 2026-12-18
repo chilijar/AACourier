@@ -93,6 +93,10 @@ crates/
 - **AV 通道消息**（0x8000 族）：SetupRequest(0x8000)、StartIndication(0x8001)、
   StopIndication(0x8002)、Config(0x8003)、ACK(0x8004)。Config 应答 DHU 实测
   形态 `80 03 08 02 10 02 18 00`。
+- **AV ACK 字段 2 是本次确认的帧数**（2026-12-18，Zero 3W + S25 AA 18.1）：
+  主屏、仪表、导航音频、媒体均每条完整 DATA 回 `Ack{session_id, ack: 1}`，不按
+  TLS 分片确认，STOP 清除该通道会话号。累计值会导致手机在媒体或仪表约第 4097 帧
+  主动拆链，见 `docs/wireless-protocol.md` §8.22。
 - **ch2 视频 DATA 体**（剥 2B msg_id 后）= `[8B 呈现时戳 µs BE][Annex-B 一帧]`
   （aa-proxy overlay.rs 全消息坐标 [2..10]/[10..] 减 2；时戳=模拟器 uptime
   实证）——剥 4B 会让杂讯杀 catplay 屏幕流，剥 10B 会让 keyframe 判定恒
@@ -239,7 +243,7 @@ crates/
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
 scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-cargo test --workspace            # 全仓测试（当前 273 项；零模拟器依赖）
+cargo test --workspace            # 全仓测试（当前 282 项；零模拟器依赖）
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -283,12 +287,12 @@ Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git �
 
 1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
    （`ALLOW_PAIR_SETUP_DOWNGRADE`）vs 等上游修锁语义，决策待做。
-2. **盒子的真实建链承载未实现**：守护进程的 `tcp` / `listen` 形态已可用并
-   有 mock 回归，但 pi 板上让手机连进来（蓝牙 + WiFi 引导，或 USB 配件
-   模式）还没写——模拟器没有可达主机的蓝牙 / USB，只能先做可验证部分。
-3. **aarch64 只验证到用户态模拟运行**：守护进程可以交叉编译成 aarch64
-   （`scripts/cross-aarch64.sh`），全仓测试编译成 aarch64 后经 qemu 用户态模拟
-   全部通过；还没有在真实的 aarch64 板子上运行过。
+2. **板上无线 AA 只验证过一部真手机**：Zero 3W 官方 Bookworm + S25 AA 18.1 已通过
+   蓝牙引导、5 GHz AP 和真实 AA 投影。软件重启后约 25.3s 自动恢复会话（见
+   `docs/zero-3w.md`）；`Device1.Connected` 可能仅为 LE，已知手机优先请求其 HFP AG。
+   断电冷启动、换机和无图形服务时的 HFP 可用性待测。
+3. **板上性能验证范围**：aarch64 守护进程和同板实验室车机已接收 S25 双屏、音频和导航；
+   高码率压测只在开发机与 QEMU 上做过，双无线并发和持续高码率下的散热待测。
 4. **首连授权的自动点击只在 mock 上验证过正向路径**（用真机抓到的界面树
    做向量）：今天用到的两个车机身份都已手动授权，真机上无法重现授权页。
 5. **注入到 amapilot 自绘界面的点击未生效**：车机桌面（AA 绘制）上的点击

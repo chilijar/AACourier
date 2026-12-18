@@ -40,12 +40,12 @@ use catplay_carplay::{
     audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     msg::{AudioFormat, AudioType, ControllerFeature, Display, HidDevice, InfoMessageResponse, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
-    rtsp_session::RtspReceiver,
+    rtsp_session::{RtspReceiver, RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
 };
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_client::CsmSessionBox;
 use catplay_tokio::TcpHelper;
-use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken};
 use macaddr::MacAddr6;
 
 use crate::tunnel::{CarCsmSession, CarTunnelMode, CarTunnelReport};
@@ -59,6 +59,8 @@ pub struct CarReport {
     pub initial_setup: usize,
     /// 初始 SETUP 被本 labcar 拒绝的次数（EnforcePairing 模式）。
     pub setup_rejected: usize,
+    /// RTSP 已通过 /pair-verify 切换至加密传输。
+    pub verified: bool,
     /// 手机在初始 SETUP 里提供的控制器特征（negotiate_features 的 offered）。
     pub offered_features: Vec<String>,
     /// 已收到手机 `/info` 查询并组装应答（on_info 回调）。
@@ -176,7 +178,7 @@ pub enum LabCarError {
 /// 须在 tokio 运行时上下文内创建（内部 spawn accept 任务）；持有它即持有监听任务，
 /// drop 即清理。[`AsyncShutdown`] 提供显式收尾。
 pub struct LabCar {
-    helper: TcpHelper<RtspReceiver<AirPlayReceiver>>,
+    helper: TcpHelper<RtspReceiver<LabReceiver>>,
     report: Arc<Mutex<CarReport>>,
     homekit: HomekitStorageRef,
     addr: SocketAddr,
@@ -265,7 +267,7 @@ impl LabCar {
             Box::new(sink),
             AirPlayReceiverProfile::CarPlay,
         );
-        let session = RtspReceiver::new(receiver);
+        let session = RtspReceiver::new(LabReceiver { receiver, mode, report: report.clone() });
         // 绑址可配（LABCAR_BIND=0.0.0.0——模拟器/真机跨网段直连形态：
         // 事件通道是车机监听的独立端口，adb reverse 只映主端口会拒连）。
         // 支持 "IP" 或 "IP:PORT"（默认随机；7000 = AirPlay 标准——盒子/真机
@@ -347,6 +349,54 @@ impl LabInputInjector {
 impl AsyncShutdown for LabCar {
     async fn shutdown(&mut self) {
         self.helper.shutdown().await;
+    }
+}
+
+// 在 catplay 获取初始 SETUP 锁之前拒绝明文，否则升级后第二个 SETUP 会撞锁。
+// 预置密钥本身不是本次会话执行过 pair-verify 的证据。
+struct LabReceiver {
+    receiver: AirPlayReceiver,
+    mode: LabMode,
+    report: Arc<Mutex<CarReport>>,
+}
+
+impl RtspReceiverCallback for LabReceiver {}
+
+#[async_trait]
+impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for LabReceiver {
+    async fn on_event<'a>(&mut self, event: RtspReceiverEvent<'a>) -> RtspReceiverEventResult {
+        if self.mode == LabMode::PrePaired {
+            if let RtspReceiverEvent::Request { request, .. } = &event {
+                if self.receiver.pairing.shared_secret().is_none() && request.url != "/pair-verify" {
+                    self.report.lock().unwrap().setup_rejected += 1;
+                    return RtspReceiverEventResult::new(Err(RtspError::Code(HttpStatus::Forbidden)));
+                }
+            }
+        }
+        let result = self.receiver.on_event(event).await;
+        if result.encrypt_after_response.is_some() {
+            self.report.lock().unwrap().verified = true;
+        }
+        result
+    }
+}
+
+impl EventSleeper for LabReceiver {
+    async fn sleep(&mut self) -> Option<EventToken> {
+        self.receiver.sleep().await
+    }
+}
+
+impl EventReconciler for LabReceiver {
+    type Error = RtspError;
+    async fn reconcile(&mut self) -> RtspResult<()> {
+        self.receiver.reconcile().await
+    }
+}
+
+impl AsyncShutdown for LabReceiver {
+    async fn shutdown(&mut self) {
+        self.receiver.shutdown().await;
     }
 }
 

@@ -326,8 +326,8 @@ pub struct PhoneObs {
     pub channels_opened: Vec<u8>,
     /// 已应答的 ping 数。
     pub pings_answered: usize,
-    /// 收到的 ACK：(通道, 累计确认数)。
-    pub acks: Vec<(u8, u64)>,
+    /// 收到的 ACK：(通道, 会话号, ack 字段)，以手机视角检查音频流控。
+    pub acks: Vec<(u8, u64, u64)>,
     pub sensor_responses: usize,
     pub configs: usize,
     /// 收到的 ch3 InputReport 数（宿主 → 手机 的反向输入）。
@@ -628,9 +628,9 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                 }
             }
             (_, AV_ACK) => {
-                // Ack：field1 session_id、field2 累计确认数
+                let sid = proto_varint(&body, 1).expect("ACK 缺少 session_id");
                 let ack = proto_varint(&body, 2).unwrap_or(0);
-                inner.obs.lock().unwrap().acks.push((channel, ack));
+                inner.obs.lock().unwrap().acks.push((channel, sid, ack));
             }
             (1, SENSOR_RESPONSE) => inner.obs.lock().unwrap().sensor_responses += 1,
             (0, PING_RESPONSE) => inner.obs.lock().unwrap().pings_answered += 1,

@@ -13,6 +13,7 @@ dependencies = [
  "catplay_util",
  "rgi",
  "ring",
+ "serde_json",
  "tokio",
  "uuid",
 ]

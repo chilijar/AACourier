@@ -1,0 +1,17 @@
+[Unit]
+Description=DHCP on the AACourier phone access point
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/aacourier/aacourier.conf
+RuntimeDirectory=aacourier-dhcp
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --pid-file= --conf-file=/dev/null --port=0 --interface=${AA_AP_IFACE} --bind-dynamic --dhcp-range=${AA_DHCP_RANGE} --dhcp-leasefile=/run/aacourier-dhcp/leases --log-facility=-
+Restart=on-failure
+RestartSec=3s
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

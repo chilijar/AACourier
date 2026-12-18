@@ -1,0 +1,46 @@
+#!/bin/sh
+# 手动恢复 Radxa Zero 3W 官方 Bookworm 的板载 UART 蓝牙。
+set -eu
+attach=rsetup-hciattach@ttyS1.service
+reset=rsetup-aic8800-reset@ttyS1.service
+scan=aacourier-connectable.timer
+wireless=aacourier-bluetooth.service
+[ "$(readlink /sys/class/bluetooth/hci0/device)" = ../../ttyS1 ]
+if systemctl is-active --quiet aacourier-pair-phone.service; then
+    echo '请先关闭手机配对窗口' >&2
+    exit 1
+fi
+restore() {
+    systemctl start "$attach" || return
+    systemctl start bluetooth.service || return
+    systemctl start "$wireless" || return
+    if [ "$scan_active" = yes ]; then
+        systemctl start "$scan" || return
+    fi
+    systemctl start aacourier-connectable.service
+}
+link=$(sed -n 's/^AA_LINK=listen\/[0-9.]*:\([0-9][0-9]*\)$/\1/p' /etc/aacourier/aacourier.conf)
+case "$link" in
+    ''|*[!0-9]*) echo '无法确认 AA 监听端口，请检查 AA_LINK' >&2; exit 1 ;;
+esac
+scan_active=no
+if systemctl is-active --quiet "$scan"; then scan_active=yes; fi
+# 先确认没有投影或已连接设备；管理网口及蓝牙配对数据库均不参与复位。
+check_idle() {
+    tcp=$(ss -Htn state established "sport = :$link") || return 1
+    connected=$(bluetoothctl devices Connected) || return 1
+    if [ -n "$tcp" ] || [ -n "$connected" ]; then
+        echo '请先退出投影并断开手机与盒子的蓝牙' >&2
+        return 1
+    fi
+}
+check_idle
+systemctl stop "$wireless"
+trap 'restore' EXIT
+systemctl stop "$scan" aacourier-connectable.service
+check_idle
+systemctl stop "$attach" bluetooth.service
+[ ! -e /sys/class/bluetooth/hci0 ]
+systemctl start "$reset"
+restore
+trap - EXIT

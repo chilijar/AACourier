@@ -1,0 +1,24 @@
+#!/bin/sh
+# 专用盒子上仅管理 hci0；配对窗口由 pair_phone.py 控制。
+set -eu
+adapter=/org/bluez/hci0
+# bluetooth.service 已启动时，Adapter1 仍可能在注册中。
+remaining=8
+until powered=$(busctl --timeout=1 get-property org.bluez "$adapter" org.bluez.Adapter1 Powered 2>/dev/null); do
+    if [ "$remaining" -eq 0 ]; then
+        echo 'BlueZ hci0 adapter not ready' >&2
+        exit 1
+    fi
+    remaining=$((remaining - 1))
+    sleep 1
+done
+if [ "$powered" = 'b false' ]; then
+    busctl set-property org.bluez "$adapter" org.bluez.Adapter1 Powered b true
+fi
+# 先看内核的 connectable 策略，再核实控制器扫描状态。hcitool cmd 可能读到
+# 无关的 LE 事件，常驻检查用 HCIGETDEVINFO 的 PSCAN 标志。
+if ! btmgmt -i 0 info | grep -Eq 'current settings:.*[[:space:]]connectable([[:space:]]|$)' ||
+   ! hciconfig hci0 | grep -qw PSCAN; then
+    btmgmt -i 0 connectable on
+    hciconfig hci0 | grep -qw PSCAN
+fi

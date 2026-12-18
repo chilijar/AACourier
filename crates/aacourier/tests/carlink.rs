@@ -5,9 +5,7 @@
 //!   于测试运行时，连上后身份端到端往返；随后 iAP2 隧道完成识别与认证，车机
 //!   订阅导航信件，而本段不投递任何信件；
 //! - `paired_car_is_reached_with_pair_verify`：配对记录落盘 + 地址备忘 → 重连
-//!   走 `/pair-verify` 快路径。车机用"强制配对"模式：明文 SETUP 会被 403 拒
-//!   并触发 `/pair-setup`，撞 catplay rx 的会话锁（见 `lab_handshake` 测试），
-//!   所以能连上就证明走的是快路径。
+//!   走 `/pair-verify` 快路径。实验室车机在会话锁之前拒绝明文，检查实际加密切换。
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -91,7 +89,10 @@ async fn paired_car_is_reached_with_pair_verify() {
     phone.flush().expect("写回配对记录");
     car_homekit.add_paired(phone.device_id(), ltpk(&phone)).expect("车机登记本机");
 
-    let mut car = LabCar::spawn_with(LabMode::EnforcePairing, car_homekit.clone(), CarIdentity::default())
+    let mut car = LabCar::spawn_full_with_alt(
+        LabMode::PrePaired, car_homekit.clone(), CarIdentity::default(),
+        airplay::tunnel::CarTunnelMode::Live, Default::default(),
+    )
         .expect("labcar");
     let addr = car.addr();
     // 地址 → 车机身份的备忘（连线模块在首次配对成功时写入；这里手工预置）
@@ -103,6 +104,15 @@ async fn paired_car_is_reached_with_pair_verify() {
         panic!("强制配对的车机应经 /pair-verify 连上并完成握手（否则 = 没走快路径）：{status:?}");
     };
     assert_eq!(summary.car_manufacturer, "AACourier", "加密会话身份应往返: {summary:?}");
+    assert!(car.report().verified);
+    let profile: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join(format!("pairing.car-{car_id}.json"))).unwrap(),
+    ).unwrap();
+    assert_eq!(profile["homekit_id"], car_id.to_string());
+    assert_eq!(profile["role"], "carplay_headunit");
+    assert_eq!(profile["model"], "labcar-1");
+    assert_eq!(profile["displays"][1]["width"], 800);
+    assert_eq!(profile["displays"][1]["height"], 480);
     assert!(car.report().info_served, "加密会话 /info 应已处理");
     assert!(car.tunnel_report().authenticated, "加密会话上的 iAP2 隧道也应完成认证");
     // 配对关系未被重做：本机侧仍只有这一台车
@@ -149,4 +159,30 @@ async fn absent_car_keeps_retrying() {
     assert!(text.starts_with("车机 未连接（"), "{text}");
 
     link.stop();
+}
+
+/// 同地址换成明文接收器或另一台要求验证的车机，不能降级、改绑或开始投递。
+#[tokio::test]
+async fn known_car_refuses_plaintext_and_wrong_key() {
+    for mode in [LabMode::Lenient, LabMode::PrePaired] {
+        let dir = support::temp_dir("wrong-car");
+        let file = dir.join("pairing");
+        let phone = HomekitStorageFile::file(&file.to_string_lossy()).unwrap();
+        let car_hk = HomekitStorageFile::memory();
+        let id = car_hk.device_id();
+        phone.add_paired(id, ltpk(&HomekitStorageFile::memory())).unwrap();
+        car_hk.add_paired(phone.device_id(), ltpk(&phone)).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let mut car = LabCar::spawn_with(mode, car_hk, Default::default()).unwrap();
+        let mut link = CarLink::spawn(CarLinkConfig { pairing_file: Some(file.clone()), ..config(car.addr()) });
+        let state = support::wait_for(&link, Duration::from_secs(10), |s| matches!(s, CarStatus::Retrying { .. })).await;
+        link.stop();
+        assert!(matches!(state, CarStatus::Retrying { .. }), "{state:?}");
+        assert_eq!(link.sessions(), 0);
+        assert!(!car.tunnel_report().authenticated);
+        assert_eq!(std::fs::read(file).unwrap(), before);
+        assert!(!dir.join("pairing.cars").exists());
+        car.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

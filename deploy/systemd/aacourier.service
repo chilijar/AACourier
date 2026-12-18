@@ -10,6 +10,9 @@ EnvironmentFile=/etc/aacourier/aacourier.conf
 ExecStart=/usr/local/bin/aacourier --link ${AA_LINK} --car ${CAR_TARGET} $CAR_OPTIONS --car-forward --car-pairing /var/lib/aacourier/pairing
 Restart=on-failure
 RestartSec=2s
+RuntimeDirectory=aacourier
+RuntimeDirectoryMode=0700
+Environment=AAC_RUNTIME_DIR=/run/aacourier
 StateDirectory=aacourier
 StateDirectoryMode=0700
 UMask=0077

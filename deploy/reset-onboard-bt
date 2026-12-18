@@ -1,0 +1,23 @@
+#!/bin/sh
+# 原厂复位工具在冷启动时可能还读不到 UART 应答。仅在挂接前重试超时。
+set -eu
+for attempt in 1 2 3 4 5; do
+    for device in /sys/class/bluetooth/hci*/device; do
+        if [ "$(readlink "$device" 2>/dev/null || true)" = ../../ttyS1 ]; then
+            echo '板载 ttyS1 已挂接，拒绝 UART 复位' >&2
+            exit 1
+        fi
+    done
+    status=0
+    /usr/bin/rsetup __aic8800_reset ttyS1 || status=$?
+    case "$status" in
+        0) exit 0 ;;
+        2) ;;
+        *) exit "$status" ;;
+    esac
+    if [ "$attempt" -lt 5 ]; then
+        echo "板载蓝牙 UART 复位超时（$attempt/5），1 秒后重试" >&2
+        sleep 1
+    fi
+done
+exit 2

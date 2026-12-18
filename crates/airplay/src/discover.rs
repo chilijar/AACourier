@@ -18,6 +18,8 @@ use catplay_carplay::common::{AirPlayBonjourEntry, AirPlayFeature};
 pub struct CarEndpoint {
     /// 实例名（mDNS instance，通常含设备名）。
     pub instance: String,
+    /// Bonjour TXT `pi`，仅用于定位，身份仍须通过 HomeKit 验证。
+    pub pairing_id: Option<uuid::Uuid>,
     /// model TXT 字段（车机型号串）。
     pub model: String,
     /// 端点地址（首个解析地址 + 声明端口）。
@@ -72,11 +74,8 @@ pub async fn scan_airplay(iface: &str, timeout: Duration) -> Result<Vec<CarEndpo
             .or_else(|| meta.ips.first().map(|ip| SocketAddr::new(*ip, meta.port)));
         if let Some(addr) = addr {
             out.push(CarEndpoint {
-                instance: fullname
-                    .split('.')
-                    .next()
-                    .unwrap_or(&fullname)
-                    .to_string(),
+                instance: fullname.trim_end_matches('.').strip_suffix("._airplay._tcp.local").unwrap_or(&fullname).to_string(),
+                pairing_id: data.pi,
                 model: data.model.clone(),
                 addr,
                 features: data.features,
@@ -94,14 +93,19 @@ pub async fn scan_airplay(iface: &str, timeout: Duration) -> Result<Vec<CarEndpo
     Ok(out)
 }
 
-/// 便捷形态：扫描并取**第一个**疑似 CarPlay 车机的端点。
-///
-/// 疑似判据：features 含 [`AirPlayFeature::SCREEN`]（可投屏）。
-/// Apple TV/HomePod 也会命中——多设备环境用 [`scan_airplay`] 自选。
+impl CarEndpoint {
+    /// 未配对端点必须同时声明屏幕和车载能力。普通 AirPlay 显示设备不参与首配。
+    pub fn advertises_carplay(&self) -> bool {
+        self.features.contains(AirPlayFeature::SCREEN)
+            && self.features.intersects(AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL)
+    }
+}
+
+/// 便捷形态：扫描并取第一个声明 CarPlay 能力的端点。
 pub async fn find_carplay_car(iface: &str, timeout: Duration) -> Result<CarEndpoint, DiscoverError> {
     let all = scan_airplay(iface, timeout).await?;
     all.into_iter()
-        .find(|e| e.features.contains(AirPlayFeature::SCREEN))
+        .find(CarEndpoint::advertises_carplay)
         .ok_or(DiscoverError::NotFound {
             iface: iface.into(),
             timeout,

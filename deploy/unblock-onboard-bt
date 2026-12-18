@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# rfkill 编号随加载顺序变化，只允许板载平台设备 bt_default。
+set -- /sys/devices/platform/wireless-bluetooth/rfkill/rfkill[0-9]*
+[ "$#" = 1 ] && [ -r "$1/name" ] && [ "$(cat "$1/name")" = bt_default ] &&
+    [ "$(cat "$1/type")" = bluetooth ] || exit 1
+if [ "$(cat "$1/soft")" = 1 ]; then
+    rfkill unblock "${1##*rfkill}"
+fi
+[ "$(cat "$1/soft")" = 0 ]

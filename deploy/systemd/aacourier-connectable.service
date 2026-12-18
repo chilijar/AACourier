@@ -1,0 +1,14 @@
+[Unit]
+Description=Allow paired Bluetooth devices to reconnect to AACourier
+Wants=bluetooth.service
+After=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/aacourier/connectable
+TimeoutStartSec=25s
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict

@@ -41,7 +41,7 @@ fi
 # 定义，与 BoringSSL 在不带指针认证和分支保护时的定义一致。vendor 保持原样。
 export CFLAGS_aarch64_unknown_linux_gnu="${CFLAGS_aarch64_unknown_linux_gnu:-} -DAARCH64_SIGN_LINK_REGISTER= -DAARCH64_VALIDATE_LINK_REGISTER="
 
-cargo build --release --target "$TARGET" -p aacourier
+cargo build --release --target "$TARGET" -p aacourier -p aahost -p iap2 --bin aacourier --bin aac-wpp --bin aac-iap2
 
 BIN="target/$TARGET/release/aacourier"
 echo "已构建 $BIN（$(stat -c %s "$BIN") 字节）"

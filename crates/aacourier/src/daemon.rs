@@ -175,6 +175,13 @@ pub fn run(cfg: Config) -> RunSummary {
         }
         stats.attach(&cfg, &mut session, &hub);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
+        // 无线引导进程只用本次新产生的完成事件；监听、SYN 或 WPP 成功都不代表 AA 握手通过。
+        if let (Some(addr), Some(dir)) = (sup.listen_addr(), std::env::var_os("AAC_RUNTIME_DIR")) {
+            let event = format!("{addr} {}", uuid::Uuid::new_v4());
+            if let Err(e) = crate::identity::publish(&std::path::Path::new(&dir).join("aa-ready"), event.as_bytes(), false) {
+                eprintln!("[aacourier] AA 建链通知失败：{e}");
+            }
+        }
         let nth = sup.stats.sessions;
         eprintln!(
             "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
