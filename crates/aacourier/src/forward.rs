@@ -60,7 +60,7 @@ pub struct ForwardHub {
     /// 时用；守护进程的输入注入（`keyframe` 指令）也走这里。
     pub control: Arc<Mutex<Option<StdSender<SessionControl>>>>,
     /// 主屏画面最近一次的编码配置（没有车机会话时也留着）。
-    video_config: Mutex<Option<Vec<u8>>>,
+    video_config: Mutex<Option<VideoEvent>>,
     /// 仪表显示屏画面最近一次的编码配置（同上）。
     cluster_config: Mutex<Option<Vec<u8>>>,
 }
@@ -95,8 +95,10 @@ impl ForwardHub {
     /// 要先拿到它才收得了后面的帧。
     pub fn open(&self) -> CarFeed {
         let (video_tx, video) = channel(FORWARD_CAPACITY);
-        if let Some(sps_pps) = lock(&self.video_config).clone() {
-            let _ = video_tx.try_send(VideoEvent::Config(sps_pps));
+        {
+            let stored = lock(&self.video_config);
+            if let Some(config) = stored.as_ref() { let _ = video_tx.try_send(config.clone()); }
+            *lock(&self.video) = Some(video_tx);
         }
         let (cluster_tx, cluster) = channel(FORWARD_CAPACITY);
         if let Some(sps_pps) = lock(&self.cluster_config).clone() {
@@ -104,7 +106,6 @@ impl ForwardHub {
         }
         let (audio_tx, audio) = channel(FORWARD_CAPACITY);
         let (letters_tx, letters) = channel(FORWARD_CAPACITY);
-        *lock(&self.video) = Some(video_tx);
         *lock(&self.cluster) = Some(cluster_tx);
         *lock(&self.audio) = Some(audio_tx);
         *lock(&self.letters) = Some(letters_tx);
@@ -130,8 +131,10 @@ impl ForwardHub {
     ///
     /// 编码配置同时留一份在桥里，留给之后建立的车机会话（没有车机会话时也留）。
     pub fn send_video(&self, event: VideoEvent) -> bool {
-        if let VideoEvent::Config(sps_pps) = &event {
-            *lock(&self.video_config) = Some(sps_pps.clone());
+        if matches!(event, VideoEvent::Config(_) | VideoEvent::MainConfig { .. }) {
+            let mut stored = lock(&self.video_config);
+            *stored = Some(event.clone());
+            return send(&self.video, event);
         }
         send(&self.video, event)
     }

@@ -101,3 +101,38 @@ pub(crate) fn publish(path: &Path, data: &[u8], durable: bool) -> io::Result<()>
     }
     result
 }
+
+/// 只存在于本次进程、当前会话的就绪通知。Python 同时校验子进程存活与 PID。
+#[derive(Default)]
+pub(crate) struct Online(Option<std::path::PathBuf>);
+
+impl Online {
+    pub fn set(&mut self, name: &str, ready: bool) {
+        if !ready {
+            if let Some(path) = self.0.take() { let _ = fs::remove_file(path); }
+        } else if self.0.is_none() {
+            let Some(dir) = std::env::var_os("AAC_RUNTIME_DIR") else { return; };
+            let path = Path::new(&dir).join(name);
+            match publish(&path, std::process::id().to_string().as_bytes(), false) {
+                Ok(()) => self.0 = Some(path),
+                Err(e) => eprintln!("[aacourier] {name} 就绪通知失败：{e}"),
+            }
+        }
+    }
+}
+
+impl Drop for Online {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() { let _ = fs::remove_file(path); }
+    }
+}
+
+/// WPP 关联只用于显示偏好。一条新引导只绑定一次，过期或不存在时交给 SDR 标识。
+pub(crate) fn phone_hint() -> Option<Uuid> {
+    let path = Path::new(&std::env::var_os("AAC_RUNTIME_DIR")?).join("phone-hint");
+    let meta = fs::metadata(&path).ok()?;
+    let value = fs::read_to_string(&path).ok()?;
+    fs::remove_file(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()? > std::time::Duration::from_secs(50) {return None;}
+    Uuid::parse_str(value.trim()).ok()
+}

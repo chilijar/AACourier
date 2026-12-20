@@ -38,6 +38,7 @@ pub mod input;
 pub mod labcar;
 pub mod tunnel;
 pub mod video;
+mod sps_crop;
 
 pub use client::{Session, SessionError, SessionSummary, connect, connect_known, summarize};
 pub use labcar::{CarIdentity, CarReport, LabCar, LabCarError, LabMode};

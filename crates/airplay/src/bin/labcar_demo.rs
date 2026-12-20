@@ -40,6 +40,17 @@ async fn main() {
             .unwrap_or_else(|e| panic!("labcar: homekit 存储 {p} 打不开: {e}")),
         Err(_) => catplay_hap::HomekitStorageFile::memory(),
     };
+    // 独立模拟车机主屏和 HEVC 应答，便于在台架上区分手机端和接收端的问题。
+    let identity = airplay::labcar::CarIdentity {
+        main_size: std::env::var("LABCAR_MAIN").ok().map(|size| {
+            size.split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or_else(|| panic!("LABCAR_MAIN 应为 <宽>x<高>，收到 {size:?}"))
+        }),
+        hevc: std::env::var("LABCAR_HEVC").as_deref() == Ok("1"),
+        ..Default::default()
+    };
     // LABCAR_ALT：声明一块第二路屏幕（仪表显示屏）——验证仪表画面转发用。
     // 值为 "1" 时用默认的 800x480，也可以写成 "<宽>x<高>" 指定尺寸
     let alt_display = match std::env::var("LABCAR_ALT").ok().as_deref() {
@@ -57,14 +68,14 @@ async fn main() {
         Some(alt) => LabCar::spawn_full_with_alt(
             mode,
             homekit.clone(),
-            Default::default(),
+            identity,
             if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::Live },
             alt.clone(),
         ),
         None => LabCar::spawn_full(
             mode,
             homekit.clone(),
-            Default::default(),
+            identity,
             if seq { airplay::tunnel::CarTunnelMode::Sequence } else { airplay::tunnel::CarTunnelMode::SingleLetter },
         ),
     }
@@ -131,7 +142,6 @@ async fn main() {
 /// 带 homekit 的 pk/pi（客户端快路径配对用）。失败仅告警。
 fn announce(addr: std::net::SocketAddr, homekit: &catplay_hap::HomekitStorageRef, spec: &str) {
     use catplay_bonjour::{Bonjour, BonjourType};
-    use catplay_hap::HomekitIdentity;
 
     let (iface, ip_opt) = match spec.split_once(',') {
         Some((i, p)) => (i.trim().to_string(), p.trim().to_string()),

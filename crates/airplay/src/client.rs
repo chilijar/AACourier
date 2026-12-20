@@ -85,13 +85,25 @@ async fn connect_inner(
     remote_homekit_id: Option<Uuid>,
     timeout: Duration,
 ) -> Result<Session, SessionError> {
+    let mut controller_features = Vec::new();
+    if std::env::var("AAC_MAIN_ONLY").as_deref() != Ok("1") {
+        controller_features.push(ControllerFeature::AltScreen);
+    }
+    let avc_only = match std::env::var("AAC_VIDEO_MODE").as_deref() {
+        Ok("auto" | "retry" | "1440p") => false,
+        Ok(_) => true,
+        Err(_) => std::env::var("AAC_MAIN_NATIVE").as_deref() == Ok("0"),
+    };
+    if !avc_only {
+        controller_features.push(ControllerFeature::Hevc);
+    }
     let bootstrap = AirPlayTransmitterBootstrap {
         homekit,
         peer_ip,
         // 请求 altScreen（仪表显示屏）：车机支持并在应答里启用它之后，会话上才能
         // 建立第二路屏幕流（stream 111）。车机不支持时这项不会被启用，会话不受
-        // 影响。其余现代特征暂不请求。
-        controller_features: vec![ControllerFeature::AltScreen],
+        // 影响。默认同时申请 HEVC，只有车机确认后才向手机声明。
+        controller_features,
         remote_homekit_id,
     };
     match tokio::time::timeout(timeout, AirPlayTransmitterProxy::connect(bootstrap)).await {

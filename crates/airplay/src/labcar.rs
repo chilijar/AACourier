@@ -67,6 +67,8 @@ pub struct CarReport {
     pub info_served: bool,
     /// RECORD 已到达（会话正式开始）。
     pub recorded: bool,
+    /// 车机收到主屏归属于手机的 modesChanged 次数。
+    pub controller_screen_updates: usize,
     /// 手机请求建立屏幕流的次数（W3 记录探测；Phase 2 起真实收流）。
     pub screen_opened: usize,
     /// 屏幕流统计（Phase 2：LabScreenSink 写入，测试断言用）。
@@ -92,6 +94,8 @@ pub struct ScreenStats {
     pub config_size: Option<usize>,
     /// 配置声明的宽高（最近一次）。
     pub config_wh: Option<(u32, u32)>,
+    /// 实际从屏幕配置解出的 hvcC 标志。
+    pub hevc: bool,
     /// 收到的帧数。
     pub frames: usize,
     /// 其中关键帧数。
@@ -125,11 +129,15 @@ pub struct AudioStats {
 pub struct CarIdentity {
     pub manufacturer: String,
     pub model: String,
+    /// 指定实验室车机主屏的像素尺寸，默认沿用 catplay 的声明。
+    pub main_size: Option<(u32, u32)>,
+    /// 在初始 SETUP 中接受手机提出的 HEVC 能力。
+    pub hevc: bool,
 }
 
 impl Default for CarIdentity {
     fn default() -> Self {
-        Self { manufacturer: "AACourier".into(), model: "labcar-1".into() }
+        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, hevc: false }
     }
 }
 
@@ -323,6 +331,13 @@ pub struct LabInputInjector {
 }
 
 impl LabInputInjector {
+    /// 模拟车机用户选择投影界面（requestUI）。
+    pub fn request_ui(&self) {
+        if let Some(handle) = self.handle.lock().unwrap().as_ref() {
+            handle.request_ui("");
+        }
+    }
+
     /// 模拟触摸（down+up 两报文，5B 绝对坐标形态，800x480 坐标系）。
     /// 会话未建立（init 未到）时静默丢弃。
     pub fn send_touch(&self, x: u16, y: u16) {
@@ -449,18 +464,26 @@ impl AirPlayReceiverSink for LabSink {
         self.report.lock().unwrap().offered_features =
             offered.iter().map(|f| format!("{f:?}")).collect();
         // 只有声明了仪表屏的车机才启用 altScreen——启用了就必须实现 open_alt_screen
+        let mut enabled = Vec::new();
         if self.alt.is_some() && offered.contains(&ControllerFeature::AltScreen) {
-            return vec![ControllerFeature::AltScreen];
+            enabled.push(ControllerFeature::AltScreen);
         }
-        // 其余情况：不勾选任何现代特征（W3 最小会话）
-        vec![]
+        if self.identity.hevc && offered.contains(&ControllerFeature::Hevc) {
+            enabled.push(ControllerFeature::Hevc);
+        }
+        enabled
     }
 
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
         info.manufacturer = self.identity.manufacturer.clone();
         info.model = self.identity.model.clone();
         // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
-        info.displays.push(Display::default());
+        let mut main = Display::default();
+        if let Some((w, h)) = self.identity.main_size {
+            main.width_pixels = w;
+            main.height_pixels = h;
+        }
+        info.displays.push(main);
         // 第二路屏幕（仪表显示屏）：uuid 不同于主屏，手机据此把它选作 stream 111 的目标
         if let Some(alt) = &self.alt {
             info.displays.push(Display {
@@ -478,6 +501,12 @@ impl AirPlayReceiverSink for LabSink {
         // Phase 2：声明 HID 输入设备（触摸/dpad 报文的格式通告——真车同位）
         info.hid_devices.push(lab_input_device());
         self.report.lock().unwrap().info_served = true;
+    }
+
+    async fn on_modes(&mut self, modes: &catplay_carplay::modes::AirPlayModeState) {
+        if modes.screen.entity() == catplay_carplay::modes::EntityEnum::Controller {
+            self.report.lock().unwrap().controller_screen_updates += 1;
+        }
     }
 
     async fn on_record(&mut self) -> RtspResult<()> {
@@ -573,6 +602,7 @@ impl catplay_carplay::screen::rx::ScreenReceiverSink for LabScreenSink {
         s.configs += 1;
         s.config_size = Some(config.avcc.sps_pps.len());
         s.config_wh = Some((config.width, config.height));
+        s.hevc = config.hevc;
         if !aahost::video_pipeline::starts_with_start_code(&config.avcc.sps_pps) {
             s.annexb_errors += 1;
         }

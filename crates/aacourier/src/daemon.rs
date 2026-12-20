@@ -73,6 +73,9 @@ pub fn run(cfg: Config) -> RunSummary {
     let hub = Arc::new(ForwardHub::default());
     // 仪表屏的声明跟着车机走（--cluster-display 手动指定时，没有车机信息也声明）
     let plan = Arc::new(ClusterPlan::new(cfg.cluster_display));
+    if let Some(dir) = cfg.car_pairing.as_deref().and_then(|path| path.parent()) {
+        plan.set_directory(dir.to_owned());
+    }
     eprintln!(
         "[aacourier] 仪表屏声明：{}",
         if cfg.cluster_display { "手动指定（没有车机信息时也声明）" } else { "跟随车机——车机有仪表屏才向手机声明" }
@@ -123,6 +126,14 @@ pub fn run(cfg: Config) -> RunSummary {
     let expired = || cfg.run_for.is_some_and(|d| start.elapsed() >= d);
     let mut summary = RunSummary::default();
     // 建链方式里可能带着本端监听地址——先执行 bring-up 把它打印出来
+    // 共享模式下，过早开放监听会触发无线 AA 在 /info 到达前按默认单屏启动。
+    // 等待有界；车机迟到时仍沿用原来的重配路径。
+    if cfg.car_forward && cfg.car.is_some() && std::env::var_os("AAC_CAR_LOCAL_IP").is_some() {
+        let timeout = cfg.run_for.unwrap_or(FOREVER).min(Duration::from_secs(15));
+        if !plan.wait_for_displays(timeout) {
+            eprintln!("[aacourier] 等待车机显示配置超时，先开放手机监听");
+        }
+    }
     let mut sup = LinkSupervisor::new(cfg.link.clone());
     if let Err(e) = sup.prepare() {
         eprintln!("[aacourier] 初始 bring-up 未成：{e}（稍后随建链重试）");
@@ -153,7 +164,7 @@ pub fn run(cfg: Config) -> RunSummary {
         session.set_developer_identity(cfg.developer_identity.unwrap_or(false));
         // 仪表屏声明：按车机报告的来。建链期间车机的信息变了的话，这个会话不用
         let declared = plan.wanted();
-        session.set_main_resolution(declared.main);
+        session.set_main_display(declared.main);
         session.set_cluster_spec(declared.cluster);
         if !plan.phone_session_started(declared) {
             eprintln!("[aacourier] 手机建链期间车机的显示配置变了：这个会话不用，立即重建");
@@ -174,7 +185,24 @@ pub fn run(cfg: Config) -> RunSummary {
             session.set_control_rx(rx);
             *control_tx.lock().unwrap() = Some(tx);
         }
-        stats.attach(&cfg, &mut session, &hub);
+        let online = Arc::new(Mutex::new(crate::identity::Online::default()));
+        let picture = online.clone();
+        session.on_first_picture(move || picture.lock().unwrap().set("aa-online", true));
+        if cfg.car_forward {
+            let hint = sup.listen_addr().and_then(|_| crate::identity::phone_hint());
+            let select = plan.clone();
+            session.set_display_selector(move |instance| {
+                let id = instance.map(crate::video_policy::phone_id).or(hint);
+                let (main, generation) = select.choose(id);
+                let (width, height) = main.codec.size();
+                let (vw, vh) = main.visible();
+                eprintln!("[aacourier] 向手机声明主屏（编码 {width}x{height}，有效 {vw}x{vh}，{}，{}）",
+                    if main.uses_hevc() { "HEVC" } else { "H.264" },
+                    if instance.is_some() { "AA 偏好" } else if hint.is_some() { "WPP 偏好" } else { "临时偏好" });
+                (main, generation)
+            });
+        }
+        let video_threads = stats.attach(&cfg, &mut session, &hub);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
         // 无线引导进程只用本次新产生的完成事件；监听、SYN 或 WPP 成功都不代表 AA 握手通过。
         if let (Some(addr), Some(dir)) = (sup.listen_addr(), std::env::var_os("AAC_RUNTIME_DIR")) {
@@ -188,8 +216,9 @@ pub fn run(cfg: Config) -> RunSummary {
             "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
             9 + if declared.cluster.is_some() { 2 } else { 0 }
         );
-        let (width, height) = declared.main.size();
-        eprintln!("[aacourier] 向手机声明主屏（{width}x{height}）");
+        if !cfg.car_forward {
+            eprintln!("[aacourier] 向手机声明主屏 {:?}", declared.main);
+        }
         if let Some(resolution) = declared.cluster {
             let (width, height) = resolution.size();
             eprintln!("[aacourier] 向手机声明了仪表显示屏（{width}x{height}）");
@@ -201,8 +230,11 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         let report = session.run(budget);
         drop(session);
+        drop(online);
+        // 旧视频出口不得跨过清空边界，把旧手机的 SPS 留给新会话。
+        for thread in video_threads { let _ = thread.join(); }
         hub.clear_video_configs();
-        plan.phone_session_ended();
+        plan.finish(&report);
         if report.end == SessionEnd::Reconfigure {
             eprintln!("[aacourier] 手机会话为按车机重新声明显示配置而结束，随即重建");
         }
@@ -254,7 +286,7 @@ fn heartbeat(
         };
         let mut line = format!("AA {link}｜{}", stats.snapshot());
         if let Some(car) = car {
-            line.push_str("｜");
+            line.push('｜');
             line.push_str(&car.snapshot());
         }
         eprintln!("[aacourier] 心跳：{line}");

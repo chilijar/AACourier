@@ -322,6 +322,8 @@ pub struct PhoneObs {
     pub authed: usize,
     /// 收到的 SDR 应答原始字节。
     pub sdr_response: Option<Vec<u8>>,
+    /// 每次 SDR 选择的主屏档位与视频格式，按建链顺序。
+    pub main_configs: Vec<(i32, i32)>,
     /// 收到 ChannelOpenResponse 的通道（按到达顺序）。
     pub channels_opened: Vec<u8>,
     /// 已应答的 ping 数。
@@ -354,6 +356,7 @@ struct Inner {
     obs: Mutex<PhoneObs>,
     /// 楔死模式：接受连接但不应答（裸 TCP 探测占用单连接槽之后的形态）。
     wedged: AtomicBool,
+    reject_hevc: AtomicBool,
     /// 暂停：不再发 ping 与媒体流，但保持连接（停滞看门狗的触发源）。
     paused: AtomicBool,
     stop: AtomicBool,
@@ -379,6 +382,7 @@ impl MockPhone {
         let inner = Arc::new(Inner {
             obs: Mutex::new(PhoneObs::default()),
             wedged: AtomicBool::new(false),
+            reject_hevc: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             cmd_tx: Mutex::new(None),
@@ -413,6 +417,10 @@ impl MockPhone {
 
     pub fn set_wedged(&self, wedged: bool) {
         self.inner.wedged.store(wedged, Ordering::Relaxed);
+    }
+
+    pub fn reject_hevc(&self) {
+        self.inner.reject_hevc.store(true, Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -511,6 +519,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
     // 服务发现里列出的通道数，以及其中是否有仪表显示屏（服务 10）
     let mut expected_opened = 9usize;
     let mut cluster_opened = false;
+    let mut unsupported = false;
     let mut focus_native = false;
     'session: loop {
         if inner.stop.load(Ordering::Relaxed) {
@@ -570,7 +579,15 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                 // 真机如此：宿主声明了仪表显示屏时，服务 10、11 也会被打开
                 let ids: Vec<u8> =
                     aahost::proto::ServiceDiscoveryResponse::decode(body.as_slice())
-                        .map(|sdr| sdr.channels.iter().filter_map(|c| u8::try_from(c.id).ok()).collect())
+                        .map(|sdr| {
+                            if let Some(config) = sdr.channels.iter().find(|c| c.id == 2)
+                                .and_then(|c| c.media_sink_service.as_ref()).and_then(|m| m.video_configs.first()) {
+                                let codec = config.video_codec_type.unwrap_or_default();
+                                unsupported = codec == 7 && inner.reject_hevc.load(Ordering::Relaxed);
+                                inner.obs.lock().unwrap().main_configs.push((config.codec_resolution.unwrap_or_default(), codec));
+                            }
+                            sdr.channels.iter().filter_map(|c| u8::try_from(c.id).ok()).collect()
+                        })
                         .unwrap_or_else(|_| (1..=9).collect());
                 inner.obs.lock().unwrap().sdr_response = Some(body);
                 expected_opened = ids.len();
@@ -623,6 +640,8 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
             }
             (2, AV_CONFIG) => {
                 inner.obs.lock().unwrap().configs += 1;
+                // 真机错误 2/13 的时序：已开通道、收到 Config，但没有 Start 就结束。
+                if unsupported { break; }
                 if !started {
                     started = true;
                     if !start_and_stream(&mut phone) {

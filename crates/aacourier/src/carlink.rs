@@ -30,15 +30,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::cluster::{ClusterPlan, Displays};
+use crate::cluster::ClusterPlan;
+use crate::video_policy::Screen;
 use crate::identity::{publish, PinnedCar};
-use airplay::discover::CarEndpoint;
+use airplay::discover::{CarEndpoint, ControlService};
 use catplay_carplay::common::AirPlayFeature;
 use crate::forward::ForwardHub;
-use aahost::session::ClusterResolution;
+use aahost::session::{ClusterResolution, MainDisplay};
 use airplay::client::{self, Session, SessionSummary};
 use catplay_carplay::carplay_tx::AirPlayTransmitter;
-use catplay_carplay::msg::ControllerFeature;
+use catplay_carplay::msg::{ControllerFeature, Display, StreamType};
 use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
 use uuid::Uuid;
 
@@ -219,7 +220,7 @@ fn run(
             };
             let Some(result) = outcome else { break };
             let reason = match result {
-                Ok((session, summary, endpoint)) => {
+                Ok((session, summary, endpoint, _control, car_id)) => {
                     attempt = 0;
                     sessions.fetch_add(1, Ordering::Relaxed);
                     set(
@@ -237,7 +238,7 @@ fn run(
                         "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
                         summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
                     );
-                    hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref()).await
+                    hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref(), car_id).await
                 }
                 Err(error) => {
                     eprintln!("[aacourier] 车机连接未成：{}", clip(&error));
@@ -288,6 +289,7 @@ async fn hold(
     status: &Arc<Mutex<CarStatus>>,
     forward: Option<&Arc<ForwardHub>>,
     cluster: Option<&Arc<ClusterPlan>>,
+    car_id: Option<Uuid>,
 ) -> HoldEnd {
     let Some(hub) = forward else {
         return hold_idle(session, stop, status).await;
@@ -295,17 +297,24 @@ async fn hold(
     // 先让手机会话按这台车机的仪表屏来声明，再开始转发——需要重建的话，这时车机
     // 屏幕上还没有我们的画面
     let alt = car_cluster(session);
-    let main = session.info_cached().displays.first()
-        .map(|display| main_resolution(display.width_pixels, display.height_pixels))
-        .unwrap_or(ClusterResolution::DEFAULT);
-    let main = if cluster.is_some() { main } else { ClusterResolution::DEFAULT };
+    let mut main = ClusterResolution::DEFAULT.into();
     if let Some(plan) = cluster {
-        align_phone_session(plan, hub, stop, Displays { main, cluster: alt.as_ref().map(|(_, r)| *r) }).await;
+        let (width, height) = session.info_cached().displays.first()
+            .map(|d| (d.width_pixels,d.height_pixels)).unwrap_or((800,480));
+        let hevc = session.enabled_features().contains(&ControllerFeature::Hevc);
+        let screen = Screen { id: car_id, width, height, hevc };
+        if plan.screen(screen, alt.as_ref().map(|(_, r)| *r)) {
+            align_phone_session(plan, hub, stop).await;
+        }
+        main = plan.wanted().main;
+        eprintln!("[aacourier] 车机主屏 {width}x{height}，HEVC={hevc}，初选 {main:?}");
         if !plan.is_matched() {
             return if stopped(stop) { HoldEnd::Stopped } else { HoldEnd::Closed("手机显示配置尚未就绪".into()) };
         }
     }
-    hold_forward(session, stop, status, hub, main, alt).await
+    let end = hold_forward(session, stop, cluster, hub, main, alt).await;
+    if let Some(plan) = cluster { plan.set_online(false); }
+    end
 }
 
 /// 把车机的仪表屏记进 [`ClusterPlan`]；手机的当前会话与之不符时请它重建，并等它
@@ -314,11 +323,7 @@ async fn align_phone_session(
     plan: &ClusterPlan,
     hub: &ForwardHub,
     stop: &AtomicBool,
-    car: Displays,
 ) {
-    if !plan.set_car(car) {
-        return;
-    }
     eprintln!("[aacourier] 车机显示配置与手机会话的声明不一致：请手机会话重建后再转发");
     if !hub.request_reconfigure() {
         eprintln!("[aacourier] 没有手机会话可请求，直接转发");
@@ -332,7 +337,7 @@ async fn align_phone_session(
         }
         tokio::time::sleep(STOP_POLL).await;
     }
-    eprintln!("[aacourier] 手机会话已按车机显示配置重建（{}ms）", start.elapsed().as_millis());
+    eprintln!("[aacourier] 旧显示配置已退出，可以启动转发（{}ms）", start.elapsed().as_millis());
 }
 
 /// 在线保持（只握手）：直到会话关闭或收到停止请求。
@@ -351,81 +356,89 @@ async fn hold_idle(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarS
     }
 }
 
-/// 转发泵一次会话内最多重新起几次。泵正常收尾（车机停订导航信件等）时
-/// 会话还在，重新握手即可继续；但不停收尾说明对端有问题，不如重连。
-const MAX_PUMP_RESTARTS: u32 = 5;
-/// 转发泵两次运行之间的间隔。
-const PUMP_RESTART_WAIT: Duration = Duration::from_secs(1);
-
 /// 在线保持（转发）：在会话上跑转发泵，直到会话关闭或收到停止请求。
 async fn hold_forward(
     session: &Session,
     stop: &AtomicBool,
-    _status: &Arc<Mutex<CarStatus>>,
+    plan: Option<&Arc<ClusterPlan>>,
     hub: &Arc<ForwardHub>,
-    main: ClusterResolution,
+    main: MainDisplay,
     // 车机的仪表显示屏（uuid + 分辨率）：有就把仪表画面转发过去，没有则丢弃
     alt: Option<(String, ClusterResolution)>,
 ) -> HoldEnd {
-    let mut restarts: u32 = 0;
     let alt_display = alt.as_ref().map(|(uuid, _)| uuid.clone());
     if let Some((uuid, resolution)) = &alt {
         let (width, height) = resolution.size();
         eprintln!("[aacourier] 车机有仪表显示屏（uuid {uuid}，{width}x{height}）：仪表画面转发到它");
     }
-    loop {
-        // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
-        let feed = hub.open();
-        // 车机在导航进行中才接入时，之后到达的导航信件只有距离更新：请手机会话先把
-        // 当前路线完整地重发一遍（车机订阅之前的信件会在通道里等它）
-        hub.request_navigation_resend();
-        let bridge = feed.input_rx;
-        let hub_for_input = Arc::clone(hub);
-        std::thread::spawn(move || {
-            for event in bridge {
-                if !hub_for_input.send_input(event) {
-                    // AA 会话已结束：余下的输入无处可去
-                    break;
-                }
-            }
-        });
-        // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
-        // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
-        // 那一路补发，其余都在主屏
-        let ask = |cluster: bool| {
-            let sent =
-                if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
-            eprintln!(
-                "[aacourier] 转发泵在等{}关键帧：{}",
-                if cluster { "仪表屏" } else { "主屏" },
-                if sent { "已请手机补发" } else { "没有手机会话可请求" }
-            );
-            sent
-        };
-        // 主屏的转发泵用：车机指明了仪表屏的 uuid 时请手机在仪表那一路补发
-        let request_keyframe =
-            |display: Option<&str>| ask(is_cluster_request(alt_display.as_deref(), display));
-        // 仪表画面的转发泵用：一律请手机在仪表那一路补发
-        let request_cluster_keyframe = |_: Option<&str>| ask(true);
-        let pump = airplay::tunnel::run_full(
-            session,
-            feed.letters,
-            Some((feed.video, airplay::video::VideoRelayConfig {
-                width: main.size().0, height: main.size().1, ..Default::default()
-            })),
-            Some(feed.input_tx),
-            Some(feed.audio),
-            TUNNEL_FOREVER,
-            Some(&request_keyframe),
+    // 每次运行一组新通道；车机回传的输入经桥送进 AA 会话的输入入口
+    let feed = hub.open();
+    // 车机在导航进行中才接入时，之后到达的导航信件只有距离更新：请手机会话先把
+    // 当前路线完整地重发一遍（车机订阅之前的信件会在通道里等它）
+    hub.request_navigation_resend();
+    let bridge = feed.input_rx;
+    let hub_for_input = Arc::clone(hub);
+    std::thread::spawn(move || {
+        for event in bridge {
+            // 手机掉线时丢弃当下的输入，保留桥以便下一次手机会话继续接收。
+            let _ = hub_for_input.send_input(event);
+        }
+    });
+    // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
+    // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
+    // 那一路补发，其余都在主屏
+    let ask = |cluster: bool| {
+        let sent =
+            if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
+        eprintln!(
+            "[aacourier] 转发泵在等{}关键帧：{}",
+            if cluster { "仪表屏" } else { "主屏" },
+            if sent { "已请手机补发" } else { "没有手机会话可请求" }
         );
-        tokio::pin!(pump);
-        // 仪表画面的转发泵与主屏的并行；车机没有仪表屏时它永远不结束
-        let alt_pump: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<airplay::video::VideoReport, airplay::video::VideoError>> + Send>,
-        > = match alt_display.clone() {
-            Some(uuid) => {
-                let (width, height) = alt.as_ref().map(|(_, r)| r.size()).unwrap_or((800, 480));
-                Box::pin(airplay::tunnel::run_alt_screen(
+        sent
+    };
+    // 主屏的转发泵用：车机指明了仪表屏的 uuid 时请手机在仪表那一路补发
+    let request_keyframe =
+        |display: Option<&str>| ask(is_cluster_request(alt_display.as_deref(), display));
+    // 仪表画面的转发泵用：一律请手机在仪表那一路补发
+    let request_cluster_keyframe = |_: Option<&str>| ask(true);
+    let resync = || { hub.request_navigation_resend(); };
+    let marker = Mutex::new(crate::identity::Online::default());
+    let online = |ready| {
+        marker.lock().unwrap().set("car-online", ready);
+        if let Some(plan) = plan { plan.set_online(ready); }
+    };
+    let picture = |generation| {
+        if let Some(plan) = plan { plan.pushed(generation); }
+    };
+    let video_failed = |generation| {
+        if plan.is_some_and(|plan| plan.car_video_failed(generation)) {
+            hub.request_reconfigure();
+        }
+    };
+    let pump = airplay::tunnel::run_full(
+        session,
+        feed.letters,
+        Some((feed.video, airplay::video::VideoRelayConfig {
+            width: main.codec.size().0, height: main.codec.size().1,
+            main_display: Some(main), ..Default::default()
+        })),
+        Some(feed.input_tx),
+        Some(feed.audio),
+        TUNNEL_FOREVER,
+        Some(airplay::tunnel::ForwardControl {
+            keyframe: &request_keyframe, resync: &resync, online: &online,
+            picture: &picture, video_failed: &video_failed,
+        }),
+    );
+    tokio::pin!(pump);
+    // 仪表画面的转发泵与主屏的并行；车机没有仪表屏时它永远不结束
+    let alt_pump: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<airplay::video::VideoReport, airplay::video::VideoError>> + Send>,
+    > = match alt_display.clone() {
+        Some(uuid) => {
+            let (width, height) = alt.as_ref().map(|(_, r)| r.size()).unwrap_or((800, 480));
+            Box::pin(airplay::tunnel::run_alt_screen(
                 session,
                 feed.cluster,
                 airplay::video::VideoRelayConfig { width, height, ..Default::default() },
@@ -433,67 +446,50 @@ async fn hold_forward(
                 Some(&request_cluster_keyframe),
                 TUNNEL_FOREVER,
             ))
-            }
-            None => Box::pin(std::future::pending()),
-        };
-        tokio::pin!(alt_pump);
-        let mut alt_running = alt_display.is_some();
-        let result = loop {
-            tokio::select! {
-                result = &mut pump => break result,
-                result = &mut alt_pump, if alt_running => {
-                    // 仪表那一路收尾不影响主屏的转发
-                    alt_running = false;
-                    match result {
-                        Ok(report) => eprintln!(
-                            "[aacourier] 仪表画面转发收尾：{} 帧、请手机补发关键帧 {} 次",
-                            report.frames_pushed, report.keyframe_requests
-                        ),
-                        Err(error) => eprintln!("[aacourier] 仪表画面转发结束：{error}"),
-                    }
-                }
-                _ = wait_stop(stop) => {
-                    hub.close();
-                    return HoldEnd::Stopped;
-                }
-            }
-        };
-        hub.close();
-        match result {
-            Ok(report) => {
-                eprintln!(
-                    "[aacourier] 转发泵收尾：画面 {} 帧、导航信件 {} 条、音频 媒体 {}/导航 {} 样本、请手机补发关键帧 {} 次",
-                    report.video.frames_pushed,
-                    report.tunnel.letters_sent,
-                    report.audio.media_samples,
-                    report.audio.guidance_samples,
-                    report.video.keyframe_requests
-                );
-                restarts += 1;
-                if restarts > MAX_PUMP_RESTARTS {
-                    return HoldEnd::Closed("转发泵反复收尾".into());
-                }
-                wait_stop_for(stop, PUMP_RESTART_WAIT).await;
-                if stopped(stop) {
-                    return HoldEnd::Stopped;
-                }
-            }
-            Err(airplay::tunnel::TunnelError::Closed) => return HoldEnd::Closed("车机端会话关闭".into()),
-            Err(error) => return HoldEnd::Closed(error.to_string()),
         }
-    }
-}
-
-/// 主屏选接近车机尺寸的 AA 档位。宽屏优先 16:9，不回退到 5:3。
-fn main_resolution(width: u32, height: u32) -> ClusterResolution {
-    if width == 0 || height == 0 {
-        return ClusterResolution::DEFAULT;
-    }
-    let chosen = ClusterResolution::for_display(width, height);
-    if u64::from(width) * 7 >= u64::from(height) * 12 {
-        chosen.max(ClusterResolution::W1280H720)
-    } else {
-        chosen
+        None => Box::pin(std::future::pending()),
+    };
+    tokio::pin!(alt_pump);
+    let mut alt_running = alt_display.is_some();
+    let mut confirm = tokio::time::interval(Duration::from_secs(1));
+    let result = loop {
+        tokio::select! {
+            result = &mut pump => break result,
+            _ = confirm.tick(), if plan.is_some() => {
+                if let Some(plan) = plan { plan.confirm(); }
+            }
+            result = &mut alt_pump, if alt_running => {
+                // 仪表那一路收尾不影响主屏的转发
+                alt_running = false;
+                match result {
+                    Ok(report) => eprintln!(
+                        "[aacourier] 仪表画面转发收尾：{} 帧、请手机补发关键帧 {} 次",
+                        report.frames_pushed, report.keyframe_requests
+                    ),
+                    Err(error) => eprintln!("[aacourier] 仪表画面转发结束：{error}"),
+                }
+            }
+            _ = wait_stop(stop) => {
+                hub.close();
+                return HoldEnd::Stopped;
+            }
+        }
+    };
+    hub.close();
+    match result {
+        Ok(report) => {
+            eprintln!(
+                "[aacourier] 转发泵收尾：画面 {} 帧、导航信件 {} 条、音频 媒体 {}/导航 {} 样本、请手机补发关键帧 {} 次",
+                report.video.frames_pushed,
+                report.tunnel.letters_sent,
+                report.audio.media_samples,
+                report.audio.guidance_samples,
+                report.video.keyframe_requests
+            );
+            HoldEnd::Closed("转发源已关闭".into())
+        }
+        Err(airplay::tunnel::TunnelError::Closed) => HoldEnd::Closed("车机端会话关闭".into()),
+        Err(error) => HoldEnd::Closed(error.to_string()),
     }
 }
 
@@ -502,13 +498,36 @@ fn main_resolution(width: u32, height: u32) -> ClusterResolution {
 /// 都返回 `None`——这时不向手机声明仪表屏，仪表画面也不转发。
 fn car_cluster(session: &Session) -> Option<(String, ClusterResolution)> {
     let info = session.info_cached();
-    let main = info.displays.first()?;
     if !session.enabled_features().contains(&ControllerFeature::AltScreen) {
         return None;
     }
-    let display = info.displays.iter().find(|display| display.uuid != main.uuid)?;
-    let resolution = ClusterResolution::for_display(display.width_pixels, display.height_pixels);
+    let display = cluster_display(&info.displays)?;
+    // 仪表一路固定 H.264，不继承主屏的 HEVC 能力。
+    let resolution = ClusterResolution::for_display(display.width_pixels, display.height_pixels)
+        .min(ClusterResolution::W1920H1080);
     Some((display.uuid.clone(), resolution))
+}
+
+/// 多个副屏时以车机显式用途为准。没有唯一目标就只投主屏，不按 /info 顺序猜。
+fn cluster_display(displays: &[Display]) -> Option<&Display> {
+    let (main, rest) = displays.split_first()?;
+    let candidates = rest.iter().filter(|d| {
+        !d.uuid.is_empty() && d.uuid != main.uuid && d.width_pixels > 0 && d.height_pixels > 0
+            && matches!(d.stream_type, None | Some(StreamType::AltScreen))
+    });
+    let mut named = candidates.clone().filter(|d| d.properties.as_ref().is_some_and(|props| {
+        props.iter().any(|p| p.eq_ignore_ascii_case("Instrument Cluster"))
+    }));
+    if let Some(display) = named.next() {
+        return named.next().is_none().then_some(display);
+    }
+    let mut candidates = candidates;
+    let first = candidates.next()?;
+    if candidates.next().is_some() {
+        eprintln!("[aacourier] 多个副屏无法唯一识别仪表，本次只转发主屏");
+        return None;
+    }
+    Some(first)
 }
 
 /// 一次关键帧请求是否该请手机在仪表那一路补发：车机在 `forceKeyFrame` 里指明的
@@ -581,11 +600,12 @@ fn pick_car<'a>(
 }
 
 /// 一次连接尝试。已知车机验证失败不降级到自动重新配对。
-async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String), String> {
+async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String, Option<ControlService>, Option<Uuid>), String> {
     let storage = open_storage(cfg.pairing_file.as_deref())?;
     let note_path = cfg.pairing_file.as_deref().map(cars_note_path);
     let mut note = note_path.as_deref().map(PairingNote::load).unwrap_or_default();
     let paired: HashSet<Uuid> = storage.paired_ids().into_iter().collect();
+    let mut control = None;
     let (addr, key, known) = match &cfg.target {
         CarTarget::Address(addr) => {
             let key = addr.to_string();
@@ -600,6 +620,13 @@ async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, S
                 .await
                 .map_err(|error| error.to_string())?;
             let (car, known) = pick_car(&cars, &paired, &note)?;
+            if car.features.contains(AirPlayFeature::CARPLAY_CONTROL) {
+                if let (Ok(ip), Ok(id)) = (std::env::var("AAC_CAR_LOCAL_IP"), std::env::var("AAC_CAR_BT_ID")) {
+                    let local = ip.parse().map_err(|_| "车侧 Wi-Fi 地址无效")?;
+                    control = Some(ControlService::invited(iface, local, &id, car.addr.ip())
+                        .await.map_err(|e| format!("发布 CarPlay Control 失败：{e}"))?);
+                }
+            }
             (car.addr, car.instance.clone(), known)
         }
     };
@@ -638,7 +665,9 @@ async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, S
         }
     }
     let endpoint = if key == addr.to_string() { key } else { format!("{key} @ {addr}") };
-    Ok((session, summary, endpoint))
+    // 明文实验室接收器也可由共享网络的蓝牙车侧档案区分。优先已验证的 HomeKit 身份。
+    let car_id = id.or_else(|| std::env::var("AAC_CAR_PROFILE").ok()?.parse().ok());
+    Ok((session, summary, endpoint, control, car_id))
 }
 
 /// 打开配对记录：文件（不存在则新建身份）或内存。
@@ -768,6 +797,23 @@ fn clip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_secondary_displays_do_not_route_by_order() {
+        let mut displays = [Display::default(), Display::default(), Display::default()];
+        for (i, (w, h)) in [(2732, 794), (1920, 900), (1930, 716)].into_iter().enumerate() {
+            displays[i].uuid = i.to_string();
+            displays[i].width_pixels = w;
+            displays[i].height_pixels = h;
+        }
+        assert!(cluster_display(&displays).is_none());
+        displays[2].properties = Some(vec!["Instrument Cluster".into()]);
+        assert_eq!(cluster_display(&displays).unwrap().uuid, "2");
+        displays.swap(1, 2);
+        assert_eq!(cluster_display(&displays).unwrap().uuid, "2");
+        displays[2].properties = Some(vec!["Instrument Cluster".into()]);
+        assert!(cluster_display(&displays).is_none());
+    }
 
     fn cfg() -> CarLinkConfig {
         CarLinkConfig {

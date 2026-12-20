@@ -34,6 +34,7 @@ pub mod config;
 pub mod forward;
 pub mod daemon;
 mod identity;
+mod video_policy;
 pub mod input;
 pub mod sinks;
 

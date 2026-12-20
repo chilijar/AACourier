@@ -62,6 +62,15 @@ async fn aa_events_reach_the_lab_car() {
     let subscribed = wait_until(Duration::from_secs(30), || car.tunnel_report().subscribed).await;
     assert!(subscribed, "车机应在 30s 内完成握手并订阅：{:?}", car.tunnel_report());
 
+    // 实车在 0x5200 后重复请求显示 UI；只回 RTSP 200 不会告诉车机当前主屏归属。
+    for _ in 0..2 {
+        let previous = car.report().controller_screen_updates;
+        car.input_injector().request_ui();
+        assert!(wait_until(Duration::from_secs(2), || {
+            car.report().controller_screen_updates > previous
+        }).await, "每次 requestUI 均应收到主屏属于手机的 modesChanged");
+    }
+
     // ① 主屏画面（真机回放素材）
     let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
     let frames = video_msgs
@@ -116,6 +125,21 @@ async fn aa_events_reach_the_lab_car() {
     assert!(report.audio.samples > 0, "车机音频流应收到样本: {:?}", report.audio);
     let tunnel = car.tunnel_report();
     assert!(!tunnel.letters.is_empty(), "车机应收到导航信件: {tunnel:?}");
+
+    // BMW 会单独停订导航（0x5203）。之后仍须能在同一屏幕流响应 requestUI 和输入。
+    let mut end = rgi::Letter::default();
+    end.route.state = Some(rgi::types::RouteGuidanceState::NoRouteSet);
+    assert!(hub.send_letter(end));
+    assert!(wait_until(Duration::from_secs(3), || car.tunnel_report().unsubscribed).await);
+    let updates = car.report().controller_screen_updates;
+    car.input_injector().request_ui();
+    assert!(wait_until(Duration::from_secs(2), || car.report().controller_screen_updates > updates).await);
+    let before = car.tunnel_report().letters.len();
+    assert!(hub.send_letter(rgi::fixed_letter()));
+    car.input_injector().send_touch(10, 20);
+    assert!(wait_until(Duration::from_secs(2), || input_rx.try_recv().is_ok()).await);
+    assert_eq!(car.report().screen_opened, report.screen_opened);
+    assert_eq!(car.tunnel_report().letters.len(), before);
 
     link.stop();
     car.shutdown().await;

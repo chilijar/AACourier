@@ -29,12 +29,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use catplay_carplay::{
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef},
+    modes::{EntityEnum, Resource, ResourceConstraint, ResourceController, ResourceID, ResourceTransferPriority},
     msg::{Command, CommandIApSendMessage},
+    rtsp_frame::HttpStatus,
 };
 use catplay_csm::{
     decoder::CsmUnknownPacket,
     msg::{
-        AuthenticationCertificate, AuthenticationResponse, AuthenticationSucceeded,
+        AuthenticationCertificate, AuthenticationResponse, AuthenticationSucceeded, DeviceUUIDUpdate,
         IdentificationAccepted, IdentificationInformation, RequestAuthenticationCertificate,
         RequestAuthenticationChallengeResponse, StartIdentification, StartRouteGuidanceUpdates,
         StopRouteGuidanceUpdates,
@@ -141,6 +143,8 @@ pub struct TunnelReport {
     pub letters_sent: usize,
     /// 车机 0x5203 停订已到达。
     pub unsubscribed: bool,
+    /// 当前订阅状态；subscribed/unsubscribed 是本次链路的历史里程碑。
+    pub subscription_active: bool,
 }
 
 /// 隧道运行错误。
@@ -154,6 +158,8 @@ pub enum TunnelError {
     Csm(#[from] CsmSessionError),
     #[error("发送 IApSendMessage 失败: {0}")]
     Send(#[from] catplay_carplay::rtsp_frame::RtspError),
+    #[error("CarPlay 屏幕状态协商失败: {0}")]
+    Modes(catplay_carplay::rtsp_frame::RtspError),
     #[error("CarPlay RECORD 失败: {0}")]
     Record(catplay_carplay::rtsp_frame::RtspError),
     #[error("视频流转发失败: {0}")]
@@ -181,6 +187,21 @@ const DRAIN_TAIL_GRACE: Duration = Duration::from_millis(300);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 /// 泵一直等不到关键帧时最多请求几次；超过后不再打断手机的画面流。
 const KEYFRAME_REQUEST_TRIES: u32 = 3;
+
+fn authentication_challenge(certificate: &[u8]) -> CsmSessionResult<RequestAuthenticationChallengeResponse> {
+    use catplay_mfi::{detect_mfi_version, MfiVersion};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let len = match detect_mfi_version(certificate) {
+        MfiVersion::V2 => 20,
+        MfiVersion::V3 => 32,
+    };
+    let mut challenge = vec![0; len];
+    SystemRandom::new().fill(&mut challenge).map_err(|_| "无法生成 iAP2 认证挑战")?;
+    Ok(RequestAuthenticationChallengeResponse {
+        authentication_challenge: challenge.into(),
+    })
+}
 
 /// 手机侧 iAP2 会话逻辑（骑在 catplay link 引擎上）。
 ///
@@ -217,6 +238,9 @@ impl CsmSession for PhoneCsmSession {
             report.car_rgi_supported = rgi;
             report.recv_msgs =
                 IdentificationInformation::unpack_ids(&info.messages_received_from_device);
+            if std::env::var_os("AAC_IAP_LINK_TRACE").is_some() {
+                eprintln!("[iap-link] 车机声明 tx={sent:04x?} rx={:04x?}", report.recv_msgs);
+            }
             report.maneuver_capacity =
                 info.route_guidance_display_component.first().and_then(|c| c.max_guidance_maneuver_storage_capacity);
             report.lane_capacity =
@@ -240,18 +264,25 @@ impl CsmSession for PhoneCsmSession {
             return Ok(());
         }
 
-        // 0x1D04：车机证书 → 挑战
-        if packet.cast::<AuthenticationCertificate>().is_some() {
-            handle.send(&RequestAuthenticationChallengeResponse {
-                authentication_challenge: vec![0x42u8; 20].into(),
-            })?;
+        // 0xAA01 → 0xAA02：按车机证书代际选择挑战长度，每次使用新的随机值。
+        if let Some(cert) = packet.cast::<AuthenticationCertificate>() {
+            handle.send(&authentication_challenge(&cert.authentication_certificate.data)?)?;
             return Ok(());
         }
 
-        // 0x1D06：车机签名应答 → 认证成功
+        // 0xAA03：车机签名应答
         if packet.cast::<AuthenticationResponse>().is_some() {
             handle.send(&AuthenticationSucceeded::default())?;
-            self.report.lock().unwrap().authenticated = true;
+            let wants_uuid = {
+                let mut report = self.report.lock().unwrap();
+                report.authenticated = true;
+                report.recv_msgs.contains(&iap2::identify::msg_id::DEVICE_UUID_UPDATE)
+            };
+            if wants_uuid {
+                if let Ok(uuid) = std::env::var("AAC_IAP2_DEVICE_UUID") {
+                    handle.send(&DeviceUUIDUpdate { uuid })?;
+                }
+            }
             return Ok(());
         }
 
@@ -262,13 +293,16 @@ impl CsmSession for PhoneCsmSession {
                     let srg = parse_start_body(&payload);
                     let mut report = self.report.lock().unwrap();
                     report.subscribed = true;
+                    report.subscription_active = true;
                     report.subscribe_component = Some(srg.component_id);
                     report.subscribe_wants_source_name = srg.wants_source_name;
                     report.subscribe_wants_source_supports_rg = srg.wants_source_supports_rg;
                     // 信件投递由泵（run_script）按脚本节奏驱动
                 }
                 rgi_ids::STOP_ROUTE_GUIDANCE_UPDATES => {
-                    self.report.lock().unwrap().unsubscribed = true;
+                    let mut report = self.report.lock().unwrap();
+                    report.unsubscribed = true;
+                    report.subscription_active = false;
                 }
                 _ => {}
             }
@@ -477,7 +511,7 @@ impl CsmSession for CarCsmSession {
             return Ok(());
         }
 
-        // 0xAA03：挑战 → mock 签名（[42;512]）
+        // 0xAA02：挑战 → mock 签名（[42;512]）
         if packet.cast::<RequestAuthenticationChallengeResponse>().is_some() {
             handle.send(&AuthenticationResponse {
                 authentication_response: [42u8; 512].into(),
@@ -702,6 +736,24 @@ pub async fn run_script(
     drop(drain);
     let final_report = report.lock().unwrap().clone();
     Ok(final_report)
+}
+
+/// 只记录链路头、协商时序和控制消息号，不打印控制消息体。
+fn trace_link_header(direction: &str, bytes: &[u8]) {
+    if bytes.len() < 9 || !bytes.starts_with(&[0xff, 0x5a]) {
+        eprintln!("[iap-link] {direction} detect={} len={}", bytes == iap2::link::DETECT, bytes.len());
+        return;
+    }
+    let msg = if bytes.get(9..11) == Some(&[0x40, 0x40]) && bytes.len() >= 15 {
+        u16::from_be_bytes([bytes[13], bytes[14]])
+    } else { 0 };
+    eprintln!("[iap-link] {direction} len={} ctl={:02x} seq={} ack={} sid={} msg={msg:04x}",
+              bytes.len(), bytes[4], bytes[5], bytes[6], bytes[7]);
+    if bytes[4] & 0x80 != 0 && bytes.len() >= 20 {
+        eprintln!("[iap-link] {direction} retry_ms={} ack_ms={} retries={} max_ack={}",
+                  u16::from_be_bytes([bytes[13], bytes[14]]),
+                  u16::from_be_bytes([bytes[15], bytes[16]]), bytes[17], bytes[18]);
+    }
 }
 
 /// 选择循环各分支的触发次数（排查空转用）。设置环境变量 `AAC_TUNNEL_TRACE=1` 时，
@@ -953,21 +1005,25 @@ pub async fn run_alt_screen(
 /// 视频源关闭后，查询发送队列是否排空的间隔。
 const DRAIN_POLL: Duration = Duration::from_millis(20);
 
+/// 长驻媒体泵的回调。导航恢复订阅时向手机要完整路线，避免发送停订期间的增量。
+pub struct ForwardControl<'a> {
+    /// 车机或转发泵请求关键帧。
+    pub keyframe: KeyframeRequest<'a>,
+    /// 停订后重新订阅，或重建 iAP2 之后首次订阅。
+    pub resync: &'a (dyn Fn() + Send + Sync),
+    /// iAP2 握手就绪或重置。
+    pub online: &'a (dyn Fn(bool) + Send + Sync),
+    /// 本次 AA 会话的关键帧已进入主屏发送队列。
+    pub picture: &'a (dyn Fn(u64) + Send + Sync),
+    /// 明确的主屏视频配置或发送错误；不包括普通会话结束。
+    pub video_failed: &'a (dyn Fn(u64) + Send + Sync),
+}
+
 /// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
 /// 真车形态**，Phase 2）。
 ///
-/// 信件流（Phase 1c，与 [`run_script`] 的差异）：来源是 mpsc 通道（aahost
-/// 同步线程经 `blocking_send` 投喂）而非脚本数组——订阅前到达的信件缓存
-/// 在通道里，车机订阅（0x5200）生效后逐封投出。收到停订（0x5203，车侧
-/// Live 模式在导航结束 state=NoRouteSet 时发出）或超时收尾。
-///
-/// 视频流（Phase 2）：可选 mpsc 事件源（aahost ch2 → [`aahost::video_pipeline`]）
-/// → [`crate::video::VideoPump`] 转发到车机屏幕。**命令循环（pop_command）归
-/// 本泵独占**——视频与 iAP2 帧在同一 select 里合流，VideoPump 不碰命令
-/// （独立形态见 [`crate::video::run_video`]）。
-///
-/// 收尾形态：停订 / 超时 / 命令通道关 / **源尽**（信件与视频通道都关且发送
-/// 队列排空——aahost 结束或回放喂完）。
+/// 信件在首次订阅前由通道缓存。仅信件模式在 0x5203 停订时收尾；多媒体会话
+/// 只暂停导航投递，视频、音频、输入和 iAP2 继续到会话关闭、源尽或超时。
 pub async fn run_full(
     transmitter: &AirPlayTransmitterProxyRef,
     mut letters: tokio::sync::mpsc::Receiver<rgi::Letter>,
@@ -983,8 +1039,12 @@ pub async fn run_full(
     timeout: Duration,
     // 请手机补发关键帧的入口；`None` = 没有这个入口（回放、独立形态）。车机晚于
     // 手机接入时转发泵靠它拿到第一个关键帧，见函数内"关键帧补发"
-    keyframe_request: Option<KeyframeRequest<'_>>,
+    control: Option<ForwardControl<'_>>,
 ) -> Result<MediaReport, TunnelError> {
+    let keyframe_request = control.as_ref().map(|c| c.keyframe);
+    let letters_only = video.is_none() && audio.is_none() && input.is_none();
+    let mut needs_snapshot = false;
+    let mut online = false;
     let report = Arc::new(Mutex::new(TunnelReport::default()));
     let phone_session = PhoneCsmSession::new(report.clone());
 
@@ -992,7 +1052,7 @@ pub async fn run_full(
     // 车机引擎（server=false）发起 DETECT/SYN，我方应答。
     let (mut iap2, mut drain) =
         AsyncClient::new(true, CsmRemote::airplay(), Box::new(phone_session));
-    let handle = iap2.handle();
+    let mut handle = iap2.handle();
 
     let deadline = Instant::now() + timeout;
     let mut letters_open = true; // 通道未关闭（aahost 线程在投喂）
@@ -1000,9 +1060,17 @@ pub async fn run_full(
     let mut drain_deadline: Option<Instant> = None;
 
     // Phase 2：可选视频流（aahost ch2 事件源）→ VideoPump（不碰命令循环）
-    let aa_size = video.as_ref().map(|(_, cfg)| (cfg.width, cfg.height));
+    // 车机按实际 SPS 画幅显示；ch3 触摸范围和 AA 排版区域必须同步。
+    let car_info = transmitter.info_cached();
+    let car_size = car_info.displays.first().map(|d| (d.width_pixels, d.height_pixels))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    let mut aa_size = video.as_ref().map(|(_, cfg)| cfg.visible());
     let (mut video_rx, mut pump) = match video {
         Some((rx, cfg)) => {
+            if let Some((width, height)) = car_size {
+                let (w, h) = cfg.visible();
+                eprintln!("[aacourier] 主屏：AA 有效画幅 {w}x{h} → 车机 {width}x{height}");
+            }
             let pump = crate::video::VideoPump::start(transmitter, cfg).await?;
             (rx, Some(pump))
         }
@@ -1035,19 +1103,29 @@ pub async fn run_full(
     let mut hid_decoder = crate::input::HidDecoder::new();
     let mut car_input = crate::input::CarInput::default();
     let mut input_events = Vec::new();
-    let car_info = transmitter.info_cached();
-    let car_size = car_info.displays.first().map(|d| (d.width_pixels, d.height_pixels));
+    let mut modes = ResourceController::from_change_modes(&car_info.modes);
+    if trace_input {
+        for (i, device) in car_info.hid_devices.iter().enumerate() {
+            let desc: &[u8] = device.hid_descriptor.as_ref();
+            eprintln!("[carplay] HID #{i} descriptor={:02x?}", &desc[..desc.len().min(384)]);
+        }
+        if let Some(d) = car_info.displays.first() {
+            eprintln!("[carplay] main input={:?} physical={}x{} views={:?}", d.primary_input_device, d.width_physical, d.height_physical, d.view_areas);
+        }
+    }
     let input_layouts: std::collections::HashMap<_, _> = car_info.hid_devices.iter().filter_map(|device| {
         crate::input::ReportLayout::from_descriptor(device.hid_descriptor.as_ref())
             .map(|layout| (device.uuid.as_str(), layout))
     }).collect();
+    let mut link_started = false;
+    let trace_link = std::env::var_os("AAC_IAP_LINK_TRACE").is_some();
     let mut trace = LoopTrace::start("转发");
 
     // 关键帧补发：见 KeyframePoll。车机自己请求关键帧（forceKeyFrame）时同样转给
     // 手机——车机指明了显示 uuid 时原样带给入口，由入口决定请手机在哪一路补发。
     let mut keyframe_poll = KeyframePoll::new();
 
-    let send_letter = |letter: &rgi::Letter| -> Result<(), CsmSessionError> {
+    let send_letter = |letter: &rgi::Letter, handle: &CsmClientHandleRef| -> Result<(), CsmSessionError> {
         // letter builder 精修：按车机 Identify 的 recvmsgs/容量约束合法化
         let caps = report.lock().unwrap().identify_caps.clone();
         let letter = rgi::enforce_letter(letter.clone(), &caps);
@@ -1060,15 +1138,34 @@ pub async fn run_full(
         Ok(())
     };
 
+    let closed = transmitter.closed();
+    tokio::pin!(closed);
     loop {
-        if report.lock().unwrap().unsubscribed {
+        let (subscribed, stopped, ready) = {
+            let state = report.lock().unwrap();
+            (state.subscription_active, state.unsubscribed, state.authenticated)
+        };
+        if ready != online {
+            online = ready;
+            if let Some(control) = &control { (control.online)(ready); }
+        }
+        if stopped && letters_only {
             break;
         }
         if Instant::now() > deadline {
             return Err(TunnelError::Timeout(timeout));
         }
-        let subscribed = report.lock().unwrap().subscribed;
-        // 订阅前信件留在通道里（recv 分支禁用 = 天然缓存）
+        if !subscribed && stopped {
+            needs_snapshot = true;
+        }
+        if subscribed && needs_snapshot {
+            // 限于这一刻已排队的增量，不能被持续发送方饿死。
+            for _ in 0..letters.len() {
+                if letters.try_recv().is_err() { break; }
+            }
+            if let Some(control) = &control { (control.resync)(); }
+            needs_snapshot = false;
+        }
 
         // ⓪ 关键帧补发：泵在等关键帧、冷却已过、次数未用完 → 请手机补发
         let waiting = video_open && pump.as_ref().is_some_and(|p| p.waiting_for_keyframe());
@@ -1081,6 +1178,7 @@ pub async fn run_full(
         //    订阅生效后的信件到达、视频事件（合并形态）、绝对 deadline 兜底
         //    （无命令/无信件时也醒——超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
+            _ = &mut closed => return Err(TunnelError::Closed),
             cmd = transmitter.pop_command() => { trace.tick(0); match cmd {
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
@@ -1088,10 +1186,10 @@ pub async fn run_full(
             _ = iap2.sleep() => { trace.tick(1); None },
             _ = drain.sleep() => { trace.tick(2); None },
             _ = sleep_until_opt(wake) => { trace.tick(3); None },
-            r = letters.recv(), if subscribed && letters_open => match r {
+            r = letters.recv(), if (subscribed || needs_snapshot) && letters_open => match r {
                 Some(letter) => {
                     trace.tick(4);
-                    send_letter(&letter)?;
+                    if subscribed { send_letter(&letter, &handle)?; }
                     None // 信件已处理，回到循环头继续 select
                 }
                 None => {
@@ -1105,7 +1203,19 @@ pub async fn run_full(
                     trace.tick(5);
                     // 视频事件 → 屏幕流（VideoPump 不碰命令循环——归本泵独占）
                     if let Some(p) = pump.as_mut() {
-                        p.on_event(ev).await?;
+                        let before = p.report().keyframes_pushed;
+                        if let Err(err) = p.on_event(ev).await {
+                            if let (Some(control), Some(generation)) = (&control, p.generation()) {
+                                (control.video_failed)(generation);
+                            }
+                            return Err(err.into());
+                        }
+                        aa_size = Some(p.visible());
+                        if p.report().keyframes_pushed > before {
+                            if let (Some(control), Some(generation)) = (&control, p.generation()) {
+                                (control.picture)(generation);
+                            }
+                        }
                     }
                     None
                 }
@@ -1131,8 +1241,49 @@ pub async fn run_full(
             },
         };
         if let Some(mut pending) = pending {
+            if trace_link && !matches!(pending.command(), Command::IApSendMessage(_) | Command::HidSendReport(_)) {
+                eprintln!("[iap-link] AirPlay rx {}", pending.command().get_type().as_str());
+            }
+            let mut publish_modes = false;
+            let mut refresh_screen = false;
             match pending.command() {
-                Command::IApSendMessage(c) => iap2.read_frame_buf(c.data.as_ref()),
+                Command::IApSendMessage(c) => {
+                    let bytes: &[u8] = c.data.as_ref();
+                    if trace_link { trace_link_header("rx", bytes); }
+                    // 车机可以在同一 AirPlay 会话上重新发起 iAP2。旧引擎进入可写态
+                    // 后不会再回答 DETECT，重建时清除旧订阅，不动媒体和 AA 会话。
+                    if bytes == iap2::link::DETECT && link_started {
+                        eprintln!("[aacourier] 车机重新发起 iAP2 链路握手");
+                        let mut state = report.lock().unwrap();
+                        needs_snapshot |= state.subscribed;
+                        *state = TunnelReport { letters_sent: state.letters_sent, ..Default::default() };
+                        drop(state);
+                        (iap2, drain) = AsyncClient::new(
+                            true, CsmRemote::airplay(), Box::new(PhoneCsmSession::new(report.clone())),
+                        );
+                        handle = iap2.handle();
+                        link_started = false;
+                    }
+                    if bytes.starts_with(&[0xff, 0x5a]) { link_started = true; }
+                    iap2.read_frame_buf(bytes);
+                }
+                Command::RequestUI(_) if pump.is_some() => {
+                    // BMW 会在 0x5200 后请求切到投影。即便已持有主屏，也要重申归属。
+                    let priority = ResourceTransferPriority::UserInitiated;
+                    if modes.screen.entity() != EntityEnum::Controller && modes.screen.can_take(priority) {
+                        modes.screen.take_by_controller(&Resource::take(
+                            ResourceID::MainScreen, priority,
+                            ResourceConstraint::Anytime, ResourceConstraint::Anytime,
+                        ));
+                    }
+                    refresh_screen = modes.screen.entity() == EntityEnum::Controller;
+                    publish_modes = true;
+                }
+                Command::ChangeModes(request) if pump.is_some() => {
+                    let response = modes.process_request_to_response(request);
+                    pending.respond_plist(HttpStatus::Ok, response).map_err(TunnelError::Modes)?;
+                    publish_modes = true;
+                }
                 // Phase 2 反向输入：车机触摸/dpad 的 HID 报文 → 语义事件出口
                 Command::HidSendReport(hid) => {
                     if let Some(tx) = input.as_ref() {
@@ -1142,7 +1293,8 @@ pub async fn run_full(
                             input_events.extend(hid_decoder.decode(hid.hid_report.as_ref()));
                         }
                         if trace_input {
-                            eprintln!("[carplay] HID 收到 {} 字节，解码 {} 条输入", hid.hid_report.as_ref().len(), input_events.len());
+                            let device = car_info.hid_devices.iter().position(|d| d.uuid == hid.uuid);
+                            eprintln!("[carplay] HID #{device:?} 收到 {} 字节，解码 {} 条输入", hid.hid_report.as_ref().len(), input_events.len());
                         }
                         for event in input_events.drain(..) {
                             let event = match car_size.zip(aa_size) {
@@ -1159,8 +1311,20 @@ pub async fn run_full(
                 }
                 _ => {}
             }
-            // 对称于车机侧处理（catplay receiver 同款：恒 Ok）
-            pending.respond_ok();
+            if !pending.is_complete() {
+                pending.respond_ok();
+            }
+            if publish_modes {
+                let state = modes.serialize_to_state();
+                transmitter.assert_modes(state).await.map_err(TunnelError::Modes)?;
+                // 车机刚切到投影时，先前的 IDR 可能在原生界面期间被丢弃。
+                if refresh_screen && keyframe_poll.ready() {
+                    keyframe_poll.ask(None, pump.as_mut(), keyframe_request);
+                }
+                if trace_link {
+                    eprintln!("[iap-link] modesChanged 已确认 screen={:?} audio={:?}", state.screen, state.main_audio);
+                }
+            }
         }
 
         // ② 引泵：链路事件 → 会话回调（识别/认证/信件）；出站帧入 drain
@@ -1168,7 +1332,8 @@ pub async fn run_full(
 
         // ③ 出站：drain → IApSendMessage 发回车机
         while let Some(frame) = drain.take() {
-            let bytes: Vec<u8> = frame.frame.as_slice().to_vec();
+            let bytes = frame.frame.as_slice().to_vec();
+            if trace_link { trace_link_header("tx", &bytes); }
             transmitter.send_command_noresp(
                 &Command::IApSendMessage(CommandIApSendMessage {
                     data: bytes.into(),
@@ -1658,5 +1823,22 @@ mod keyframe_poll_tests {
 
         // 不在等关键帧时也不安排唤醒
         assert!(poll.starved(false, None, Some(request)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::authentication_challenge;
+
+    #[test]
+    fn certificate_generation_selects_challenge_size() {
+        // BMW 0xAA01：628 字节帧减去链路 10、CSM 6 和 TLV 4，证书 608 字节。
+        for (size, expected) in [(608, 32), (1024, 20)] {
+            let certificate = vec![0; size];
+            let first = authentication_challenge(&certificate).unwrap();
+            let second = authentication_challenge(&certificate).unwrap();
+            assert_eq!(first.authentication_challenge.data.len(), expected);
+            assert_ne!(first.authentication_challenge.data, second.authentication_challenge.data);
+        }
     }
 }

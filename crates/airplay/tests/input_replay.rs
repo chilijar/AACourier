@@ -74,8 +74,9 @@ async fn car_input_reaches_phone_as_events() {
 
     // 泵收尾（letters 源尽 → 终末冲刷 → 正常 Ok 收尾）
     drop(letters_tx);
-    drop(car);
+    // 冲刷期间保持车机在线；提前丢弃对端会触发真实的会话关闭事件。
     let media_report = pump.await.expect("pump join").expect("run_full Ok");
+    drop(car);
     assert!(
         media_report.tunnel.identified,
         "iAP2 隧道应同时在线: {:?}",

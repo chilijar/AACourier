@@ -11,6 +11,8 @@ dependencies = [
  "catplay_carplay",
  "catplay_hap",
  "catplay_util",
+ "openssl",
+ "prost",
  "rgi",
  "ring",
  "serde_json",

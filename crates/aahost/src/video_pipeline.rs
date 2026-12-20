@@ -10,6 +10,8 @@
 pub enum VideoEvent {
     /// 编码器配置：Annex-B SPS/PPS（原样——AirPlay 侧直接进 `push_avcc_config`）。
     Config(Vec<u8>),
+    /// 多手机桥接：把本次 SDR 的画幅、会话代数和参数集原子地交给车侧。
+    MainConfig { display: crate::session::MainDisplay, generation: u64, data: Vec<u8> },
     /// 一帧视频：Annex-B（已剥 DATA 消息的 10B 头）。
     Frame {
         /// AA 呈现时戳（µs，会话相对单调——DATA 头 body[2..10] BE；v2 的
@@ -35,6 +37,11 @@ pub use crate::nav_pipeline::load_replay;
 /// 按 10B 剥（误当全消息坐标）→ 吃掉起始码前 2B → keyframe 判定恒
 /// false → 全帧被 needs_keyframe 拒。
 pub fn on_av_message(channel: u8, msg_type: u16, body: &[u8]) -> Option<VideoEvent> {
+    video_event(channel, msg_type, body, false)
+}
+
+/// 主屏高分辨率实验使用 HEVC，仪表和历史回放始终为 AVC。
+pub(crate) fn video_event(channel: u8, msg_type: u16, body: &[u8], hevc: bool) -> Option<VideoEvent> {
     use crate::session::av_msg;
     if channel != 2 && channel != crate::session::CLUSTER_VIDEO_CHANNEL {
         return None;
@@ -49,7 +56,15 @@ pub fn on_av_message(channel: u8, msg_type: u16, body: &[u8]) -> Option<VideoEve
             Some(VideoEvent::Frame {
                 pts_us,
                 data: data.to_vec(),
-                is_keyframe: is_keyframe_annexb(data),
+                is_keyframe: if hevc {
+                    start_codes(data).into_iter().any(|(start, len)| {
+                        let header = &data[start + len..];
+                        header.len() >= 2 && header[0] & 0x80 == 0 && header[1] & 7 != 0
+                            && matches!(header[0] >> 1, 16..=21) // BLA、IDR、CRA
+                    })
+                } else {
+                    is_keyframe_annexb(data)
+                },
             })
         }
         _ => None,
@@ -96,6 +111,17 @@ fn start_codes(data: &[u8]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_irap_and_h264_idr_use_different_nal_types() {
+        let mut body = vec![0; 8];
+        body.extend_from_slice(&[0, 0, 0, 1, 0x40, 1, 0x0c, 0, 0, 1, 0x28, 1, 0xac]);
+        for (header, expected) in [(0x28, true), (0x26, true), (0x2a, true), (0x02, false), (0x65, false)] {
+            body[18] = header;
+            assert!(matches!(video_event(2, 0, &body, true), Some(VideoEvent::Frame { is_keyframe, .. }) if is_keyframe == expected));
+        }
+        assert!(matches!(on_av_message(2, 0, &body), Some(VideoEvent::Frame { is_keyframe: true, .. })));
+    }
 
     #[test]
     fn codec_config_and_data_extraction() {

@@ -82,7 +82,7 @@ impl Sinks {
     ///
     /// 落盘文件打不开不算失败——记一行后继续（接收与计数照常）。主屏画面、
     /// 音频与导航信件同时投给转发桥（没有车机会话时桥自行丢弃）。
-    pub fn attach(&self, cfg: &Config, session: &mut AaHostSession, hub: &Arc<ForwardHub>) {
+    pub fn attach(&self, cfg: &Config, session: &mut AaHostSession, hub: &Arc<ForwardHub>) -> [std::thread::JoinHandle<()>; 2] {
         let (video_tx, video_rx) = mpsc::channel();
         let (cluster_tx, cluster_rx) = mpsc::channel();
         let (audio_tx, audio_rx) = mpsc::channel();
@@ -93,7 +93,7 @@ impl Sinks {
         session.set_letter_sink(letter_tx);
 
         let video = cfg.video_dump.as_deref().and_then(|p| open(p, false));
-        std::thread::Builder::new()
+        let main_thread = std::thread::Builder::new()
             .name("video-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
@@ -103,7 +103,7 @@ impl Sinks {
             .expect("spawn video sink");
 
         let cluster = cfg.cluster_dump.as_deref().and_then(|p| open(p, false));
-        std::thread::Builder::new()
+        let cluster_thread = std::thread::Builder::new()
             .name("cluster-sink".into())
             .spawn({
                 let stats = Arc::clone(&self.stats);
@@ -137,6 +137,7 @@ impl Sinks {
                 move || drain_letters(letter_rx, letters, stats, Some(hub))
             })
             .expect("spawn letters sink");
+        [main_thread, cluster_thread]
     }
 }
 
@@ -184,7 +185,7 @@ fn drain_video(
     for ev in rx {
         {
             let (bytes, keyframe) = match &ev {
-                VideoEvent::Config(sps) => (sps.as_slice(), None),
+                VideoEvent::Config(sps) | VideoEvent::MainConfig { data: sps, .. } => (sps.as_slice(), None),
                 VideoEvent::Frame { data, is_keyframe, .. } => (data.as_slice(), Some(*is_keyframe)),
             };
             if let Some(kf) = keyframe {

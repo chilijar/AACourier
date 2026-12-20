@@ -46,14 +46,68 @@ use aahost::video_pipeline::VideoEvent;
 pub struct VideoRelayConfig {
     pub width: u32,
     pub height: u32,
+    /// 主屏 SDR 排版计划；独立回放和仪表不裁剪。
+    pub main_display: Option<aahost::session::MainDisplay>,
     /// 屏幕流延迟（RTSP SETUP 声明 + pts 前移量；catplay 自测试 70-75ms 形态）。
     pub latency: Duration,
 }
 
 impl Default for VideoRelayConfig {
     fn default() -> Self {
-        Self { width: 800, height: 480, latency: Duration::from_millis(75) }
+        Self { width: 800, height: 480, main_display: None, latency: Duration::from_millis(75) }
     }
+}
+
+impl VideoRelayConfig {
+    fn hevc(&self) -> bool {
+        self.main_display.is_some_and(|main| main.uses_hevc())
+    }
+
+    fn crop(&self, data: &mut Vec<u8>) -> bool {
+        let encoded = (self.width, self.height);
+        if self.hevc() {
+            crate::sps_crop::crop_hevc(data, encoded, self.visible())
+        } else {
+            crate::sps_crop::crop_annex_b(data, encoded, self.visible())
+        }
+    }
+
+    pub(crate) fn visible(&self) -> (u32, u32) {
+        self.main_display.map_or((self.width, self.height), |main| main.visible())
+    }
+}
+
+/// catplay 的发送器只接受四字节起始码。常见的全四字节帧不额外复制。
+fn screen_bytes(data: &[u8]) -> BytesMut {
+    let mut out = BytesMut::with_capacity(data.len());
+    let mut last = 0;
+    for (i, prefix) in data.windows(3).enumerate() {
+        if prefix == [0, 0, 1] && (i == 0 || data[i - 1] != 0) {
+            out.extend_from_slice(&data[last..i]);
+            out.extend_from_slice(&[0]);
+            last = i;
+        }
+    }
+    out.extend_from_slice(&data[last..]);
+    out
+}
+
+fn hevc_parameter_sets(data: &[u8]) -> Option<Vec<u8>> {
+    let mut sets = Vec::new();
+    let mut seen = [false; 3];
+    let mut starts = data.windows(3).enumerate().filter_map(|(i, p)| (p == [0, 0, 1]).then_some(i)).peekable();
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(data.len());
+        let nal = data.get(start + 3..end)?;
+        let len = nal.iter().rposition(|&b| b != 0)? + 1;
+        if len < 3 || len > u16::MAX as usize || nal[1] != 1 { return None; }
+        if let 32..=34 = nal[0] >> 1 {
+            seen[usize::from(nal[0] >> 1) - 32] = true;
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(&nal[..len]);
+        }
+    }
+    seen.into_iter().all(|v| v).then_some(sets)
 }
 
 /// 转发观测报告（手机侧）。
@@ -73,6 +127,8 @@ pub struct VideoReport {
 /// 转发错误。
 #[derive(Debug)]
 pub enum VideoError {
+    /// HEVC 参数集缺失或尺寸不符，不能按目标画幅发送。
+    InvalidHevcConfig,
     /// RTSP 命令通道关闭（会话结束）。
     Closed,
     /// 超时（deadline 兜底唤醒，见泵注释）。
@@ -86,6 +142,7 @@ pub enum VideoError {
 impl std::fmt::Display for VideoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidHevcConfig => write!(f, "HEVC 参数集与主屏声明不符"),
             Self::Closed => write!(f, "RTSP 命令通道已关"),
             Self::Timeout(d) => write!(f, "转发超时 {d:?}"),
             Self::Setup(e) => write!(f, "setup_screen 失败: {e}"),
@@ -105,6 +162,8 @@ use catplay_carplay::rtsp_frame::RtspError;
 pub struct VideoPump {
     screen: TeardownGuard<ScreenTransmitProxy>,
     cfg: VideoRelayConfig,
+    output_size: (u32, u32),
+    generation: Option<u64>,
     report: VideoReport,
     /// pts 锚定（首帧 AA 时戳 → 墙钟；v2 对齐，见 on_event 文档）。
     ts_anchor: Option<(u64, Instant)>,
@@ -132,7 +191,7 @@ impl VideoPump {
     }
 
     fn with_screen(screen: TeardownGuard<ScreenTransmitProxy>, cfg: VideoRelayConfig) -> Self {
-        Self { screen, cfg, report: VideoReport::default(), ts_anchor: None }
+        Self { screen, cfg, generation: None, output_size: (cfg.width, cfg.height), report: VideoReport::default(), ts_anchor: None }
     }
 
     /// 处理一个视频事件（配置 → push_avcc_config；帧 → push_frame）。
@@ -146,24 +205,26 @@ impl VideoPump {
     /// 突发显示，v2 保持源侧节奏。
     pub async fn on_event(&mut self, ev: VideoEvent) -> Result<(), VideoError> {
         match ev {
-            VideoEvent::Config(sps_pps) => {
-                let config = AvccConfigExtended {
-                    hevc: false,
-                    avcc: AvccConfig { nal_size_len: 4, sps_pps },
-                    video_latency: self.cfg.latency,
-                    width: self.cfg.width,
-                    height: self.cfg.height,
-                    respect_timestamps: true,
-                };
-                // 相同配置 catplay 侧自动去重（last_config 比对）
-                self.screen.push_avcc_config(config).map_err(VideoError::Send)?;
-                self.report.configured = true;
+            VideoEvent::MainConfig { display, generation, data: mut sps_pps } => {
+                if self.generation != Some(generation) {
+                    self.generation = Some(generation);
+                    self.ts_anchor = None;
+                    self.report.configured = false;
+                }
+                self.cfg.main_display = Some(display);
+                (self.cfg.width, self.cfg.height) = display.codec.size();
+                self.configure(&mut sps_pps)?;
             }
-            VideoEvent::Frame { pts_us, data, is_keyframe } => {
+            VideoEvent::Config(mut sps_pps) => self.configure(&mut sps_pps)?,
+            VideoEvent::Frame { pts_us, mut data, is_keyframe } => {
                 if !self.report.configured {
                     // 配置未到（乱序/丢失）：跳帧保流（车机也收不了——NotConfigured）
                     self.report.frames_skipped += 1;
                     return Ok(());
+                }
+                let encoded = (self.cfg.width, self.cfg.height);
+                if is_keyframe && self.output_size != encoded {
+                    self.cfg.crop(&mut data);
                 }
                 // v2 pts：AA 时戳锚定 + latency，过到即钳 now（见 on_event 文档）
                 let anchor = self.ts_anchor.get_or_insert((pts_us, Instant::now()));
@@ -171,9 +232,9 @@ impl VideoPump {
                     anchor.1 + Duration::from_micros(pts_us.saturating_sub(anchor.0)) + self.cfg.latency;
                 let frame = EncodedVideoFrame {
                     pts: Pts(due.max(Instant::now())),
-                    width: self.cfg.width,
-                    height: self.cfg.height,
-                    data: BytesMut::from(data.as_slice()),
+                    width: self.output_size.0,
+                    height: self.output_size.1,
+                    data: screen_bytes(&data),
                     config: None,
                     nal_offsets: None,
                     is_keyframe: Some(is_keyframe),
@@ -199,6 +260,39 @@ impl VideoPump {
         }
         Ok(())
     }
+
+    fn configure(&mut self, sps_pps: &mut Vec<u8>) -> Result<(), VideoError> {
+        let encoded = (self.cfg.width, self.cfg.height);
+        let visible = self.cfg.visible();
+        self.output_size = encoded;
+        if self.cfg.hevc() {
+            // catplay hvcC 只识别四字节起始码，且缺少参数集会发空配置。
+            *sps_pps = hevc_parameter_sets(sps_pps).ok_or(VideoError::InvalidHevcConfig)?;
+        }
+        if visible != encoded || self.cfg.hevc() {
+            if self.cfg.crop(sps_pps) {
+                self.output_size = visible;
+            } else if self.cfg.hevc() {
+                return Err(VideoError::InvalidHevcConfig);
+            }
+            eprintln!("[carplay] SPS 裁剪：{encoded:?} → {:?}，目标 {visible:?}", self.output_size);
+        }
+        let config = AvccConfigExtended {
+            hevc: self.cfg.hevc(),
+            avcc: AvccConfig { nal_size_len: 4, sps_pps: std::mem::take(sps_pps) },
+            video_latency: self.cfg.latency,
+            width: self.output_size.0,
+            height: self.output_size.1,
+            respect_timestamps: true,
+        };
+        // 相同配置 catplay 侧自动去重（last_config 比对）
+        self.screen.push_avcc_config(config).map_err(VideoError::Send)?;
+        self.report.configured = true;
+        Ok(())
+    }
+
+    pub(crate) fn generation(&self) -> Option<u64> { self.generation }
+    pub(crate) fn visible(&self) -> (u32, u32) { self.cfg.visible() }
 
     /// 待发帧数（发送队列长度——收尾排空判据）。
     pub fn queue_len(&self) -> usize {
