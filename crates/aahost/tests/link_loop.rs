@@ -237,6 +237,30 @@ fn peer_close_reconnects_without_recycling() {
     assert_eq!(phone.obs().connections, 2);
 }
 
+/// 完成实际 TLS、通道与媒体交换后，手机发出退出请求，宿主须在断开前答复。
+#[test]
+fn only_explicit_phone_goodbye_requests_a_switch() {
+    for (body, expected) in [
+        (vec![8, 1], SessionEnd::UserDisconnect),
+        (vec![8, 2], SessionEnd::UserDisconnect),
+        (vec![8, 3], SessionEnd::PeerClosed),
+        (vec![8, 99], SessionEnd::PeerClosed),
+        (vec![], SessionEnd::PeerClosed),
+    ] {
+        let phone = MockPhone::spawn();
+        let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+        let mut session = sup.acquire(IO).unwrap();
+        session.set_verbose(false);
+        let run = std::thread::spawn(move || session.run(IO));
+        assert!(phone.wait_for(IO, |o| !o.acks.is_empty()));
+        phone.send(0, false, 15, body);
+        let report = run.join().unwrap();
+        assert_eq!(report.end, expected, "{:?}", report.errors);
+        assert!(phone.wait_for(IO, |o| !o.goodbye_responses.is_empty()));
+        assert_eq!(phone.obs().goodbye_responses, [Vec::<u8>::new()]);
+    }
+}
+
 /// 对端沉默但 TCP 未断 → 停滞看门狗结束会话（Stalled）→ 归为协议级失败，
 /// 下次建链前回收 server。
 #[test]

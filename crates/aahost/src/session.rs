@@ -328,6 +328,8 @@ pub enum SessionEnd {
     Deadline,
     /// 对端关闭连接（EOF / 连接被重置 / TLS 流关闭）。
     PeerClosed,
+    /// 手机明确请求用户退出或切换设备；无线引导应暂缓主动召回。
+    UserDisconnect,
     /// 看门狗：[`AaHostSession::set_stall_timeout`] 窗口内没有任何入站帧。
     Stalled,
     /// 本端主动结束，为的是按新的声明立即重建（[`SessionControl::Reconfigure`]）。
@@ -1182,8 +1184,13 @@ impl AaHostSession {
                         size: body.len(),
                         encrypted: true,
                     });
-                    if let Err(e) = self.handle_encrypted(channel, msg_type, &body) {
-                        self.push_error(format!("ch{channel}/0x{msg_type:04X}: {e}"));
+                    match self.handle_encrypted(channel, msg_type, &body) {
+                        Ok(Some(reason)) => {
+                            end = reason;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.push_error(format!("ch{channel}/0x{msg_type:04X}: {e}")),
                     }
                 }
                 Ok(None) => continue, // 读超时，回到循环头
@@ -1396,8 +1403,25 @@ impl AaHostSession {
         Ok(())
     }
 
-    fn handle_encrypted(&mut self, channel: ChannelId, msg_type: u16, body: &[u8]) -> Result<(), SessionError> {
+    fn handle_encrypted(
+        &mut self, channel: ChannelId, msg_type: u16, body: &[u8],
+    ) -> Result<Option<SessionEnd>, SessionError> {
         match (channel, msg_type) {
+            (CHANNEL_CONTROL, control_msg::BYEBYE_REQUEST) => {
+                use proto::aap_protobuf::service::control::message::{ByeByeReason, ByeByeRequest};
+                // proto2 枚举默认值恰好是 USER_SELECTION。缺字段或未知值都不是换机意图。
+                let mut req = ByeByeRequest { reason: 0 };
+                req.merge(body)?;
+                let end = match ByeByeReason::try_from(req.reason) {
+                    Ok(ByeByeReason::UserSelection | ByeByeReason::DeviceSwitch) => SessionEnd::UserDisconnect,
+                    _ => SessionEnd::PeerClosed,
+                };
+                // ByeByeResponse 为空。手机可能发完就关连接，回写失败也不丢失退出原因。
+                if let Err(e) = self.send_encrypted(CHANNEL_CONTROL, control_msg::BYEBYE_RESPONSE, &[]) {
+                    self.push_error(format!("ByeByeResponse: {e}"));
+                }
+                return Ok(Some(end));
+            }
             (CHANNEL_CONTROL, control_msg::SERVICE_DISCOVERY_REQUEST) => {
                 let req = proto::ServiceDiscoveryRequest::decode(body)?;
                 if let Some(select) = self.display_selector.take() {
@@ -1707,7 +1731,7 @@ impl AaHostSession {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// 在手机发来服务发现请求时选择主屏配置。只有偏好匹配可使用这个可选实例标识。

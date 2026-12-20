@@ -34,6 +34,7 @@ STATE_DIR = Path('/var/lib/aacourier')
 DISCOVERABLE_LEASE = 15
 WPP_TIMEOUT = 30
 AA_HANDSHAKE_TIMEOUT = 20
+SWITCH_GRACE = 30
 
 
 @contextmanager
@@ -168,6 +169,7 @@ class Phones:
         # TCP 已接入只释放引导等待期；身份仍等本次 AA 握手通过。
         self.handshake_until = 0
         self.next_try = 0
+        self.switch_until = 0
         self.last_tried = None
 
     def local(self, path):
@@ -203,8 +205,12 @@ class Phones:
             self.pending = None
             self.last_tried = None
 
+    def can_recall(self, now, tcp):
+        # 只约束主动唤醒。begin 仍接受已授权手机，busy 的 12 秒退避不能缩短换机窗口。
+        return not self.busy(now, tcp) and now >= max(self.next_try, self.switch_until)
+
     def candidate(self, devices, now, tcp):
-        if self.busy(now, tcp) or now < self.next_try:
+        if not self.can_recall(now, tcp):
             return None
         phones = sorted((path for path, props in devices.items()
                          if self.local(path) and self.roles.eligible(path, props, PHONE)),
@@ -232,6 +238,7 @@ class Wireless(dbus.service.Object):
         self.phones = Phones(adapter, self.roles)
         self.car = None
         self.before = None
+        self.switch_token = None
         self.child = None
         self.phone_hint_until = None
         self.connecting = False
@@ -244,6 +251,42 @@ class Wireless(dbus.service.Object):
             return token if endpoint == self.cfg.endpoint else None
         except (OSError, ValueError):
             return None
+
+    def check_switch(self, now):
+        # 同目录改名领取一次，避免读完再 unlink 误删下一场的退出通知。
+        path = self.cfg.runtime_dir / 'aa-switch'
+        claimed = path.with_suffix('.claimed')
+        try:
+            path.replace(claimed)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print('领取换机通知失败：', exc)
+        else:
+            try:
+                endpoint, token = claimed.read_text(encoding='ascii').split()
+                # WPP 子进程可能拖延 tick；只计算剩余时间，之后全用单调时钟。
+                age = time.time() - claimed.stat().st_mtime
+                if (endpoint == self.cfg.endpoint and token == self.session_event()
+                        and 0 <= age < SWITCH_GRACE):
+                    self.switch_token = token
+                    self.phones.switch_until = now + SWITCH_GRACE - age
+                    # 极短的投影可能在两次 tick 之间建立又退出，释放旧 WPP 的 TCP 等待。
+                    if self.before != token:
+                        self.phones.until = 0
+                        self.phones.pending = None
+                    print('手机请求退出或换机，暂停主动召回 30 秒，等待已配对手机接入')
+            except (OSError, ValueError) as exc:
+                print('换机通知无效：', type(exc).__name__)
+            try:
+                claimed.unlink(missing_ok=True)
+            except OSError as exc:
+                print('清理换机通知失败：', exc)
+        if self.switch_token is not None:
+            # 新 AA 握手完成后，旧手机的退出不再影响新会话的掉线恢复。
+            if now >= self.phones.switch_until or self.session_event() != self.switch_token:
+                self.switch_token = None
+                self.phones.switch_until = 0
 
     def clear_phone_hint(self):
         self.phone_hint_until = None
@@ -282,6 +325,7 @@ class Wireless(dbus.service.Object):
             raise Rejected('AA listener not ready')
         if self.car is not None and self.car.child is not None and self.car.owner == str(device):
             raise Rejected('Device is establishing CarPlay')
+        self.check_switch(time.monotonic())
         self.phones.begin(str(device), props, time.monotonic(), tcp)
         self.before = self.session_event()
         self.clear_phone_hint()
@@ -366,6 +410,7 @@ class Wireless(dbus.service.Object):
         if not self.cfg.endpoint:
             return True
         ready, active = tcp_state(self.cfg.endpoint)
+        self.check_switch(now)
         if self.phones.pending is not None:
             event = self.session_event()
             try:
@@ -373,7 +418,7 @@ class Wireless(dbus.service.Object):
             except OSError as exc:
                 print('手机角色记录失败：', exc)
                 self.phones.pending = None
-        if not ready or self.phones.busy(now, active) or self.connecting or now < self.phones.next_try:
+        if not ready or not self.phones.can_recall(now, active) or self.connecting:
             return True
         try:
             # 新手机配对期间不主动召回旧手机。已建立的投影不会被抢走。

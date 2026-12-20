@@ -205,12 +205,15 @@ pub fn run(cfg: Config) -> RunSummary {
         let video_threads = stats.attach(&cfg, &mut session, &hub);
         *state.connected_since.lock().unwrap() = Some(Instant::now());
         // 无线引导进程只用本次新产生的完成事件；监听、SYN 或 WPP 成功都不代表 AA 握手通过。
-        if let (Some(addr), Some(dir)) = (sup.listen_addr(), std::env::var_os("AAC_RUNTIME_DIR")) {
+        let wireless = sup.listen_addr().zip(std::env::var_os("AAC_RUNTIME_DIR")).and_then(|(addr, dir)| {
+            let dir = std::path::PathBuf::from(dir);
             let event = format!("{addr} {}", uuid::Uuid::new_v4());
-            if let Err(e) = crate::identity::publish(&std::path::Path::new(&dir).join("aa-ready"), event.as_bytes(), false) {
+            if let Err(e) = crate::identity::publish(&dir.join("aa-ready"), event.as_bytes(), false) {
                 eprintln!("[aacourier] AA 建链通知失败：{e}");
+                return None;
             }
-        }
+            Some((dir, event))
+        });
         let nth = sup.stats.sessions;
         eprintln!(
             "[aacourier] 会话 #{nth} 建立（{} 个通道待开）",
@@ -229,6 +232,14 @@ pub fn run(cfg: Config) -> RunSummary {
             None => FOREVER,
         };
         let report = session.run(budget);
+        // 在释放 TCP 之前通知，避免引导进程先看到空闲而召回旧手机。
+        if report.end == SessionEnd::UserDisconnect {
+            if let Some((dir, event)) = wireless {
+                if let Err(e) = crate::identity::publish(&dir.join("aa-switch"), event.as_bytes(), false) {
+                    eprintln!("[aacourier] AA 换机通知失败：{e}");
+                }
+            }
+        }
         drop(session);
         drop(online);
         // 旧视频出口不得跨过清空边界，把旧手机的 SPS 留给新会话。

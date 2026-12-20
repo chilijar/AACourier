@@ -328,6 +328,8 @@ pub struct PhoneObs {
     pub channels_opened: Vec<u8>,
     /// 已应答的 ping 数。
     pub pings_answered: usize,
+    /// 加密控制通道上收到的 ByeByeResponse 消息体。
+    pub goodbye_responses: Vec<Vec<u8>>,
     /// 收到的 ACK：(通道, 会话号, ack 字段)，以手机视角检查音频流控。
     pub acks: Vec<(u8, u64, u64)>,
     pub sensor_responses: usize,
@@ -409,7 +411,21 @@ impl MockPhone {
     /// 以"手机连入宿主监听"形态跑一轮：本端作 TCP 客户端连到 `hu`，随后
     /// 仍扮演协议上的手机侧（盒子无线形态的连接方向）。
     pub fn connect_to(&self, hu: SocketAddr) {
-        let stream = TcpStream::connect(hu).expect("connect to HU listener");
+        self.connect_when_ready(hu, Duration::ZERO);
+    }
+
+    /// 与守护进程并发启动，监听建立之前的连接拒绝允许重试；不额外开探测连接。
+    pub fn connect_when_ready(&self, hu: SocketAddr, timeout: Duration) {
+        let start = Instant::now();
+        let stream = loop {
+            match TcpStream::connect(hu) {
+                Ok(stream) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && start.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("connect to HU listener: {e}"),
+            }
+        };
         stream.set_nodelay(true).expect("nodelay");
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || handle_connection(stream, &inner));
@@ -655,6 +671,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                 inner.obs.lock().unwrap().acks.push((channel, sid, ack));
             }
             (1, SENSOR_RESPONSE) => inner.obs.lock().unwrap().sensor_responses += 1,
+            (0, 16) => inner.obs.lock().unwrap().goodbye_responses.push(body),
             (0, PING_RESPONSE) => inner.obs.lock().unwrap().pings_answered += 1,
             (3, 0x8003) => inner.obs.lock().unwrap().key_binding_responses.push((channel, body)),
             (3, INPUT_REPORT) => inner.obs.lock().unwrap().input_reports += 1,

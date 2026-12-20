@@ -272,6 +272,83 @@ class PhoneHintTest(unittest.TestCase):
             self.wireless.NewConnection(device, Mock(**{'take.side_effect': local.detach}), {},
                                         sender=self.wireless.bluez)
 
+    def switch_event(self, event=None, age=0):
+        ready = self.path.with_name('aa-ready')
+        ready.write_text(f'{self.wireless.cfg.endpoint} first')
+        switch = self.path.with_name('aa-switch')
+        switch.write_text(ready.read_text() if event is None else event)
+        self.enterContext(patch('bluez_aa.time.time', return_value=switch.stat().st_mtime + age))
+        return switch
+
+    @patch('bluez_aa.devices', return_value={A: OK})
+    def test_switch_waits_from_goodbye_not_poll_then_restarts_recall(self, devices):
+        self.interface.Get.return_value = False  # 不在新配对窗口
+        switch = self.switch_event(age=3)
+        self.clock.return_value = 103
+        self.wireless.tick()
+        self.assertFalse(switch.exists())
+        self.assertEqual(self.wireless.phones.switch_until, 130)
+        self.assertTrue(self.wireless.phones.busy(104, True))  # 旧连接正在收尾
+        self.clock.return_value = 129.99
+        self.wireless.tick()
+        devices.assert_not_called()
+        self.clock.return_value = 130
+        self.wireless.tick()
+        self.interface.Connect.assert_called_once()
+
+    def test_incoming_wpp_before_tick_can_switch_but_not_preempt(self):
+        switch = self.switch_event()
+        self.clock.return_value = 100
+        self.connect(B)
+        self.assertFalse(switch.exists())
+        with self.assertRaises(Rejected):
+            self.connect(A)
+        self.popen.return_value.poll.return_value = 0
+        self.popen.return_value.returncode = 0
+        self.clock.return_value = 101
+        self.wireless.tick()
+        self.assertEqual(self.wireless.phones.switch_until, 130)
+        self.tcp.return_value = (True, True)
+        self.clock.return_value = 102
+        self.wireless.tick()
+        self.assertEqual(self.wireless.phones.switch_until, 130)  # TCP 不能代替握手
+        self.path.with_name('aa-ready').write_text(f'{self.wireless.cfg.endpoint} second')
+        self.clock.return_value = 103
+        self.wireless.tick()
+        self.assertEqual(self.wireless.phones.switch_until, 0)
+        self.assertTrue(self.wireless.roles.preferred(B, PHONE))
+        with self.assertRaises(Rejected):
+            self.connect(A)
+        self.assertEqual(self.wireless.phones.candidate({B: OK}, 115, False), B)
+
+    def test_short_session_releases_wpp_wait_and_failed_takeover_keeps_grace(self):
+        self.connect(A)
+        self.popen.return_value.poll.return_value = 0
+        self.popen.return_value.returncode = 0
+        self.clock.return_value = 1
+        self.wireless.tick()
+        self.switch_event()
+        self.clock.return_value = 2
+        self.connect(B)  # A 在两次 tick 之间已投影又退出
+        self.popen.return_value.poll.return_value = 1
+        self.popen.return_value.returncode = 1
+        self.clock.return_value = 3
+        self.wireless.tick()
+        self.assertIsNone(self.wireless.phones.candidate({A: OK}, 31, False))
+        self.assertEqual(self.wireless.phones.candidate({A: OK}, 32, False), A)
+
+    def test_stale_switch_never_delays_ordinary_reconnect(self):
+        for event, age in [('10.0.0.2:5277 first', 0), ('10.0.0.1:5277 old', 0),
+                           ('malformed', 0), (None, 30), (None, -1)]:
+            with self.subTest(event=event, age=age):
+                switch = self.switch_event(event, age)
+                self.wireless.tick()
+                self.assertFalse(switch.exists())
+                self.assertEqual(self.wireless.phones.switch_until, 0)
+        self.wireless.phones.busy(20, True)
+        self.assertIsNone(self.wireless.phones.candidate({A: OK}, 31, False))
+        self.assertEqual(self.wireless.phones.candidate({A: OK}, 32, False), A)
+
     def test_hint_is_private_atomic_uuid_before_wpp_and_survives_success_window(self):
         hint = str(uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:02:00:00:00:00:05dev_01_02_03_04_05_06'))
         old_inode = self.path.stat().st_ino
