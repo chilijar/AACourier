@@ -79,6 +79,8 @@ class Accessory(dbus.service.Object):
         self.add_to_connection(wireless.bus, CAR_INCOMING_PATH)
         self.wireless = wireless
         self.shared = shared
+        # iAP2 DeviceUUIDUpdate 在连续的蓝牙重连间保持一致；独立于 HomeKit 配对身份。
+        self.device_uuid = str(uuid.uuid4()).upper()
         self.data = bytearray()
         self.credentials_received = False
         self.bus = wireless.bus
@@ -112,7 +114,8 @@ class Accessory(dbus.service.Object):
             command = [self.wireless.cfg.iap2]
             if path == CAR_INCOMING_PATH:
                 command.append('--start-session' if self.shared else '--identify-first')
-            self.child = subprocess.Popen(command, stdin=fd, stdout=subprocess.PIPE)
+            self.child = subprocess.Popen(command, stdin=fd, stdout=subprocess.PIPE,
+                                          env={**os.environ, 'AAC_IAP2_DEVICE_UUID': self.device_uuid})
             self.data.clear()
             self.credentials_received = False
             if self.shared and incoming:

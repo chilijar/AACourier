@@ -14,9 +14,11 @@
 use rgi::msg::msg_id as rgi_msg_id;
 use rgi::tlv::{parse_groups, utf8_lossy};
 
-/// 认证面消息 ID（0xAA0x，Device/手机发出为主）。
+/// 设备信息与认证消息 ID。
 pub mod msg_id {
-    /// RequestAuthenticationCertificate — 手机→车机，1 参数。
+    /// DeviceUUIDUpdate — 手机→车机，参数 0 为 UUID 字符串。
+    pub const DEVICE_UUID_UPDATE: u16 = 0x4E0C;
+    /// RequestAuthenticationCertificate — 手机→车机，可选的序列号请求标志。
     pub const REQUEST_AUTH_CERT: u16 = 0xAA00;
     /// AuthenticationCertificate — 车机→手机，1 参数。
     pub const AUTH_CERT: u16 = 0xAA01;
@@ -186,11 +188,9 @@ fn parse_rg_component(val: &[u8]) -> RgiComponent {
 
 use rgi::tlv::TlvBuf;
 
-/// 0xAA00 RequestAuthenticationCertificate 体：pid 0 = 认证类型（0）。
+/// 0xAA00 请求完整证书时用空体。pid 0 是存在性标志，写入零值仍会让 BMW 回 0xAA06 序列号。
 pub fn build_request_cert() -> Vec<u8> {
-    let mut t = TlvBuf::new();
-    t.push_u8(0, 0);
-    t.into_bytes()
+    Vec::new()
 }
 
 /// 0xAA02 RequestAuthenticationChallengeResponse 体：pid 0 = 挑战字节。

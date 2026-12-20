@@ -111,3 +111,46 @@ pub async fn find_carplay_car(iface: &str, timeout: Duration) -> Result<CarEndpo
             timeout,
         })
 }
+
+/// 仅在车侧接口的本机地址发布手机控制服务；随车机会话一起撤销。
+pub struct ControlService {
+    _entry: catplay_bonjour::BonjourEntryHandle,
+    _server: catplay_tokio::TcpServer<catplay_carplay::ctrl::CarPlayCtrlSession>,
+}
+
+impl ControlService {
+    /// 等已选车机的控制邀请。邀请只决定连接时机，不替代 HomeKit 验证。
+    pub async fn invited(
+        iface: &str,
+        local: std::net::IpAddr,
+        bluetooth_id: &str,
+        peer: std::net::IpAddr,
+    ) -> std::io::Result<Self> {
+        use catplay_carplay::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlSession};
+        use catplay_util::{mpsc, EventSleeper};
+        let listener = std::net::TcpListener::bind((local, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let (tx, mut rx) = mpsc::unbounded();
+        let server = catplay_tokio::TcpServer::new_with_listeners(vec![listener], move |addr| {
+            if addr.ip() == peer {
+                CarPlayCtrlSession::with_invite_sender(tx.clone())
+            } else {
+                CarPlayCtrlSession::new().0
+            }
+        })?;
+        let bonjour = Bonjour::with_iface(iface, BonjourType::Ipv4)?;
+        let entry = bonjour.register::<CarPlayCtrlBonjourEntry>(
+            CarPlayCtrlBonjourEntry {
+                id: bluetooth_id.to_owned(),
+                srcvers: catplay_carplay::common::AIRPLAY_TX_SDK_VERSION.into(),
+            },
+            "aacourier.local.", "AACourier", port, &[local],
+        )?;
+        eprintln!("[aacourier] 已发布 CarPlay Control，等待车机邀请");
+        rx.sleep().await;
+        rx.take().ok_or_else(|| std::io::Error::other("CarPlay Control 已关闭"))?;
+        eprintln!("[aacourier] 已收到车机 CarPlay Control 邀请");
+        Ok(Self { _entry: entry, _server: server })
+    }
+}

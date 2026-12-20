@@ -70,7 +70,12 @@ fn main() -> io::Result<()> {
     let mut rx = io::stdin().lock();
     let mode = std::env::args().nth(1);
     let start_session = mode.as_deref() == Some("--start-session");
-    let mut session = CourierSession::wireless_bootstrap(start_session || mode.as_deref() == Some("--identify-first"));
+    let auth_v3 = start_session || mode.as_deref() == Some("--identify-first");
+    let auth_first = start_session && std::env::var("AAC_IAP2_AUTH_FIRST").as_deref() == Ok("1");
+    let mut session = CourierSession::wireless_bootstrap_with_order(auth_v3 && !auth_first, auth_v3);
+    if let Ok(uuid) = std::env::var("AAC_IAP2_DEVICE_UUID") {
+        session.set_device_uuid(uuid);
+    }
     let cfg = receive_wifi(&mut rx, &mut tx, &mut session)?;
     let mut socket = io::stdout().lock();
     let security = match cfg.security {

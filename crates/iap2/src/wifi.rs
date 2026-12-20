@@ -12,6 +12,8 @@ use rgi::tlv::{parse_groups, utf8_lossy};
 
 /// 无线配对面消息 ID。
 pub mod msg_id {
+    /// WirelessCarPlayUpdate — 手机→车机，报告无线 CarPlay 可用状态。
+    pub const WIRELESS_CARPLAY_UPDATE: u16 = 0x4E0D;
     /// RequestAccessoryWiFiConfigurationInformation — 手机→车机，空体。
     pub const REQUEST_WIFI_CONFIG: u16 = 0x5702;
     /// AccessoryWiFiConfigurationInformation — 车机→手机，WiFi 凭据。
@@ -82,6 +84,13 @@ pub fn parse_wifi_config(body: &[u8]) -> Option<WifiConfig> {
 }
 
 use rgi::tlv::TlvBuf;
+
+/// 0x4E0D：参数 0 是一字节状态枚举，1 = Available。
+pub fn build_wireless_carplay_update() -> Vec<u8> {
+    let mut body = TlvBuf::new();
+    body.push_u8(0, 1);
+    body.into_bytes()
+}
 
 /// 0x5702 请求体：空。
 pub fn build_request_wifi_config() -> Vec<u8> {

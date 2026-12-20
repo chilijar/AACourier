@@ -234,26 +234,46 @@ class RolesTest(unittest.TestCase):
         cfg = Mock(iface='testwifi', courier='/test/aacourier', aa_port=5277)
         shared = object.__new__(SharedWifi)
         shared.cfg = cfg
+        shared.wireless = Mock(roles=Roles('02:00:00:00:00:02'))
+        shared.wireless.car.device_uuid = 'A5228B06-6704-4B50-9F84-3F84F6401817'
         shared.nic, shared.active = '/nic', '/active'
         shared.network_pending = False
         shared.retry_at = 0
         shared.join_deadline = float("inf")
-        shared.expect_endpoint = True
+        shared.hint_deadline = float("inf")
+        shared.profile_id = "car-profile"
         shared.hint = None
         shared.child = shared.endpoint = shared.running_target = None
         shared.ssid = 'lab'
         shared.key = Path('/run/test/key')
         cfg.state_dir = Path('/var/lib/test')
-        cfg.runtime_dir = Path('/run/test')
+        cfg.runtime_dir = Path(self.enterContext(TemporaryDirectory()))
         values = {('/nic', NM + '.Device', 'ActiveConnection'): '/active',
                   ('/active', NM + '.Connection.Active', 'State'): 2,
                   ('/active', NM + '.Connection.Active', 'Ip4Config'): '/address',
                   ('/address', NM + '.IP4Config', 'AddressData'): [{'address': '192.0.2.40', 'prefix': 24}],
+                  ('/nic', NM + '.Device.Wireless', 'HwAddress'): '02:00:00:00:00:03',
                   ('/nic', NM + '.Device.Wireless', 'ActiveAccessPoint'): '/ap',
                   ('/ap', NM + '.AccessPoint', 'HwAddress'): '02:00:00:00:00:01'}
         shared.props = lambda path: Mock(**{'Get.side_effect': lambda iface, prop: values[path, iface, prop]})
         shared.update()
         popen.assert_not_called()
+        shared.hint_deadline = 0
+        shared.update()
+        auto = popen.call_args.args[0]
+        self.assertEqual(auto[auto.index('--car') + 1], 'auto')
+        self.assertEqual(auto[auto.index('--car-iface') + 1], 'testwifi')
+        self.assertIn('/var/lib/test/pairing-mdns-car-profile', auto)
+        env = popen.call_args.kwargs['env']
+        self.assertEqual(env['AAC_IAP2_DEVICE_UUID'], shared.wireless.car.device_uuid)
+        self.assertEqual(env['AAC_CAR_LOCAL_IP'], '192.0.2.40')
+        self.assertEqual(env['AAC_CAR_BT_ID'], '02:00:00:00:00:02')
+        self.assertEqual(env['AAC_CAR_WIFI_ID'], '02:00:00:00:00:03')
+        self.assertEqual(shared.active, '/active')
+        shared.child.poll.return_value = None
+        shared.retry_at = 0
+        shared.update()
+        popen.assert_called_once()
         shared.set_endpoint(bytes([192, 0, 2, 42, 0x1b, 0x58]))
         shared.update()
         args = popen.call_args.args[0]

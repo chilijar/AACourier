@@ -5,10 +5,59 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import uuid
 
 import dbus
 
 from bluez_car import NM, NM_PATH, PROPS, wifi_settings
+
+
+# BMW 首配从经典蓝牙 EIR 识别手机侧 CarPlay；这不是 RFCOMM 端点。
+CARPLAY_PHONE = uuid.UUID('2d8d2466-e14d-451c-88bc-7301abea291a')
+
+
+def phone_advertised(reply):
+    # hcitool 偶尔先读到其他异步事件，必须核对 HCI Command Complete 和操作码。
+    _, sep, payload = reply.lower().partition('0x0e plen 245')
+    if not sep:
+        return None
+    data = bytes.fromhex(payload)
+    if len(data) != 245 or data[1:4] != b'\x51\x0c\x00':
+        return None
+    fields = data[5:]
+    while fields and fields[0]:
+        size = fields[0]
+        if size >= len(fields):
+            return None
+        if fields[1] in (6, 7):
+            if (size - 1) % 16:
+                return None
+            for offset in range(2, size + 1, 16):
+                if fields[offset:offset + 16] == CARPLAY_PHONE.bytes[::-1]:
+                    return True
+        fields = fields[size + 1:]
+    return False
+
+
+def management_command(args):
+    # Bookworm 的 btmgmt 在 systemd 的 /dev/null 上可能收到 EOF，发出命令后
+    # 以 0 退出却没等到 MGMT 确认。保持一个空的管道直到命令结束，不读取终端。
+    reader, writer = os.pipe()
+    try:
+        return subprocess.run(args, stdin=reader, capture_output=True, text=True, check=True, timeout=2)
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def ensure_phone_advertised(adapter):
+    reply = subprocess.run(['hcitool', '-i', adapter, 'cmd', '0x03', '0x0051'], capture_output=True,
+                           text=True, timeout=2, check=True)
+    present = phone_advertised(reply.stdout)
+    if present is False:
+        management_command(['btmgmt', '-i', adapter.removeprefix('hci'), 'add-uuid', str(CARPLAY_PHONE), '0'])
+        # 下一次 tick 回读；只有明确缺少时才添加，绝不清空已有 UUID。
+    return present is True
 
 
 class SharedWifi:
@@ -27,6 +76,8 @@ class SharedWifi:
         self.retry_at = 0
         self.key = None
         self.ssid = ''
+        self.eir_try = 0
+        self.eir_ready = False
 
     def props(self, path):
         return dbus.Interface(self.wireless.bus.get_object(NM, path), PROPS)
@@ -58,12 +109,14 @@ class SharedWifi:
             raise
         self.profile_id = profile_id
         self.network_pending = True
-        self.expect_endpoint = expect_endpoint
         self.ssid = bytes(settings['802-11-wireless']['ssid']).decode()
         self.key = key
         self.hint = None
-        self.retry_at = time.monotonic() + 3
-        self.join_deadline = time.monotonic() + 45
+        now = time.monotonic()
+        self.retry_at = now + 3
+        self.join_deadline = now + 45
+        # DiPlay 的 0x4301 通常与凭据同时到达；BMW 只在车侧 Wi-Fi 上发布 Bonjour。
+        self.hint_deadline = now + 5 if expect_endpoint else now
 
     def set_endpoint(self, payload):
         self.hint = (ipaddress.IPv4Address(payload[:4]), int.from_bytes(payload[4:], 'big'))
@@ -97,6 +150,16 @@ class SharedWifi:
                 pass
 
     def tick(self):
+        now = time.monotonic()
+        if now >= self.eir_try:
+            try:
+                ready = ensure_phone_advertised(self.cfg.adapter)
+                if ready and not self.eir_ready:
+                    print('已确认 CarPlay 手机侧蓝牙广播')
+                self.eir_ready = ready
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.eir_ready = False
+            self.eir_try = now + (120 if self.eir_ready else 10)
         if self.active is None:
             return True
         try:
@@ -127,9 +190,7 @@ class SharedWifi:
         bssid = self.props(ap).Get(NM + '.AccessPoint', 'HwAddress')
         endpoint = f'{host.ip}:{self.cfg.aa_port}'
         target = 'auto'
-        if self.expect_endpoint and not self.hint:
-            if time.monotonic() >= self.join_deadline:
-                raise ValueError('未收到车侧 StartSession')
+        if not self.hint and time.monotonic() < self.hint_deadline:
             return
         if self.hint:
             ip, port = self.hint
@@ -138,12 +199,24 @@ class SharedWifi:
             target = f'{ip}:{port}'
         if self.child is None or self.child.poll() is not None or (endpoint, target) != (self.endpoint, self.running_target):
             self.stop_courier()
+            # mDNS 是多候选发现，按已绑定的蓝牙车机隔离 HomeKit 存储，
+            # 不让显式端点台架的历史配对阻止另一台车首次发现。
+            pairing = 'pairing' if self.hint else f'pairing-mdns-{self.profile_id}'
             command = [self.cfg.courier, '--link', f'listen/{endpoint}', '--car', target,
-                       '--car-forward', '--car-pairing', str(self.cfg.state_dir / 'pairing')]
+                       '--car-forward', '--car-pairing', str(self.cfg.state_dir / pairing)]
             if target == 'auto':
                 command.extend(['--car-iface', self.cfg.iface])
-            self.child = subprocess.Popen(command, env={**os.environ,
-                                                        'AAC_RUNTIME_DIR': str(self.cfg.runtime_dir)})
+            # 同一台设备在蓝牙和 AirPlay 两条 iAP2 链路上必须使用同一个 UUID。
+            env = {**os.environ, 'AAC_RUNTIME_DIR': str(self.cfg.runtime_dir),
+                   'AAC_IAP2_DEVICE_UUID': self.wireless.car.device_uuid, 'AAC_CAR_PROFILE': self.profile_id}
+            if target == 'auto':
+                env['AAC_CAR_LOCAL_IP'] = str(host.ip)
+                env['AAC_CAR_BT_ID'] = self.wireless.roles.controller
+                env['AAC_CAR_WIFI_ID'] = str(dev.Get(NM + '.Device.Wireless', 'HwAddress'))
+            # 清理上次非正常退出留下的就绪标记，避免系统重用 PID 时误判。
+            for name in ('aa-online', 'car-online', 'aa-ready', 'aa-switch'):
+                (self.cfg.runtime_dir / name).unlink(missing_ok=True)
+            self.child = subprocess.Popen(command, env=env)
             self.endpoint, self.running_target = endpoint, target
             self.retry_at = time.monotonic() + 2
         self.cfg.endpoint = endpoint

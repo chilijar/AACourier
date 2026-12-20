@@ -1,5 +1,13 @@
 --- a/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
 +++ b/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
+@@ -371,5 +371,5 @@
+         let mut req = InitialSetup {
+-            device_id: "ff:ee:dd:cc:bb:aa".into(),
++            device_id: std::env::var("AAC_CAR_BT_ID").unwrap_or_else(|_| "ff:ee:dd:cc:bb:aa".into()),
+             features: controller_features.clone(),
+-            mac_address: "aa:bb:cc:dd:ee:ff".into(),
++            mac_address: std::env::var("AAC_CAR_WIFI_ID").unwrap_or_else(|_| "aa:bb:cc:dd:ee:ff".into()),
+             model: AIRPLAY_TX_IOS_MODEL.into(),
 @@ -541,6 +541,5 @@
              RtspTransmitterEvent::Connected => {
 -                debug!("Connected - starting pairing flow");
@@ -37,3 +45,33 @@
 -        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
 +        bool i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
          seq tuple tuple_struct map unit_struct identifier
+--- a/vendor/catplay/carplay/catplay_carplay/src/msg/info.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/msg/info.rs
+@@ -134,2 +134,4 @@
+         pub edid: Option<PlistByteArray>,
++        // BMW MGU-43 omits input capability flags on secondary displays.
++        #[serde(default)]
+         pub features: DisplayFeature,
+--- a/vendor/catplay/core/catplay_iap2_link/src/link_layer.rs
++++ b/vendor/catplay/core/catplay_iap2_link/src/link_layer.rs
+@@ -351,2 +351,7 @@
+         let now = self.clock.now();
++        // A reliable AirPlay tunnel may negotiate zero timer and zero retries.
++        // Keep ACK/window accounting, but do not schedule an instant retransmission.
++        if self.local_lsp.retransmission_timeout == 0 && self.local_lsp.max_retransmissions == 0 {
++            return Some(packet.into());
++        }
+         let timeout = now + Duration::from_millis(self.local_lsp.retransmission_timeout.into());
+@@ -804,4 +809,9 @@
+-        if self.pending_ack.unacked_packets == 0 {
+-            self.pending_ack.deadline = Some(self.clock.now() + Duration::from_millis(self.local_lsp.ack_timeout.into()));
++        // BMW AirPlay: all four zero parameters disable standalone ACK scheduling.
++        // Data still acknowledges peer_seq; negotiation and duplicate ACKs are independent.
++        let lsp = &self.local_lsp;
++        if (lsp.retransmission_timeout, lsp.max_retransmissions, lsp.ack_timeout, lsp.max_ack) != (0, 0, 0, 0) {
++            if self.pending_ack.unacked_packets == 0 {
++                self.pending_ack.deadline = Some(self.clock.now() + Duration::from_millis(lsp.ack_timeout.into()));
++            }
++            self.pending_ack.unacked_packets += 1;
+         }
+-        self.pending_ack.unacked_packets += 1;
