@@ -52,17 +52,25 @@ async fn real_ch2_fixture_replay_to_screen() {
         .await
         .expect("connect");
     let (tx, rx) = tokio::sync::mpsc::channel::<VideoEvent>(16);
-    let feeder = tokio::spawn(async move {
+    // 发送队列清空不等于车侧已经消费。保留 tx，避免源尽触发 TEARDOWN 时截断在途帧。
+    let feed = async {
         for ev in events {
-            if tx.send(ev).await.is_err() {
-                break;
-            }
+            tx.send(ev).await.expect("视频泵提前结束");
         }
-    });
-    let report = video::run_video(&session, rx, VideoRelayConfig::default(), TIMEOUT)
+        tokio::time::timeout(TIMEOUT / 2, async {
+            while car.report().screen.frames < total_frames {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("run_video");
-    feeder.await.unwrap();
+        .unwrap_or_else(|_| panic!("等待车侧收齐 {total_frames} 帧超时: {:?}", car.report().screen));
+        drop(tx);
+    };
+    let (report, ()) = tokio::join!(
+        video::run_video(&session, rx, VideoRelayConfig::default(), TIMEOUT),
+        feed,
+    );
+    let report = report.expect("run_video");
     drop(session);
 
     // ③ 手机侧对账：全部事件入泵、零丢弃
@@ -72,15 +80,14 @@ async fn real_ch2_fixture_replay_to_screen() {
     assert_eq!(report.frames_skipped, 0, "不应丢帧: {report:?}");
     assert!(report.bytes_pushed > 4000, "帧字节量: {report:?}");
 
-    // ④ 车侧对账：labcar 屏幕流收流（收尾在途帧给 500ms 缓冲）
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // ④ 车侧对账：完整回放在同一条屏幕流上到达。
     let rep = car.report();
-    assert!(rep.screen_opened >= 1, "open_screen 应被调用");
+    assert_eq!(rep.screen_opened, 1, "回放期间不应重建屏幕流");
     let s = &rep.screen;
     assert_eq!(s.config_wh, Some((800, 480)), "配置宽高: {s:?}");
     assert_eq!(s.annexb_errors, 0, "结构违规: {s:?}");
-    assert!(s.frames >= total_frames / 2, "车侧帧数（含在途容差）: {s:?}");
-    assert!(s.keyframes >= 1, "车侧关键帧: {s:?}");
+    assert_eq!(s.frames, total_frames, "车侧帧数: {s:?}");
+    assert_eq!(s.keyframes, total_keyframes, "车侧关键帧: {s:?}");
     assert!(s.bytes > 2000, "车侧字节量: {s:?}");
 
     drop(car);
