@@ -6,24 +6,27 @@ AACourier 是运行在 Linux 开发板上的 **Android Auto → CarPlay 转接�
 
 ## 当前状态
 
-**Radxa Zero 3W 已跑通台架链路。** H.264 画面原样转发，无需视频转码。
+**Radxa Zero 3W 已在 BMW MGU-43 实车显示 AA 主屏，旋钮可用。** 主屏按车机尺寸和协商能力自动选择 H.264 或 HEVC，无需视频转码。
 
 | 验证项目 | 已验证的范围 |
 |---|---|
 | 无线 AA、冷启动与换机 | Zero 3W + Galaxy S22/S25：保留两台手机的配对，现有投影不会被另一台手机的普通蓝牙连接抢占；退出后可换机。断电启动后自动恢复无线 AA，也实测了手机晚到。 |
 | 长时投影 | S25 双屏加媒体持续约 14 分钟；S22 双屏持续约 48 分钟，两轮均无中途重连。 |
 | 车机蓝牙引导 | 支持盒子主动连车机 `…caff`，也支持车机主动连盒子 `…cafe`。拨号方向不决定身份；由配件识别和 `0x5702` / `0x5703` 交换确认车侧角色，AirPlay 身份另由 HomeKit 验证。 |
-| 共享 Wi-Fi | Moto 上的 DiPlay 通过蓝牙 iAP2 交付家庭 Wi-Fi 凭据，Zero 3W 未手动选网即可入网。S22 使用同一网络接入 AA，Moto 实际显示主屏；点开 AA 应用列表已验证线上 HID 报文和返向输入。 |
+| 共享 Wi-Fi | Moto 上的 DiPlay 通过蓝牙 iAP2 交付家庭 Wi-Fi 凭据，Zero 3W 未手动选网即可入网。S22 使用同一网络接入 AA，Moto 实际显示主屏；点开 AA 应用列表已验证线上 HID 报文和反向输入。 |
+| BMW 无线 CarPlay | 实车 iAP2 自动交付 Wi-Fi 凭据、Bonjour 邀请、旋钮回传已验证。中控以 1920×558 正常显示 AA；尝试 4K H.264 时手机拒绝配置，中控黑屏，仪表跳动原因待查。车机已订阅导航，HUD 实际渲染待验，见[实车记录](docs/zero-3w.md#bmw-mgu-43-实车记录阶段性)。 |
+| 原生尺寸实验 | S22 实车日志确认 AA 拒绝 4K H.264。工作室 S22 通过 USB 输出 4K HEVC，无转码裁剪到 2732×794，开发机实验室车机收到全部 367 帧；Zero 3W 另用合成视频验证回环。BMW 的 HEVC 支持待验。 |
 | 仪表、声音和 HUD | 同板实验室车机验证过双屏、媒体和导航音频、路线信件及中途接入。仪表需要车机支持第二路显示；HUD 车道数据尚未在手机侧取得。 |
 
-**待验收：**共享 Wi-Fi 服务的完整冷启动、真实车机、双无线并发、长时高负载、整卡镜像和只读根部署。
+**待验收：** 实车 HEVC 解码、画面稳定性、触摸、音频、仪表和 HUD；共享 Wi-Fi 完整冷启动、无线退出时的换机宽限期、双无线并发、长时高负载、整卡镜像和只读根部署。
 
-## 台架硬件
+## 实测硬件
 
 | 设备 | 实验用途 |
 |---|---|
 | **Radxa Zero 3W（RK3566、1 GB RAM、无 eMMC）** | 从 microSD 启动，运行 Radxa 官方 Debian Bookworm b1；板载 AIC8800D80 提供蓝牙与 Wi-Fi。 |
 | **Samsung Galaxy S22 / S25** | Android Auto 真机，分别验证无线建链、长时投影和双机换机。 |
+| **BMW Group MGU-43** | 无线 CarPlay 实车，主屏 2732×794。 |
 | **Motorola Moto X40（XT2301-5）** | 运行 DiPlay，作为无线 CarPlay 车机模拟器，接收主屏画面并回传触摸。 |
 | **家庭双频 Wi-Fi 路由器** | 共享网络台架使用其 5 GHz Wi-Fi，Zero 3W 由车侧 iAP2 凭据引导入网。 |
 | **RTL8153 USB 千兆以太网适配器** | 接 Zero 3W 的 USB-C 2（Host），提供独立有线 SSH；USB-C 1 给板子供电。 |
@@ -36,10 +39,14 @@ AACourier 是运行在 Linux 开发板上的 **Android Auto → CarPlay 转接�
 
 - **独立网络**：用 [`scripts/cross-aarch64.sh`](scripts/cross-aarch64.sh) 构建；手机侧由盒子
   开 AP，车侧可用独立 Wi-Fi。完成一次配对后，由 systemd 启动并维护两侧连接。
-- **DiPlay 共享网络台架**：用 [`scripts/build-diplay-aarch64.sh`](scripts/build-diplay-aarch64.sh)
+- **DiPlay / BMW 共享 Wi-Fi**：用 [`scripts/build-diplay-aarch64.sh`](scripts/build-diplay-aarch64.sh)
   构建，按部署指南运行 [`deploy/install-shared.sh`](deploy/install-shared.sh)。车侧 iAP2
-  交付凭据后才加入 Wi-Fi，端点来自 `0x4301` 或 mDNS；AA 使用 DHCP 地址和当前 AP 的
+  交付凭据后才加入 Wi-Fi，优先用 `0x4301` 的端点，缺失时转用 mDNS；AA 使用 DHCP 地址和当前 AP 的
   BSSID。无需在配置里填写手机或车机的名字、MAC、IP 或端口。
+
+**共享模式的连接与兼容性**：手机或车机任一端未就绪时，盒子持续可发现；两端就绪后隐藏，已配对设备仍可重连。手机明确发出退出或换机请求时，盒子暂停主动召回 30 秒，期间已配对手机可直接连入；普通掉线按原节奏恢复。添加新设备另开 120 秒配对窗口。
+
+高分辨率主屏只在车机明确接受 HEVC 时使用它，启动失败逐级降档，稳定后按车机与手机组合记忆。手动兼容模式和状态检查见[部署指南](docs/zero-3w.md#自动选码与断链可发现)。
 
 **开发验证**：准备 Rust 和 `protoc` 后运行 `cargo test --workspace`。全仓测试不需要模拟器；
 可使用实验室车机和独立假手机验证协议。

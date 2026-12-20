@@ -3,7 +3,7 @@
 ## 项目上下文
 
 项目代号 **AACourier**（安卓世界往 CarPlay 世界送信的信使；中控屏画面是它送的
-第一类货，HUD 箭头是新增的一类）。使命：让 AA→CarPlay 转接手机 App 获得 CarPlay
+第一类货，HUD 箭头是新增的一类）。使命：让 AA→CarPlay 转接盒子获得 CarPlay
 的**导航元数据通路**——设备扮演 iPhone 角色，向车机的 iAP2 会话发送 Route Guidance
 （RGI，0x5200–0x5204）消息，使车机 HUD/仪表渲染转向指引；数据源来自 Android 侧
 （Android Auto Trip，正道 = 本机 aa-host 直达）。
@@ -11,14 +11,10 @@
 命名层次：项目 = AACourier；核心组件（tx 栈 + RGI 发送器）= **Courier**；RGI 消息
 族在注释/文档里的昵称 = **信件（letter）**。
 
-当前阶段：**pi 类 Linux 开发板形态**（2026-12-13 转向）。第一步 = AA 无感建链 +
-接收能力（常驻守护进程 `aacourier`，**已完成并在模拟器真机链路验收**）；
-第二步 = CarPlay 通道，分两段：第一段 = 连线（守护进程以手机角色连车机，
-建立 AirPlay 会话并完成 iAP2 控制隧道握手，配对记录落盘、断线重连，`--car`
-开启，**已完成并在实验室车机验证**，不发送媒体和信件）；第二段 = 把四路
-出口接到这条会话上——主屏画面、仪表画面、声音、导航信件、车机输入回传已接入
-（`--car-forward`，**已在实验室车机验证**；仪表画面要求车机有第二块屏）。1a/1b/1c 的实验室闭环
-（固定信件 / 假导航回放 / 真数据上 HUD）见 PLAN.md。
+当前阶段：**pi 类 Linux 开发板上的无线桥接**。Zero 3W 已用 S22/S25 验证无线 AA、
+双机绑定与不抢占换机。`--car-forward` 在实验室车机验证了双屏、声音、导航信件和输入；
+BMW MGU-43 实车已确认 H.264 主屏显示和旋钮操作，收到导航订阅。HEVC、自动降档和
+主动换机宽限期的验收范围见 `docs/zero-3w.md`，下一步见 `PLAN.md` 的「pi 板形态续点」。
 
 ## 技术栈
 
@@ -61,6 +57,7 @@ crates/
 │              #   carlink.rs = CarPlay 连线（定位车机 / 配对记录落盘 +
 │              #   /pair-verify 快路径 / iAP2 握手 / 会话保持 / 断线重连 /
 │              #   会话上的转发泵）；cluster.rs = 仪表屏声明跟随车机的协调；
+│              #   video_policy.rs = 主屏选码、启动失败降档与手机/车机组合偏好；
 │              #   forward.rs = AA 侧出口 → 车机会话的桥
 │              #   （留存编码配置、车机中途接入时请手机补发关键帧；仪表画面在
 │              #   车机有第二块屏时另起一个转发泵送到 CarPlay 的第二路屏幕）
@@ -243,7 +240,10 @@ crates/
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
 scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-cargo test --workspace            # 全仓测试（当前 282 项；零模拟器依赖）
+scripts/build-diplay-aarch64.sh   # DiPlay / BMW 共享模式，在临时源码副本应用兼容补丁
+scripts/build-diplay-aarch64.sh --test-link  # 回归 AirPlay iAP2 全零计时参数
+cargo test --workspace            # 全仓测试（零模拟器依赖）
+/usr/bin/python3 -B -m unittest discover -s deploy  # 无线引导、可发现性、配对与换机
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -287,36 +287,31 @@ Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git �
 
 1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关
    （`ALLOW_PAIR_SETUP_DOWNGRADE`）vs 等上游修锁语义，决策待做。
-2. **板上无线 AA 只验证过一部真手机**：Zero 3W 官方 Bookworm + S25 AA 18.1 已通过
-   蓝牙引导、5 GHz AP 和真实 AA 投影。软件重启后约 25.3s 自动恢复会话（见
-   `docs/zero-3w.md`）；`Device1.Connected` 可能仅为 LE，已知手机优先请求其 HFP AG。
-   断电冷启动、换机和无图形服务时的 HFP 可用性待测。
+2. **手机自动恢复与换机**：热点模式已实测断电恢复、手机晚到和 S22/S25 接棒。
+   `Device1.Connected` 可能仅为 LE，已知手机优先请求其 HFP AG。仅 AA 明确发出
+   `USER_SELECTION` / `DEVICE_SWITCH` 时暂停主动召回 30 秒，板上假手机已验证，
+   真机无线退出时是否发送该请求、无图形服务时的 HFP 可用性待测。
 3. **板上性能验证范围**：aarch64 守护进程和同板实验室车机已接收 S25 双屏、音频和导航；
    高码率压测只在开发机与 QEMU 上做过，双无线并发和持续高码率下的散热待测。
 4. **首连授权的自动点击只在 mock 上验证过正向路径**（用真机抓到的界面树
    做向量）：今天用到的两个车机身份都已手动授权，真机上无法重现授权页。
 5. **注入到 amapilot 自绘界面的点击未生效**：车机桌面（AA 绘制）上的点击
    正常，但 amapilot 地图上的搜索按钮对注入的点击没有反应，原因未查。
-6. **`video_replay` 测试对 CPU 竞争敏感**：依赖 UDP 实时收帧，模拟器与
-   守护进程同时运行时偶发"车侧帧数不足"；单独重跑稳定通过。
+6. **视频回放收尾**：发送队列清空不代表车侧收齐。`video_replay` 保留事件源直到
+   实验室车机收到全部帧，再结束屏幕流；提前关闭会截断在途帧。
 7. 模拟器 AA 17.8 的 head unit server 可由服务 intent 免 UI 直启（须
    `adb root`；见「AA 侧」与 AGENTS.local.md）。
-8. **CarPlay 连线只在实验室车机上验证过**：真实车机的行为未测——首次配对
-   （`/pair-setup`）后重连是否走 `/pair-verify`、只握手不发送媒体的车机会话
-   会不会被车机断开，都要上车才知道。实验室里强制配对路径撞 catplay
-   rx 的会话锁（已知问题 1），所以"配对记录落盘 → 重连走快路径"是用预配对
-   的车机验证的（`crates/aacourier/tests/carlink.rs`）。`--car auto` 的
-   mDNS 发现在本机无法验证（WSL2 NAT 组播受限）。转发（`--car-forward`）
-   同样只在实验室车机验证过；车机中途接入时的关键帧补发，手机一侧在模拟器
-   上验证过、车机一侧只在实验室车机上验证过。
+8. **实车连线范围**：BMW 已走通 iAP2 交付凭据、Bonjour 邀请、主屏和旋钮。蓝牙和
+   AirPlay 使用同一 `AAC_IAP2_DEVICE_UUID`；`requestUI` 后须通告屏幕归属。`0x5203`
+   只停导航，不拆媒体。自动首配、完整冷启动、HEVC 解码及停订后媒体稳定性待实车复测。
+   S22 AA 18.2 拒绝 4K H.264，实车出图基线为 1920×558。主屏用 `AAC_VIDEO_MODE=auto`，
+   仅在车机明确启用 HEVC 后才尝试超过 1080p 的编码画布；不裁 AA 自带的卡片留白。
 9. **HUD 的车道指引拿不到数据**：手机发来的导航数据不含车道（见「AA 侧」）。
    要让 HUD 显示车道箭头，要么查清 AA 在什么条件下才发车道，要么让 amapilot
    把车道写进能过 AA 的文本字段。车机的 HUD 是否画车道也尚未在真车上确认。
-10. **仪表画面转发只在实验室车机上验证过**：AA 的仪表屏分辨率只有固定几档，
-    真实车机仪表屏的尺寸多半对不上（例如 1440x540 的屏会收到 1280x720 的画面），
-    车机收到后是缩放、留边还是拒绝，没有测过；真车会不会在 `/info` 里如实声明
-    仪表屏并启用 `altScreen`，以及车机会话刚建立时晚两三秒才有画面真车是否接受，
-    都要上车才知道。
+10. **仪表显示待实车验收**：BMW 启用 `AltScreen`，有 1920×900、1930×716 两个副屏描述。
+    多个候选时只选唯一标为 `Instrument Cluster` 的显示。仪表视频仍为固定档位的 H.264，
+    尺寸适配和实际显示待测。用 `AAC_MAIN_ONLY=1` 且不传 `--cluster-display` 可隔离副屏。
 11. **转发遇到慢车机时会丢事件**：AA 侧到车机会话的通道有容量上限（64），
     满了就丢弃（画面跳帧、声音断续），不让数据在内存里堆积。真实车机上的
     表现未测。
