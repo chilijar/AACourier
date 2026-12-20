@@ -30,6 +30,8 @@ fn main() -> Result<()> {
         "aap_protobuf/service/media/source/MediaSourceService.proto",
         "aap_protobuf/service/media/shared/message/AudioConfiguration.proto",
         "aap_protobuf/service/inputsource/InputSourceService.proto",
+        "aap_protobuf/service/media/sink/message/KeyBindingRequest.proto",
+        "aap_protobuf/service/inputsource/message/InputReport.proto",
         "aap_protobuf/service/bluetooth/BluetoothService.proto",
         "aap_protobuf/service/phonestatus/PhoneStatusService.proto",
         "aap_protobuf/service/vendorextension/VendorExtensionService.proto",

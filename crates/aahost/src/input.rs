@@ -17,6 +17,8 @@ pub enum InputEvent {
     Touch { down: bool, x: u32, y: u32 },
     /// 当前单指触点移动。
     TouchMove { x: u32, y: u32 },
+    /// 车机旋钮的有符号相对步数（AA KEYCODE_ROTARY_CONTROLLER）。
+    Rotary { delta: i32 },
     /// 按键：Android keycode（KEYCODE_*），down=false 即抬起。
     Key { keycode: u32, down: bool },
 }
@@ -195,7 +197,7 @@ pub fn translated_keycodes() -> Vec<i32> {
 /// 编码 ch3 INPUT_REPORT 消息体（时间戳毫秒 + 单事件）。
 ///
 /// 与 session 历史形态（send_tap）同构：Touch 走 TouchEvent(3)，Key 走
-/// KeyEvent(4)——两族都在同一 InputReport 信封里（field1 = 毫秒时戳）。
+/// KeyEvent(4)，旋钮走 RelativeEvent(6)，共用 InputReport 信封（field1 = 毫秒时戳）。
 pub fn encode_input_report(ts_ms: u64, ev: &InputEvent) -> Vec<u8> {
     fn push_varint(out: &mut Vec<u8>, mut v: u64) {
         loop {
@@ -238,6 +240,19 @@ pub fn encode_input_report(ts_ms: u64, ev: &InputEvent) -> Vec<u8> {
             tag(&mut report, 3, 2);
             push_varint(&mut report, touch.len() as u64);
             report.extend_from_slice(&touch);
+        }
+        InputEvent::Rotary { delta } => {
+            use crate::proto::aap_protobuf::service::inputsource::message::{
+                relative_event::Rel, InputReport, RelativeEvent,
+            };
+            use prost::Message;
+            return InputReport {
+                timestamp: ts_ms,
+                relative_event: Some(RelativeEvent {
+                    data: vec![Rel { keycode: 65536, delta: *delta }],
+                }),
+                ..Default::default()
+            }.encode_to_vec();
         }
         InputEvent::Key { keycode, down } => {
             // KeyEvent.keys[{keycode, down, metastate}]

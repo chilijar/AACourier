@@ -123,6 +123,7 @@ impl HidDecoder {
 #[derive(Clone, Copy)]
 pub(crate) enum ReportLayout {
     TouchSlots,
+    SingleTouch,
     Knob,
     MediaArray,
 }
@@ -136,9 +137,16 @@ impl ReportLayout {
                 if descriptor.windows(2).filter(|w| *w == [0x09, 0x22]).count() == 2
                     && has(&[0x09, 0x38, 0x75, 8, 0x95, 1, 0x81, 2])
                     && has(&[0x09, 0x33, 0x75, 1, 0x95, 1, 0x81, 2]) => Some(Self::TouchSlots),
+            // 单触点：Touch bit0、7 位 padding，随后 X/Y 各占 16 位。
+            [0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, ..]
+                if has(&[0x09, 0x33, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2,
+                         0x75, 7, 0x95, 1, 0x81, 1, 0x05, 1, 0x09, 0x30])
+                    && has(&[0x09, 0x31])
+                    && descriptor.windows(6).filter(|w| *w == [0x75, 16, 0x95, 1, 0x81, 2]).count() == 2
+                    => Some(Self::SingleTouch),
             [0x05, 1, 0x09, 8, 0xa1, 1, ..]
                 if has(&[0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 6])
-                    && has(&[0x0a, 0x23, 2, 0x0a, 0x24, 2]) => Some(Self::Knob),
+                    && has(&[0x05, 9, 0x09, 1]) => Some(Self::Knob),
             [0x05, 0x0c, 0x09, 1, 0xa1, 1, ..]
                 if has(&[0x0a, 0, 0, 0x0a, 0xb0, 0, 0x0a, 0xb1, 0, 0x0a, 0xcd, 0,
                         0x0a, 0xb5, 0, 0x0a, 0xb6, 0, 0x0a, 0x9e, 2])
@@ -159,6 +167,19 @@ pub(crate) struct CarInput {
 impl CarInput {
     pub(crate) fn decode(&mut self, layout: ReportLayout, report: &[u8], out: &mut Vec<InputEvent>) {
         match (layout, report) {
+            (ReportLayout::SingleTouch, [flags, xl, xh, yl, yh]) => {
+                let x = u32::from(u16::from_le_bytes([*xl, *xh]));
+                let y = u32::from(u16::from_le_bytes([*yl, *yh]));
+                if flags & 1 != 0 {
+                    match self.touch.replace((0, x, y)) {
+                        None => out.push(InputEvent::Touch { down: true, x, y }),
+                        Some((_, px, py)) if (px, py) != (x, y) => out.push(InputEvent::TouchMove { x, y }),
+                        _ => {}
+                    }
+                } else if let Some((_, x, y)) = self.touch.take() {
+                    out.push(InputEvent::Touch { down: false, x, y });
+                }
+            }
             (ReportLayout::TouchSlots, data) if data.len() == 12 => {
                 let contacts = data.chunks_exact(6);
                 if let Some((id, x, y)) = self.touch {
@@ -181,14 +202,17 @@ impl CarInput {
                     }
                 }
             }
-            (ReportLayout::Knob, [buttons, x, y, wheel]) => {
-                for (mask, keycode) in [(1, 66), (2, 3), (4, 4)] {
+            (ReportLayout::Knob, [buttons, axes @ .., wheel]) if axes.is_empty() || axes.len() == 2 => {
+                for (mask, keycode) in [(1, 23), (2, 3), (4, 4)] {
                     if (buttons ^ self.knob_buttons) & mask != 0 {
                         out.push(InputEvent::Key { keycode, down: buttons & mask != 0 });
                     }
                 }
                 self.knob_buttons = *buttons;
-                for (axis, negative, positive) in [(*x, 21, 22), (*y, 19, 20), (*wheel, 21, 22)] {
+                if *wheel != 0 {
+                    out.push(InputEvent::Rotary { delta: i32::from(*wheel as i8) });
+                }
+                for (&axis, (negative, positive)) in axes.iter().zip([(21, 22), (19, 20)]) {
                     let delta = axis as i8;
                     if delta != 0 {
                         let keycode = if delta < 0 { negative } else { positive };
@@ -237,6 +261,56 @@ mod tests {
         assert_eq!(scale_touch(events[0], (2400, 1080), (1920, 1080)), InputEvent::Touch { down: true, x: 960, y: 540 });
         assert_eq!(events[1], InputEvent::Touch { down: false, x: 1200, y: 540 });
         assert_eq!(events[2], InputEvent::Touch { down: true, x: 4, y: 5 });
+    }
+
+    #[test]
+    fn single_touch_descriptor_uses_low_bit_and_visible_area() {
+        // BMW /info：主屏逻辑坐标上限 2732×794，单指与旋钮是两个独立设备。
+        let descriptor = [
+            5, 13, 9, 4, 0xa1, 1, 5, 13, 9, 0x22, 0xa1, 2, 5, 13, 9, 0x33,
+            0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2, 0x75, 7, 0x95, 1, 0x81, 1,
+            5, 1, 9, 0x30, 0x15, 0, 0x26, 0xac, 10, 0x75, 16, 0x95, 1, 0x81, 2,
+            9, 0x31, 0x15, 0, 0x26, 0x1a, 3, 0x75, 16, 0x95, 1, 0x81, 2, 0xc0, 0xc0,
+        ];
+        let layout = ReportLayout::from_descriptor(&descriptor).unwrap();
+        let mut decoder = CarInput::default();
+        let mut events = Vec::new();
+        decoder.decode(layout, &[1, 0x56, 5, 0x8d, 1], &mut events);
+        decoder.decode(layout, &[1, 0xac, 10, 0x1a, 3], &mut events);
+        decoder.decode(layout, &[0; 5], &mut events);
+        let scaled = events.into_iter().map(|ev| scale_touch(ev, (2732, 794), (1920, 558))).collect::<Vec<_>>();
+        assert_eq!(scaled, [
+            InputEvent::Touch { down: true, x: 960, y: 279 },
+            InputEvent::TouchMove { x: 1919, y: 557 },
+            InputEvent::Touch { down: false, x: 1919, y: 557 },
+        ]);
+    }
+
+    #[test]
+    fn knob_rotation_retains_signed_steps_and_center_release() {
+        let descriptor = [
+            5, 1, 9, 8, 0xa1, 1, 5, 9, 9, 1, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2,
+            5, 12, 0x75, 1, 0x95, 1, 0x81, 1, 10, 0x24, 2, 0x15, 0, 0x25, 1, 0x75, 1,
+            0x95, 1, 0x81, 2, 0x75, 5, 0x95, 1, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 0x15,
+            0x81, 0x25, 127, 0x75, 8, 0x95, 2, 0x81, 2, 5, 1, 9, 0x38, 0x15, 0x81, 0x25,
+            127, 0x75, 8, 0x95, 1, 0x81, 6, 0xc0,
+        ];
+        let layout = ReportLayout::from_descriptor(&descriptor).unwrap();
+        let mut decoder = CarInput::default();
+        let mut events = Vec::new();
+        decoder.decode(layout, &[0, 0, 0, 3], &mut events);
+        decoder.decode(ReportLayout::Knob, &[1, 0xfe], &mut events);
+        decoder.decode(ReportLayout::Knob, &[0, 0], &mut events);
+        assert_eq!(events, [
+            InputEvent::Rotary { delta: 3 },
+            InputEvent::Key { keycode: 23, down: true },
+            InputEvent::Rotary { delta: -2 },
+            InputEvent::Key { keycode: 23, down: false },
+        ]);
+        let wire = aahost::input::encode_input_report(1, &events[2]);
+        // RelativeEvent, KEYCODE_ROTARY_CONTROLLER=65536, int32 -2 符号扩展为 10 字节。
+        assert_eq!(wire, [0x08, 1, 0x32, 17, 0x0a, 15, 8, 0x80, 0x80, 4, 0x10,
+            0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]);
     }
 
     #[test]
@@ -324,7 +398,6 @@ mod tests {
     /// catplay 媒体键描述符形态（数组索引）：1..=6，0 = 松开。
     #[test]
     fn media_button_array_form() {
-        let mut d = HidDecoder::new().with_media_buttons();
         let expect = [126u32, 127, 85, 87, 88, 65538];
         for (i, keycode) in expect.iter().enumerate() {
             let mut d = HidDecoder::new().with_media_buttons();
