@@ -1,7 +1,10 @@
 #!/usr/bin/python3
 """在本地终端开一次 120 秒配对窗口，或主动寻找车机。只信任完成数字确认的设备。"""
 import argparse
+from pathlib import Path
+import re
 import signal
+import subprocess
 import sys
 import time
 
@@ -10,12 +13,14 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from bluez_aa import ADAPTER, BLUEZ, DEVICE, PROPS, Rejected
+from bluez_aa import (ADAPTER, BLUEZ, DEVICE, PROPS, STATE_DIR, Rejected, bluetooth_control,
+                      discoverable_name, finite_discoverable_timeout, set_discoverable)
 from bluez_car import devices
 from roles import has_car_service
 
 AGENT = 'org.bluez.Agent1'
 AGENT_PATH = '/org/aacourier/pair'
+WINDOW = 120
 
 
 class Pairing(dbus.service.Object):
@@ -29,7 +34,7 @@ class Pairing(dbus.service.Object):
         self.target = None
         self.loop = loop
         self.confirm_on_phone = confirm_on_phone
-        self.deadline = time.monotonic() + 120
+        self.deadline = time.monotonic() + WINDOW
         self.pending = None
         self.confirmed = False
         self.complete = False
@@ -47,7 +52,7 @@ class Pairing(dbus.service.Object):
         if not candidates:
             return True
         self.target = candidates[0]
-        peer = dbus.Interface(self.bus.get_object(BLUEZ, self.target), DEVICE)
+        peer = dbus.Interface(self.bus.get_object(self.bluez, self.target), DEVICE)
         peer.Pair(reply_handler=lambda: None, error_handler=lambda e: self.loop.quit(), timeout=110)
         return False
 
@@ -110,68 +115,119 @@ class Pairing(dbus.service.Object):
         self.loop.quit()
 
     def paired(self, iface, changed, invalidated, path=None):
-        if iface != DEVICE or not changed.get('Paired') or not self.verified(path):
+        if self.complete or iface != DEVICE or not changed.get('Paired') or not self.verified(path):
             return
         if time.monotonic() >= self.deadline:
             return
-        props = dbus.Interface(self.bus.get_object(BLUEZ, path), PROPS)
-        props.Set(DEVICE, 'Trusted', dbus.Boolean(True))
+        props = dbus.Interface(self.bus.get_object(self.bluez, path), PROPS)
+        props.Set(DEVICE, 'Trusted', dbus.Boolean(True), timeout=2)
         self.complete = True
-        self.loop.quit()
+        # BlueZ 可能在 Paired 信号之后才投递已经排队的 HFP 服务授权。
+        # 立即关闭新配对，短暂保留 Agent，只答复刚才确认的同一台设备。
+        GLib.timeout_add(2000, self.loop.quit)
+        adapter = dbus.Interface(self.bus.get_object(self.bluez, self.adapter), PROPS)
+        adapter.Set(ADAPTER, 'Pairable', dbus.Boolean(False), timeout=2)
+
+
+def run_window(bus, args, adapter):
+    loop = GLib.MainLoop()
+    agent = Pairing(bus, adapter, loop, confirm_on_phone=args.confirm_on_phone)
+    obj = bus.get_object(agent.bluez, adapter)
+    props = dbus.Interface(obj, PROPS)
+    old = props.GetAll(ADAPTER, timeout=2)
+    if not old['Powered']:
+        sys.exit('请先开启蓝牙')
+    manager = dbus.Interface(bus.get_object(agent.bluez, '/org/bluez'),
+                             'org.bluez.AgentManager1')
+    discovery = dbus.Interface(obj, ADAPTER)
+    bus.add_signal_receiver(agent.paired, signal_name='PropertiesChanged', dbus_interface=PROPS,
+                            bus_name=agent.bluez, path_keyword='path')
+    bus.watch_name_owner(BLUEZ, lambda owner: None if owner == agent.bluez else loop.quit())
+    if not args.confirm_on_phone:
+        GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, agent.answer)
+    stopped = False
+
+    def stop():
+        nonlocal stopped
+        stopped = True
+        loop.quit()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
+
+    registered = visible = False
+    try:
+        # 先关闭可能默认开启的 Pairable，并设置有限超时。蓝牙控制器已确认
+        # Pairable 后再设默认 Agent，避免 BlueZ 自动开启 Pairable 与显式设置冲突。
+        props.Set(ADAPTER, 'Pairable', dbus.Boolean(False), timeout=2)
+        props.Set(ADAPTER, 'PairableTimeout', dbus.UInt32(WINDOW), timeout=2)
+        finite_discoverable_timeout(props, old)
+        alias = discoverable_name(props, old)
+        visible = True
+        set_discoverable(args.adapter, WINDOW)
+        agent.deadline = time.monotonic() + WINDOW
+        GLib.timeout_add(WINDOW * 1000, loop.quit)
+        manager.RegisterAgent(AGENT_PATH, 'DisplayYesNo', timeout=2)
+        registered = True
+        props.Set(ADAPTER, 'Pairable', dbus.Boolean(True), timeout=2)
+        manager.RequestDefaultAgent(AGENT_PATH, timeout=2)
+        if args.scan_car:
+            discovery.SetDiscoveryFilter(dbus.Dictionary({'Transport': 'bredr'}, signature='sv'), timeout=2)
+            discovery.StartDiscovery(timeout=2)
+            agent.scanning = True
+            GLib.timeout_add_seconds(3, agent.find_car)
+            print('请在车机上开启无线 CarPlay 配对（120 秒内）', flush=True)
+        else:
+            print(f'在手机上选择蓝牙设备：{alias}（120 秒内）', flush=True)
+        loop.run()
+    finally:
+        # 每项都尝试清理；绝不恢复快照中可能默认开启的 Pairable。
+        def cleanup(action, *args, **kwargs):
+            try:
+                action(*args, **kwargs)
+                return True
+            except (dbus.DBusException, OSError, subprocess.SubprocessError) as exc:
+                print('配对窗口清理失败：', exc, file=sys.stderr)
+                return False
+
+        closed = cleanup(props.Set, ADAPTER, 'Pairable', dbus.Boolean(False), timeout=2)
+        if agent.scanning:
+            cleanup(discovery.StopDiscovery, timeout=2)
+        if registered:
+            cleanup(manager.UnregisterAgent, AGENT_PATH, timeout=2)
+        if closed:
+            cleanup(props.Set, ADAPTER, 'PairableTimeout', old['PairableTimeout'], timeout=2)
+        if visible and bus.name_has_owner(agent.bluez):
+            hidden = cleanup(set_discoverable, args.adapter, 0)
+            if hidden and not old['DiscoverableTimeout']:
+                cleanup(props.Set, ADAPTER, 'DiscoverableTimeout', old['DiscoverableTimeout'], timeout=2)
+    return None if stopped and not agent.complete else agent.complete
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', default='hci0')
+    parser.add_argument('--state-dir', type=Path, default=STATE_DIR)
     parser.add_argument('--scan-car', action='store_true', help='主动搜索声明无线 CarPlay 服务的车机')
     parser.add_argument('--confirm-on-phone', action='store_true',
                         help='模拟配对按钮：板端接受窗口内第一个数字比较请求，由手机确认')
     args = parser.parse_args()
     if args.scan_car and args.confirm_on_phone:
         parser.error('--confirm-on-phone 仅用于手机配对窗口')
+    if not re.fullmatch(r'hci[0-9]+', args.adapter):
+        parser.error('控制器名无效')
     adapter = '/org/bluez/' + args.adapter
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
-    loop = GLib.MainLoop()
-    agent = Pairing(bus, adapter, loop, confirm_on_phone=args.confirm_on_phone)
-    props = dbus.Interface(bus.get_object(BLUEZ, adapter), PROPS)
-    old = props.GetAll(ADAPTER)
-    if not old['Powered'] or old['Discoverable']:
-        sys.exit('请先开启蓝牙并关闭其他配对窗口')
-    manager = dbus.Interface(bus.get_object(BLUEZ, '/org/bluez'), 'org.bluez.AgentManager1')
-    manager.RegisterAgent(AGENT_PATH, 'DisplayYesNo')
-    manager.RequestDefaultAgent(AGENT_PATH)
-    bus.add_signal_receiver(agent.paired, signal_name='PropertiesChanged', dbus_interface=PROPS,
-                            bus_name=BLUEZ, path_keyword='path')
-    if not args.confirm_on_phone:
-        GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, agent.answer)
-    GLib.timeout_add_seconds(120, loop.quit)
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
-    discovery = dbus.Interface(bus.get_object(BLUEZ, adapter), ADAPTER)
-    try:
-        for key in ('PairableTimeout', 'DiscoverableTimeout'):
-            props.Set(ADAPTER, key, dbus.UInt32(120))
-        for key in ('Pairable', 'Discoverable'):
-            props.Set(ADAPTER, key, dbus.Boolean(True))
-        if args.scan_car:
-            discovery.SetDiscoveryFilter(dbus.Dictionary({'Transport': 'bredr'}, signature='sv'))
-            discovery.StartDiscovery()
-            agent.scanning = True
-            GLib.timeout_add_seconds(3, agent.find_car)
-            print('请在车机上开启无线 CarPlay 配对（120 秒内）', flush=True)
-        else:
-            print(f"在手机上选择蓝牙设备：{old['Alias']}（120 秒内）", flush=True)
-        loop.run()
-    finally:
-        if agent.scanning:
-            try:
-                discovery.StopDiscovery()
-            except dbus.DBusException:
-                pass
-        for key in ('Discoverable', 'Pairable', 'DiscoverableTimeout', 'PairableTimeout'):
-            props.Set(ADAPTER, key, old[key])
-    if not agent.complete:
+    # 独占整个窗口（包括 Agent 收尾）而不是靠 Pairable/Discoverable 状态判断。
+    with bluetooth_control(args.state_dir) as control:
+        if not control:
+            sys.exit('蓝牙状态正由另一进程更新，或已有配对窗口')
+        complete = run_window(bus, args, adapter)
+    if complete is None:
+        print('配对窗口已取消。')
+        return
+    if not complete:
         sys.exit('未完成新设备配对')
     print('新设备已配对并信任，配对窗口已关闭。')
 

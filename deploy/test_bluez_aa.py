@@ -1,15 +1,18 @@
 """运行：/usr/bin/python3 -B -m unittest discover -s deploy。无需真机或系统总线。"""
 from io import StringIO
+from pathlib import Path
 import socket
+from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import Mock, patch
+import uuid
+from unittest.mock import Mock, call, patch
 
-from bluez_aa import DEVICE, HFP_AG, Phones, Rejected, Wireless, tcp_state, wait_for_adapter
-from pair_phone import Pairing
+from bluez_aa import ADAPTER as ADAPTER_IFACE
+from bluez_aa import (DEVICE, DISCOVERABLE_LEASE, HFP_AG, Phones, Rejected, SharedVisibility,
+                      Wireless, bluetooth_control, set_discoverable, tcp_state, wait_for_adapter)
+from pair_phone import Pairing, run_window
 from roles import Roles, PHONE, CAR, CAR_EIR, IAP_SERVER
-from tempfile import TemporaryDirectory
-from pathlib import Path
 
 ADAPTER = '/org/bluez/hci0'
 A = ADAPTER + '/dev_01_02_03_04_05_06'
@@ -93,8 +96,9 @@ class PhonesTest(unittest.TestCase):
                 self.assertEqual(tcp_state(endpoint), (True, True))
             self.assertEqual(tcp_state(endpoint), (True, False))
 
+    @patch('pair_phone.GLib.timeout_add')
     @patch('pair_phone.dbus.Interface')
-    def test_phone_only_confirmation_trusts_only_the_first_paired_device(self, interface):
+    def test_phone_only_confirmation_trusts_only_the_first_paired_device(self, interface, timer):
         with patch('pair_phone.dbus.service.Object.__init__', return_value=None):
             agent = Pairing(Mock(), ADAPTER, Mock(), confirm_on_phone=True)
         accept, reject = Mock(), Mock()
@@ -106,7 +110,17 @@ class PhonesTest(unittest.TestCase):
         agent.paired(DEVICE, {'Paired': True}, [], B)
         interface.return_value.Set.assert_not_called()
         agent.paired(DEVICE, {'Paired': True}, [], A)
-        interface.return_value.Set.assert_called_once_with(DEVICE, 'Trusted', True)
+        self.assertEqual(interface.return_value.Set.call_args_list, [
+            call(DEVICE, 'Trusted', True, timeout=2), call(ADAPTER_IFACE, 'Pairable', False, timeout=2)])
+        agent.loop.quit.assert_not_called()
+        agent.AuthorizeService(A, HFP_AG, sender=agent.bluez)
+        with self.assertRaises(Rejected):
+            agent.AuthorizeService(B, HFP_AG, sender=agent.bluez)
+        with self.assertRaises(Rejected):
+            agent.RequestConfirmation(B, 456, Mock(), Mock(), sender=agent.bluez)
+        timer.assert_called_once()
+        timer.call_args.args[1]()
+        agent.loop.quit.assert_called_once()
 
     @patch('pair_phone.dbus.Interface')
     def test_numeric_confirmation_is_bound_to_one_device_and_window(self, interface):
@@ -121,11 +135,193 @@ class PhonesTest(unittest.TestCase):
         accept.assert_called_once()
         agent.paired(DEVICE, {'Paired': True}, [], B)
         interface.return_value.Set.assert_not_called()
-        agent.paired(DEVICE, {'Paired': True}, [], A)
-        interface.return_value.Set.assert_called_once_with(DEVICE, 'Trusted', True)
+        with patch('pair_phone.GLib.timeout_add'):
+            agent.paired(DEVICE, {'Paired': True}, [], A)
+        interface.return_value.Set.assert_any_call(DEVICE, 'Trusted', True, timeout=2)
         agent.deadline = time.monotonic() - 1
         with self.assertRaises(Rejected):
             agent.AuthorizeService(A, 'service', sender=agent.bluez)
+
+
+class SharedVisibilityTest(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.path = Path(tmp)
+        interface = self.enterContext(patch('bluez_aa.dbus.Interface'))
+        self.set_scan = self.enterContext(patch('bluez_aa.set_discoverable'))
+        self.adapter = dict(Powered=True, Discoverable=False, Pairable=True, DiscoverableTimeout=0,
+                            Address='02:00:00:00:00:05', Alias='Box 02:00:00:00:00:05')
+        self.props = interface.return_value
+        self.props.GetAll.side_effect = lambda *args, **kwargs: self.adapter.copy()
+        self.props.Set.side_effect = lambda iface, key, value, **kwargs: self.adapter.update({key: value})
+        self.set_scan.side_effect = lambda adapter, lease: self.adapter.update(Discoverable=bool(lease))
+        cfg = Mock(adapter='hci0', runtime_dir=self.path, state_dir=self.path, endpoint=None)
+        wireless = Mock(cfg=cfg, child=Mock(), phones=Mock(adapter=ADAPTER))
+        self.shared = Mock(child=None)
+        self.visibility = SharedVisibility(wireless, self.shared)
+
+    def test_connection_transitions_without_listener_or_wpp(self):
+        self.assertTrue(self.visibility.tick())
+        self.assertFalse(self.adapter['Pairable'])
+        self.assertEqual(self.adapter['DiscoverableTimeout'], 180)
+        self.assertEqual(self.adapter['Alias'], 'AACourier')
+        self.set_scan.assert_called_once_with('hci0', DISCOVERABLE_LEASE)
+        self.shared.child = Mock(pid=123, **{'poll.return_value': None})
+        aa, car = self.path / 'aa-online', self.path / 'car-online'
+        aa.write_text('123\n')
+        car.write_text('124')
+        self.visibility.tick()
+        self.set_scan.assert_called_once()
+        car.write_text('123')
+        self.visibility.tick()
+        self.assertEqual(self.set_scan.call_args.args, ('hci0', 0))
+        aa.unlink()
+        self.visibility.tick()
+        self.assertEqual(self.set_scan.call_args.args, ('hci0', DISCOVERABLE_LEASE))
+        aa.write_text('123')
+        self.visibility.tick()
+        self.assertEqual(self.set_scan.call_args.args, ('hci0', 0))
+        car.unlink()
+        self.visibility.tick()
+        self.assertEqual(self.set_scan.call_args.args, ('hci0', DISCOVERABLE_LEASE))
+        car.write_text('123')
+        self.shared.child.poll.return_value = 1
+        self.visibility.tick()
+        self.assertTrue(self.adapter['Discoverable'])
+        self.visibility.close()
+        self.assertFalse(self.adapter['Discoverable'])
+
+    def test_renews_finite_lease_and_yields_to_pairing_even_on_exit(self):
+        with patch('bluez_aa.time.monotonic', return_value=10) as now:
+            self.visibility.tick()
+            with bluetooth_control(self.path) as pairing:
+                self.assertTrue(pairing)
+                with bluetooth_control(self.path) as second_pairing:
+                    self.assertFalse(second_pairing)
+                self.adapter['Pairable'] = True
+                self.props.Set.reset_mock()
+                self.set_scan.reset_mock()
+                now.return_value = 30
+                self.visibility.tick()
+                self.visibility.close()
+                self.props.Set.assert_not_called()
+                self.set_scan.assert_not_called()
+            self.visibility.tick()
+            self.assertFalse(self.adapter['Pairable'])
+            self.set_scan.assert_called_once_with('hci0', DISCOVERABLE_LEASE)
+            now.return_value = 30 + DISCOVERABLE_LEASE // 2
+            self.visibility.tick()
+            self.assertEqual(self.set_scan.call_count, 2)
+
+    @patch('bluez_aa.subprocess.run')
+    def test_management_command_preserves_page_scan_and_checks_kernel_ack(self, run):
+        run.return_value.stdout = 'hci0 Set Discoverable complete, settings: powered connectable'
+        set_discoverable('hci0', 0)
+        self.assertEqual(run.call_args.args[0], ['btmgmt', '-i', '0', 'discov', 'off'])
+        set_discoverable('hci0', DISCOVERABLE_LEASE)
+        self.assertEqual(run.call_args.args[0], ['btmgmt', '-i', '0', 'discov', 'on', str(DISCOVERABLE_LEASE)])
+        run.return_value.stdout = 'Set Discoverable failed with status 0x0b (Rejected)'
+        with self.assertRaises(OSError):
+            set_discoverable('hci0', DISCOVERABLE_LEASE)
+
+
+class PairingWindowTest(unittest.TestCase):
+    @patch('pair_phone.set_discoverable')
+    @patch('pair_phone.GLib')
+    @patch('pair_phone.dbus.Interface')
+    @patch('pair_phone.dbus.service.Object.__init__', return_value=None)
+    def test_window_opens_when_already_visible_and_closes_default_pairable(self, init, interface, glib, scan):
+        bus = Mock(**{'get_name_owner.return_value': ':1.2'})
+        props = interface.return_value
+        props.GetAll.return_value = dict(Powered=True, Discoverable=True, Pairable=True,
+                                         PairableTimeout=0, DiscoverableTimeout=180,
+                                         Address='02:00:00:00:00:05', Alias='AACourier')
+        args = Mock(adapter='hci0', confirm_on_phone=True, scan_car=False)
+        self.assertFalse(run_window(bus, args, ADAPTER))
+        self.assertEqual(props.Set.call_args_list, [
+            call(ADAPTER_IFACE, 'Pairable', False, timeout=2),
+            call(ADAPTER_IFACE, 'PairableTimeout', 120, timeout=2),
+            call(ADAPTER_IFACE, 'Pairable', True, timeout=2),
+            call(ADAPTER_IFACE, 'Pairable', False, timeout=2),
+            call(ADAPTER_IFACE, 'PairableTimeout', 0, timeout=2),
+        ])
+        props.UnregisterAgent.assert_called_once()
+        self.assertEqual(scan.call_args_list, [call('hci0', 120), call('hci0', 0)])
+        glib.timeout_add.assert_called_once_with(120_000, glib.MainLoop.return_value.quit)
+
+
+class PhoneHintTest(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.path = Path(tmp) / 'phone-hint'
+        self.path.write_text('old')
+        self.interface = self.enterContext(patch('bluez_aa.dbus.Interface')).return_value
+        self.enterContext(patch('bluez_aa.dbus.service.Object.__init__', return_value=None))
+        self.clock = self.enterContext(patch('bluez_aa.time.monotonic', return_value=0))
+        self.tcp = self.enterContext(patch('bluez_aa.tcp_state', return_value=(True, False)))
+        self.popen = self.enterContext(patch('bluez_aa.subprocess.Popen'))
+        self.interface.Get.return_value = '02:00:00:00:00:05'
+        self.interface.GetAll.return_value = OK
+        cfg = Mock(adapter='hci0', runtime_dir=self.path.parent, state_dir=self.path.parent,
+                   endpoint='10.0.0.1:5277')
+        self.wireless = Wireless(Mock(), cfg, Mock())
+
+    def connect(self, device=A):
+        local, remote = socket.socketpair()
+        with local, remote:
+            self.wireless.NewConnection(device, Mock(**{'take.side_effect': local.detach}), {},
+                                        sender=self.wireless.bluez)
+
+    def test_hint_is_private_atomic_uuid_before_wpp_and_survives_success_window(self):
+        hint = str(uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:02:00:00:00:00:05dev_01_02_03_04_05_06'))
+        old_inode = self.path.stat().st_ino
+        with self.path.open():  # 保留旧文件 inode，允许核验没有原地覆盖，也未被分配器重用。
+            def start_child(*args, **kwargs):
+                self.assertEqual(self.path.read_bytes(), hint.encode('ascii'))
+                self.assertNotEqual(self.path.stat().st_ino, old_inode)
+                self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+                return self.popen.return_value
+
+            self.popen.side_effect = start_child
+            self.connect()
+        self.popen.return_value.poll.return_value = 0
+        self.popen.return_value.returncode = 0
+        self.wireless.cfg.endpoint = None
+        self.clock.return_value = 29
+        self.wireless.tick()
+        self.clock.return_value = 48
+        self.wireless.tick()
+        self.assertTrue(self.path.exists())
+        self.path.unlink()  # Rust 可先消费；超时清理保持幂等。
+        self.clock.return_value = 49
+        self.wireless.tick()
+        self.assertIsNone(self.wireless.phone_hint_until)
+
+    def test_hint_removed_on_wpp_failure_or_expiry(self):
+        self.popen.side_effect = OSError('wpp unavailable')
+        with self.assertRaises(Rejected):
+            self.connect()
+        self.assertFalse(self.path.exists())
+        self.popen.side_effect = None
+        self.connect()
+        self.popen.return_value.poll.return_value = 1
+        self.popen.return_value.returncode = 1
+        self.wireless.tick()
+        self.assertFalse(self.path.exists())
+        self.connect(B)
+        self.popen.return_value.poll.return_value = None
+        self.clock.return_value = 30
+        self.wireless.tick()
+        self.assertFalse(self.path.exists())
+        self.popen.return_value.kill.assert_called_once()
+
+    def test_rejected_device_does_not_change_hint(self):
+        self.interface.GetAll.return_value = dict(OK, Trusted=False)
+        with self.assertRaises(Rejected):
+            self.connect()
+        self.popen.assert_not_called()
+        self.assertEqual(self.path.read_text(), 'old')
 
 
 class RolesTest(unittest.TestCase):

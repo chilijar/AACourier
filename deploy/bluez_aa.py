@@ -1,13 +1,17 @@
 #!/usr/bin/python3
 """BlueZ AA Wireless 服务。信任和配对由 BlueZ 保存，手机地址不写进配置。"""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import ipaddress
 import os
 from pathlib import Path
 import re
 import signal
 import subprocess
+import tempfile
 import time
+import uuid
 
 import dbus
 import dbus.service
@@ -16,7 +20,7 @@ from gi.repository import GLib
 
 from roles import PHONE, Roles
 from bluez_car import Accessory, devices
-from shared_wifi import SharedWifi
+from shared_wifi import SharedWifi, management_command
 
 AA = '4de17a00-52cb-11e6-bdf4-0800200c9a66'
 HFP_AG = '0000111f-0000-1000-8000-00805f9b34fb'
@@ -26,6 +30,118 @@ ADAPTER = 'org.bluez.Adapter1'
 PROFILE = 'org.bluez.Profile1'
 PROPS = 'org.freedesktop.DBus.Properties'
 PATH = '/org/aacourier/wireless'
+STATE_DIR = Path('/var/lib/aacourier')
+DISCOVERABLE_LEASE = 15
+WPP_TIMEOUT = 30
+AA_HANDSHAKE_TIMEOUT = 20
+
+
+@contextmanager
+def bluetooth_control(state_dir):
+    # 配对工具和共享守护进程共用持久状态目录的锁，进程被杀时内核自动释放。
+    fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def set_discoverable(adapter, seconds):
+    # BlueZ 5.66 的 Discoverable=false 也会关闭 Page Scan。直接设置 Inquiry Scan，
+    # 由原有 connectable 服务独立维护 Page Scan；有限租约保证异常退出后自动隐藏。
+    args = ['btmgmt', '-i', adapter.removeprefix('hci'), 'discov']
+    args += ['on', str(seconds)] if seconds else ['off']
+    result = management_command(args)
+    # 部分 BlueZ 版本中，MGMT 错误也以退出码 0 报告。
+    if 'Set Discoverable complete, settings:' not in result.stdout:
+        raise OSError('控制器未确认 Inquiry Scan 设置')
+
+
+def discoverable_name(props, adapter):
+    # BlueZ 在缺少名称时可能用地址作为 Alias；不要把它当作盒子的名称广播。
+    alias = str(adapter['Alias']).strip()
+    address = str(adapter['Address']).replace(':', '').replace('-', '').lower()
+    mac = re.search(r'(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}', alias, re.IGNORECASE)
+    contains_address = address and address in alias.replace('-', '').replace(':', '').lower()
+    if not alias or mac or contains_address:
+        alias = 'AACourier'
+        props.Set(ADAPTER, 'Alias', dbus.String(alias), timeout=2)
+    return alias
+
+
+def finite_discoverable_timeout(props, adapter):
+    # BlueZ 只会把 Discoverable=true 写到磁盘并在启动时恢复，如果此值为 0。
+    # 蓝牙可见期实际由 MGMT 的租约控制，不改动 BlueZ 原有的有限超时。
+    if not adapter['DiscoverableTimeout']:
+        props.Set(ADAPTER, 'DiscoverableTimeout', dbus.UInt32(180), timeout=2)
+
+
+class SharedVisibility:
+    def __init__(self, wireless, shared):
+        self.cfg = wireless.cfg
+        self.shared = shared
+        self.props = dbus.Interface(wireless.bus.get_object(wireless.bluez, wireless.phones.adapter), PROPS)
+        self.refresh_at = 0
+        self.error = None
+
+    def both_online(self):
+        child = self.shared.child
+        if child is None or child.poll() is not None:
+            return False
+        pid = str(child.pid)
+        try:
+            for side in ('aa-online', 'car-online'):
+                if (self.cfg.runtime_dir / side).read_text(encoding='ascii').strip() != pid:
+                    return False
+        except (OSError, UnicodeError):
+            return False
+        return child.poll() is None
+
+    def update(self, discoverable):
+        with bluetooth_control(self.cfg.state_dir) as control:
+            if not control:
+                # 窗口拥有扫描和 Pairable，窗口结束后立即重新按最新会话状态处理。
+                self.refresh_at = 0
+                return
+            adapter = self.props.GetAll(ADAPTER, timeout=2)
+            if adapter['Pairable']:
+                self.props.Set(ADAPTER, 'Pairable', dbus.Boolean(False), timeout=2)
+            if not adapter['Powered']:
+                self.refresh_at = 0
+                return
+            finite_discoverable_timeout(self.props, adapter)
+            if discoverable:
+                now = time.monotonic()
+                if not adapter['Discoverable'] or now >= self.refresh_at:
+                    discoverable_name(self.props, adapter)
+                    set_discoverable(self.cfg.adapter, DISCOVERABLE_LEASE)
+                    self.refresh_at = now + DISCOVERABLE_LEASE // 2
+            elif adapter['Discoverable'] or self.refresh_at:
+                set_discoverable(self.cfg.adapter, 0)
+                self.refresh_at = 0
+
+    def tick(self):
+        try:
+            self.update(not self.both_online())
+        except (dbus.DBusException, OSError, subprocess.SubprocessError) as exc:
+            error = str(exc)
+            if error != self.error:
+                print('蓝牙可发现性设置失败：', error)
+            self.error = error
+        else:
+            self.error = None
+        return True
+
+    def close(self):
+        try:
+            self.update(False)
+        except (dbus.DBusException, OSError, subprocess.SubprocessError) as exc:
+            print('关闭蓝牙可发现性失败：', exc)
 
 
 class Rejected(dbus.DBusException):
@@ -73,7 +189,7 @@ class Phones:
     def finish(self, now, success):
         self.pending = self.owner if success else None
         self.owner = None
-        self.until = now + 20 if success else 0
+        self.until = now + AA_HANDSHAKE_TIMEOUT if success else 0
         self.handshake_until = self.until
         self.next_try = now + 20
 
@@ -117,6 +233,7 @@ class Wireless(dbus.service.Object):
         self.car = None
         self.before = None
         self.child = None
+        self.phone_hint_until = None
         self.connecting = False
         self.try_generic = set()
         self.phones.next_try = time.monotonic() + 4
@@ -128,6 +245,28 @@ class Wireless(dbus.service.Object):
         except (OSError, ValueError):
             return None
 
+    def clear_phone_hint(self):
+        self.phone_hint_until = None
+        try:
+            (self.cfg.runtime_dir / 'phone-hint').unlink(missing_ok=True)
+        except OSError as exc:
+            print('清理手机提示失败：', exc)
+
+    def write_phone_hint(self, device):
+        path = self.cfg.runtime_dir / 'phone-hint'
+        identifier = uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:' + self.roles.controller + self.roles.key(device))
+        # NamedTemporaryFile 以 0600 创建；关闭后再替换，Rust 不会读到半个 UUID。
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile('w', encoding='ascii', dir=path.parent, delete=False) as out:
+                tmp = Path(out.name)
+                os.fchmod(out.fileno(), 0o600)
+                out.write(str(identifier))
+            tmp.replace(path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
     def check_sender(self, sender):
         if sender != self.bluez:
             raise Rejected('BlueZ only')
@@ -137,33 +276,44 @@ class Wireless(dbus.service.Object):
         self.check_sender(sender)
         if not self.cfg.endpoint:
             raise Rejected('AA network not ready')
+        props = dbus.Interface(self.bus.get_object(BLUEZ, device), PROPS).GetAll(DEVICE)
         ready, tcp = tcp_state(self.cfg.endpoint)
         if not ready:
             raise Rejected('AA listener not ready')
-        props = dbus.Interface(self.bus.get_object(BLUEZ, device), PROPS).GetAll(DEVICE)
         if self.car is not None and self.car.child is not None and self.car.owner == str(device):
             raise Rejected('Device is establishing CarPlay')
         self.phones.begin(str(device), props, time.monotonic(), tcp)
         self.before = self.session_event()
-        fd = received_fd.take()
+        self.clear_phone_hint()
+        fd = None
         try:
+            fd = received_fd.take()
             os.set_blocking(fd, True)
             bssid = self.cfg.bssid or Path('/sys/class/net', self.cfg.iface, 'address').read_text().strip()
+            try:
+                self.write_phone_hint(device)
+                self.phone_hint_until = time.monotonic() + WPP_TIMEOUT + AA_HANDSHAKE_TIMEOUT
+            except OSError as exc:
+                print('写入手机提示失败：', exc)
             self.child = subprocess.Popen([self.cfg.wpp, self.cfg.endpoint, self.cfg.ssid,
                                            bssid, self.cfg.key_file], stdin=fd, stdout=fd)
-            self.deadline = time.monotonic() + 30
+            self.deadline = time.monotonic() + WPP_TIMEOUT
             print('AA RFCOMM 已接入，正在引导 Wi-Fi')
         except OSError as exc:
+            self.clear_phone_hint()
             self.phones.finish(time.monotonic(), False)
             raise Rejected('WPP startup failed') from exc
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
     @dbus.service.method(PROFILE, in_signature='o', sender_keyword='sender')
     def RequestDisconnection(self, device, sender=None):
         self.check_sender(sender)
         if device == self.phones.owner and self.child is not None:
-            self.child.terminate()
+            if self.child.poll() is None:
+                self.clear_phone_hint()
+                self.child.terminate()
 
     @dbus.service.method(PROFILE, sender_keyword='sender')
     def Release(self, sender=None):
@@ -198,12 +348,20 @@ class Wireless(dbus.service.Object):
 
     def tick(self):
         now = time.monotonic()
+        if self.phone_hint_until is not None and now >= self.phone_hint_until:
+            self.clear_phone_hint()
         if self.child is not None:
             if self.child.poll() is None:
                 if now >= self.deadline:
+                    self.clear_phone_hint()
                     self.child.kill()
                 return True
-            self.phones.finish(now, self.child.returncode == 0)
+            success = self.child.returncode == 0
+            self.phones.finish(now, success)
+            if not success:
+                self.clear_phone_hint()
+            elif self.phone_hint_until is not None:
+                self.phone_hint_until = min(self.phone_hint_until, self.phones.handshake_until)
             self.child = None
         if not self.cfg.endpoint:
             return True
@@ -256,7 +414,7 @@ def wait_for_adapter(bus, adapter):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--state-dir', type=Path, default=Path('/var/lib/aacourier'))
+    parser.add_argument('--state-dir', type=Path, default=STATE_DIR)
     parser.add_argument('--runtime-dir', type=Path, default=Path('/run/aacourier'))
     parser.add_argument('--adapter', default='hci0')
     parser.add_argument('--car-iface', default='')
@@ -298,26 +456,50 @@ def main():
     manager.RegisterProfile(PATH, AA, {'Name': 'AA Wireless', 'Role': 'server',
                                      'Channel': dbus.UInt16(0), 'RequireAuthentication': True,
                                      'RequireAuthorization': True})
+    profile.clear_phone_hint()
     shared = SharedWifi(profile) if cfg.shared else None
+    visibility = SharedVisibility(profile, shared) if shared else None
     car = Accessory(profile, manager, shared) if cfg.car_iface else None
     profile.car = car
     if car:
         GLib.timeout_add_seconds(1, car.tick)
-    bus.watch_name_owner(BLUEZ, lambda owner: None if owner == profile.bluez else loop.quit())
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+    bluez_lost = False
+    stopping = False
+
+    def stop():
+        nonlocal stopping
+        stopping = True
+        loop.quit()
+
+    def owner_changed(owner):
+        nonlocal bluez_lost
+        if owner != profile.bluez:
+            bluez_lost = True
+            loop.quit()
+
+    bus.watch_name_owner(BLUEZ, owner_changed)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
     GLib.timeout_add_seconds(1, profile.tick)
     if shared:
         GLib.timeout_add_seconds(1, shared.tick)
+    if visibility:
+        GLib.timeout_add_seconds(1, visibility.tick)
     print('AA Wireless 已注册')
     try:
         loop.run()
     finally:
+        if visibility and not bluez_lost:
+            visibility.close()
+        profile.clear_phone_hint()
         if shared:
             shared.close()
         for service in (profile, car):
             if service is not None and service.child is not None:
                 service.child.terminate()
                 service.child.wait()
+    if not stopping:
+        raise SystemExit('BlueZ 蓝牙服务注册已失效，等待重新注册')
 
 
 if __name__ == '__main__':
