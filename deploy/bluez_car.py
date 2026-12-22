@@ -56,7 +56,7 @@ def join_car(bus, iface, profile_id, raw):
         current = dbus.Interface(bus.get_object(NM, active), PROPS)
         if current.Get(NM + '.Connection.Active', 'Uuid') != profile_id:
             raise ValueError('车侧接口已被其他连接占用')
-        return
+        return False
     profiles = dbus.Interface(bus.get_object(NM, NM_PATH + '/Settings'), NM + '.Settings')
     try:
         path = profiles.GetConnectionByUuid(profile_id)
@@ -68,6 +68,7 @@ def join_car(bus, iface, profile_id, raw):
         connection = dbus.Interface(bus.get_object(NM, path), NM + '.Settings.Connection')
         connection.Update(settings)
         manager.ActivateConnection(path, nic, dbus.ObjectPath('/'))
+    return True
 
 
 class Accessory(dbus.service.Object):
@@ -122,7 +123,9 @@ class Accessory(dbus.service.Object):
                 os.set_blocking(self.child.stdout.fileno(), False)
             self.owner = str(device)
             self.connection_profile = path
-            self.deadline = time.monotonic() + (90 if self.shared else 25)
+            self.started = time.monotonic()
+            self.deadline = self.started + (90 if self.shared else 25)
+            self.stop_request = None
             direction = "车机发起" if path == CAR_INCOMING_PATH else "盒子发起"
             print(f"车侧 iAP2 RFCOMM 已接入（{direction}）")
         finally:
@@ -132,6 +135,7 @@ class Accessory(dbus.service.Object):
     def RequestDisconnection(self, device, sender=None, path=None):
         self.wireless.check_sender(sender)
         if self.child is not None and device == self.owner and path == self.connection_profile:
+            self.stop_request = 'BlueZ 请求断开'
             self.child.terminate()
 
     @dbus.service.method(PROFILE, sender_keyword='sender')
@@ -146,6 +150,7 @@ class Accessory(dbus.service.Object):
             # D-Bus 参数及异常可能含 Wi-Fi 凭据，只打印失败类别。
             print('车侧引导失败：', exc.get_dbus_name() if isinstance(exc, dbus.DBusException) else type(exc).__name__)
             if self.child is not None and self.child.poll() is None:
+                self.stop_request = '引导异常'
                 self.child.kill()
             self.data.clear()
             self.next_try = time.monotonic() + 30
@@ -167,10 +172,16 @@ class Accessory(dbus.service.Object):
                 if self.credentials_received and len(self.data) == 6:
                     self.shared.set_endpoint(bytes(self.data))
                     self.data.clear()
-                if self.child.poll() is not None:
+                status = self.child.poll()
+                if status is not None:
+                    # 退出码 0 也可能是 iAP2 Cancel，不能仅凭它认定对端主动断开。
+                    print(f"车侧 iAP2 RFCOMM 引导结束，历时 {now - self.started:.2f}s，"
+                          f"凭据已接收={self.credentials_received}，退出码={status}，"
+                          f"本地停止请求={self.stop_request or '无'}")
                     self.child = None
                     self.next_try = now + 15
                 elif now >= self.deadline:
+                    self.stop_request = '引导超时'
                     self.child.kill()
                 return
             if self.child.poll() is None:
@@ -211,8 +222,8 @@ class Accessory(dbus.service.Object):
             raise ValueError('车机蓝牙授权已失效')
         profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'aacourier:' + roles.controller + roles.key(self.owner)))
         if self.shared:
-            self.shared.join(profile_id, raw, self.connection_profile == CAR_INCOMING_PATH)
+            submitted = self.shared.join(profile_id, raw, self.connection_profile == CAR_INCOMING_PATH)
         else:
-            join_car(self.bus, self.wireless.cfg.car_iface, profile_id, raw)
+            submitted = join_car(self.bus, self.wireless.cfg.car_iface, profile_id, raw)
         roles.remember(self.owner, CAR)
-        print('已向 NetworkManager 提交车机网络连接')
+        print('已向 NetworkManager 提交车机网络连接' if submitted else '复用已有车机网络请求，未重新激活 Wi-Fi')

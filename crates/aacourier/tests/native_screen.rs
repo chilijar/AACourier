@@ -19,12 +19,14 @@ async fn hevc_requires_acceptance_and_main_only_never_opens_stream_111() {
     std::env::remove_var("AAC_MAIN_NATIVE");
     std::env::remove_var("AAC_VIDEO_MODE");
     std::env::set_var("AAC_MAIN_ONLY", "1");
-    for hevc in [false, true] {
+    for (hevc, views) in [(false, false), (true, false), (false, true), (true, true)] {
+        std::env::set_var("AAC_VIEW_AREAS", if views { "1" } else { "0" });
         let mut car = LabCar::spawn_full_with_alt(
             LabMode::Lenient,
             HomekitStorageFile::memory(),
             CarIdentity {
-                main_size: Some((2732, 794)),
+                main_size: Some(if views { (2736, 800) } else { (2732, 794) }),
+                main_view: Some((2736, 798)),
                 hevc,
                 ..Default::default()
             },
@@ -54,17 +56,32 @@ async fn hevc_requires_acceptance_and_main_only_never_opens_stream_111() {
         let displays = plan.wanted();
         assert_eq!(displays.cluster, None);
         assert_eq!(displays.main.uses_hevc(), hevc);
+        let expected = match (hevc, views) {
+            (true, true) => (2736, 798),
+            (true, false) => (2732, 794),
+            (false, true) => (1920, 560),
+            (false, false) => (1920, 558),
+        };
         assert_eq!(
-            displays.main.visible(),
-            if hevc { (2732, 794) } else { (1920, 558) }
+            car.report()
+                .offered_features
+                .iter()
+                .any(|f| f == "ViewAreas"),
+            views
         );
-        if hevc {
+        assert_eq!(displays.main.visible(), expected);
+        {
             // FFmpeg lavfi color=green:size=3840x2160:rate=30, one libx265 frame,
             // x265-params bframes=0:info=0. VPS/SPS/PPS followed by IDR_N_LP.
-            let bytes = include_bytes!("fixtures/green-4k.hevc");
+            // AVC：同一颜色 1920×1080，libx264 baseline 单 slice，剥离 SEI。
+            let bytes: &[u8] = if hevc {
+                include_bytes!("fixtures/green-4k.hevc")
+            } else {
+                include_bytes!("fixtures/green-1080p.h264")
+            };
             let idr = bytes
-                .windows(5)
-                .position(|w| w == [0, 0, 1, 0x28, 1])
+                .windows(4)
+                .position(|w| w[..3] == [0, 0, 1] && w[3] == if hevc { 0x28 } else { 0x65 })
                 .unwrap();
             assert!(hub.send_video(VideoEvent::Config(bytes[..idr].to_vec())));
             assert!(hub.send_video(VideoEvent::Frame {
@@ -78,10 +95,10 @@ async fn hevc_requires_acceptance_and_main_only_never_opens_stream_111() {
                 }
             })
             .await
-            .expect("HEVC 关键帧应到达接收端");
+            .expect("主屏关键帧应到达接收端");
             let screen = car.report().screen;
-            assert!(screen.hevc);
-            assert_eq!(screen.config_wh, Some((2732, 794)));
+            assert_eq!(screen.hevc, hevc);
+            assert_eq!(screen.config_wh, Some(expected));
             assert_eq!(screen.keyframes, 1);
             assert_eq!(screen.annexb_errors, 0);
         }

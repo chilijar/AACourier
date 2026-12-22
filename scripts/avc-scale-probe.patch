@@ -1,0 +1,94 @@
+--- a/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+@@ -352,7 +352,7 @@
+             .ok_or(RtspError::ProtocolViolation("client missing"))?;
+         let id = rand::random::<u64>().saturating_add(1);
+
+-        let (session, sink) = ScreenTransmitSession::new(
++        let (mut session, sink) = ScreenTransmitSession::new(
+             self.streams.cipher,
+             id,
+             media_clock.boxed(),
+@@ -362,6 +362,9 @@
+             latency,
+         );
+
++        if stream_type == StreamType::Screen {
++            session.select_avc_probe(display.width_pixels, display.height_pixels);
++        }
+         let display_uuid = display.uuid.clone();
+         let setup = Setup::new(&[StreamDescriptionScreen::new(id, stream_type, latency, &display_uuid).into()]);
+         let guard = Self::create_guard(sink, stream_type, self.teardown_queue_tx.clone());
+--- a/vendor/catplay/carplay/catplay_carplay/src/screen/tx/screen_tx_session.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/screen/tx/screen_tx_session.rs
+@@ -1,3 +1,5 @@
++#[path = "avc-rect.rs"]
++mod rect;
+ use std::{
+     collections::VecDeque,
+     sync::{Arc, Mutex},
+@@ -40,6 +42,8 @@
+ }
+
+ pub struct ScreenTransmitSession {
++    avc_probe: Option<rect::Probe>,
++    probe_active: bool,
+     closed: Arc<Mutex<bool>>,
+
+     clock: MediaClockBox,
+@@ -89,6 +93,8 @@
+         );
+
+         let me = Self {
++            avc_probe: None,
++            probe_active: false,
+             closed,
+
+             clock,
+@@ -109,6 +115,15 @@
+             notify_frame_consumed,
+         };
+         (me, proxy)
++    }
++
++    // Read once per main stream. Fail closed to normal avcC on a missing/invalid marker.
++    pub(crate) fn select_avc_probe(&mut self, width: u32, height: u32) {
++        if (width, height) != (2732, 794) { return; }
++        let Some(dir) = std::env::var_os("AAC_RUNTIME_DIR") else { return };
++        let path = std::path::PathBuf::from(dir).join("avc-probe");
++        self.avc_probe = std::fs::read_to_string(path).ok()
++            .and_then(|mode| rect::Probe::select(&mode, (width, height)));
+     }
+
+     fn create_keep_alive(&mut self, now: Instant) -> ScreenFrame {
+@@ -178,15 +193,28 @@
+                 ScreenTransmitOp::Configure(config) => {
+                     debug!("Writing AVCC config now");
+                     self.nal_size_len = config.avcc.nal_size_len;
+-                    sink.write(ScreenFrame::config(&config))?;
++                    let mut packet = ScreenFrame::config(&config);
++                    self.probe_active = !config.hevc && (config.width, config.height) == (1920, 558) && !packet.data.is_empty();
++                    if self.probe_active {
++                        if let Some(probe) = self.avc_probe {
++                            probe.apply(&mut packet, (config.width, config.height));
++                        }
++                        eprintln!("[avc-probe] {:?} outer=1920x558 bytes={}", self.avc_probe, packet.data.len());
++                    }
++                    sink.write(packet)?;
+                 }
+                 ScreenTransmitOp::Frame(frame) => {
+                     debug!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
+-                    let screen_frame = ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
++                    let mut screen_frame = ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
+                         .map_err(|e| RtspError::UnexpectedState(format!("unexpected failure during NAL serialization: {e:?}")))?;
+                     if self.keep_alive_send_stats_as_body {
+                         self.frames_since_keepalive += 1;
+                         self.bytes_since_keepalive += screen_frame.data.len() as u64;
++                    }
++                    if self.probe_active {
++                        if let Some(probe) = self.avc_probe {
++                            probe.apply(&mut screen_frame, (1920, 558));
++                        }
+                     }
+                     sink.write_composite(screen_frame)?;
+                     self.notify_frame_consumed.notify();

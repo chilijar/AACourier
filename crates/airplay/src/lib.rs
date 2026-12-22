@@ -32,6 +32,7 @@
 //! | `pairing`（catplay_carplay/src/pairing） | HomeKit 配对（setup/verify） | bootstrap 内部 + 预配对测试 |
 
 pub mod audio;
+mod audio_policy;
 pub mod client;
 pub mod discover;
 pub mod input;

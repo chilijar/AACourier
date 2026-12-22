@@ -337,6 +337,79 @@ class PhoneHintTest(unittest.TestCase):
         self.assertIsNone(self.wireless.phones.candidate({A: OK}, 31, False))
         self.assertEqual(self.wireless.phones.candidate({A: OK}, 32, False), A)
 
+    @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, UUIDs=[HFP_AG])})
+    def test_display_reconfigure_retries_bound_phone_only_after_tcp_closes(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        self.connect(B)
+        self.popen.return_value.poll.return_value = 0
+        self.popen.return_value.returncode = 0
+        ready = self.path.with_name('aa-ready')
+        ready.write_text(f'{w.cfg.endpoint} session-b')
+        self.tcp.return_value = (True, True)
+        self.clock.return_value = 1
+        w.tick()
+        self.assertEqual(w.bound_phone, ('session-b', B))
+        w.phones.last_tried = B
+        notice = self.path.with_name('aa-reconfigure')
+        notice.write_text(ready.read_text())
+        self.clock.return_value = 2
+        w.tick()
+        self.assertTrue(notice.exists())
+        self.tcp.return_value = (True, False)
+        self.clock.return_value = 3
+        w.tick()
+        self.assertFalse(notice.exists())
+        self.clock.return_value = 4.99
+        w.tick()
+        devices.assert_not_called()
+        self.clock.return_value = 5
+        w.tick()
+        self.assertEqual(w.phones.last_tried, B)
+        self.assertEqual(self.interface.ConnectProfile.call_args.args, (HFP_AG,))
+        self.interface.Connect.assert_not_called()
+        self.clock.return_value = 20
+        error = Mock(**{'get_dbus_name.return_value': 'org.freedesktop.DBus.Error.NoReply'})
+        self.interface.ConnectProfile.call_args.kwargs['error_handler'](error)
+        self.clock.return_value = 21
+        w.tick()
+        self.assertEqual(w.phones.last_tried, B)
+        self.interface.Connect.assert_called_once()
+        self.interface.ConnectProfile.assert_called_once()
+
+    @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, Trusted=False)})
+    def test_fast_recall_does_not_wake_another_phone_if_original_loses_trust(self, devices):
+        self.interface.Get.return_value = False
+        w = self.wireless
+        w.roles.remember(B, PHONE)
+        w.bound_phone = ('first', B)
+        for name in ('aa-ready', 'aa-reconfigure'):
+            self.path.with_name(name).write_text(f'{w.cfg.endpoint} first')
+        w.tick()
+        self.clock.return_value = 2
+        w.tick()
+        self.interface.Connect.assert_not_called()
+        self.interface.ConnectProfile.assert_not_called()
+        self.clock.return_value = 7
+        w.tick()
+        self.interface.Connect.assert_called_once()
+
+    def test_reconfigure_never_shortens_switch_or_replays_stale_token(self):
+        w = self.wireless
+        w.roles.remember(A, PHONE)
+        w.bound_phone = ('first', A)
+        w.phones.next_try = 12
+        self.switch_event()
+        notice = self.path.with_name('aa-reconfigure')
+        notice.write_text(f'{w.cfg.endpoint} first')
+        w.tick()
+        self.assertEqual(w.phones.switch_until, 30)
+        self.assertEqual(w.phones.next_try, 12)
+        self.path.with_name('aa-ready').write_text(f'{w.cfg.endpoint} second')
+        notice.write_text(f'{w.cfg.endpoint} first')
+        w.tick()
+        self.assertEqual(w.phones.next_try, 12)
+
     def test_stale_switch_never_delays_ordinary_reconnect(self):
         for event, age in [('10.0.0.2:5277 first', 0), ('10.0.0.1:5277 old', 0),
                            ('malformed', 0), (None, 30), (None, -1)]:
@@ -506,6 +579,7 @@ class RolesTest(unittest.TestCase):
         from bluez_car import NM
         cfg = Mock(iface='testwifi', courier='/test/aacourier', aa_port=5277)
         shared = object.__new__(SharedWifi)
+        shared.dmc = Mock()
         shared.cfg = cfg
         shared.wireless = Mock(roles=Roles('02:00:00:00:00:02'))
         shared.wireless.car.device_uuid = 'A5228B06-6704-4B50-9F84-3F84F6401817'
@@ -553,6 +627,32 @@ class RolesTest(unittest.TestCase):
         self.assertIn('listen/192.0.2.40:5277', args)
         self.assertIn('192.0.2.42:7000', args)
         self.assertEqual(cfg.bssid, '02:00:00:00:00:01')
+
+    def test_repeated_car_credentials_preserve_pending_and_active_projection(self):
+        from shared_wifi import SharedWifi
+        shared = object.__new__(SharedWifi)
+        shared.skip_pin_once = False
+        shared.cached_ap = Mock(return_value=None)
+        shared.dmc = Mock()
+        shared.cfg = Mock(iface='wlan0', runtime_dir=self.enterContext(TemporaryDirectory()))
+        shared.nic, shared.active = '/nic', None
+        shared.nm = Mock()
+        shared.nm.AddAndActivateConnection2.return_value = ('/profile', '/active', {})
+        shared.props = Mock()
+        shared.props.return_value.Get.return_value = '/'
+        raw = bytes([2, 3, 8]) + b'car12345678'
+        self.assertTrue(shared.join('profile', raw, True))
+        shared.set_endpoint(bytes([192, 0, 2, 42, 0x1b, 0x58]))
+        previous = (shared.key, shared.hint, shared.hint_deadline, shared.join_deadline)
+        self.assertFalse(shared.join('profile', raw))
+        shared.props.return_value.Get.return_value = '/active'
+        shared.network_pending = False
+        self.assertFalse(shared.join('profile', raw))
+        for profile, credentials in [('other', raw), ('profile', raw[:-1] + b'9')]:
+            with self.assertRaises(ValueError):
+                shared.join(profile, credentials)
+        self.assertEqual(previous, (shared.key, shared.hint, shared.hint_deadline, shared.join_deadline))
+        shared.nm.AddAndActivateConnection2.assert_called_once()
 
     def test_car_network_is_scoped_and_rejects_invalid_credentials(self):
         from bluez_car import wifi_settings

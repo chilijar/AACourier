@@ -48,6 +48,12 @@ async fn main() {
                 .filter(|&(w, h)| w > 0 && h > 0)
                 .unwrap_or_else(|| panic!("LABCAR_MAIN 应为 <宽>x<高>，收到 {size:?}"))
         }),
+        main_view: std::env::var("LABCAR_VIEW").ok().map(|size| {
+            size.split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or_else(|| panic!("LABCAR_VIEW 应为 <宽>x<高>，收到 {size:?}"))
+        }),
         hevc: std::env::var("LABCAR_HEVC").as_deref() == Ok("1"),
         ..Default::default()
     };

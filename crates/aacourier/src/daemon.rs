@@ -233,11 +233,14 @@ pub fn run(cfg: Config) -> RunSummary {
         };
         let report = session.run(budget);
         // 在释放 TCP 之前通知，避免引导进程先看到空闲而召回旧手机。
-        if report.end == SessionEnd::UserDisconnect {
-            if let Some((dir, event)) = wireless {
-                if let Err(e) = crate::identity::publish(&dir.join("aa-switch"), event.as_bytes(), false) {
-                    eprintln!("[aacourier] AA 换机通知失败：{e}");
-                }
+        let notification = match report.end {
+            SessionEnd::UserDisconnect => Some("aa-switch"),
+            SessionEnd::Reconfigure => Some("aa-reconfigure"),
+            _ => None,
+        };
+        if let (Some(name), Some((dir, event))) = (notification, wireless) {
+            if let Err(e) = crate::identity::publish(&dir.join(name), event.as_bytes(), false) {
+                eprintln!("[aacourier] {name} 通知失败：{e}");
             }
         }
         drop(session);

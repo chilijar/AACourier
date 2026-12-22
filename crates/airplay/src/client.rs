@@ -86,6 +86,9 @@ async fn connect_inner(
     timeout: Duration,
 ) -> Result<Session, SessionError> {
     let mut controller_features = Vec::new();
+    if std::env::var("AAC_VIEW_AREAS").as_deref() == Ok("1") {
+        controller_features.push(ControllerFeature::ViewAreas);
+    }
     if std::env::var("AAC_MAIN_ONLY").as_deref() != Ok("1") {
         controller_features.push(ControllerFeature::AltScreen);
     }
@@ -97,6 +100,17 @@ async fn connect_inner(
     if !avc_only {
         controller_features.push(ControllerFeature::Hevc);
     }
+    connect_with_features(peer_ip, homekit, remote_homekit_id, timeout, controller_features).await
+}
+
+/// 为一次初始 SETUP 显式指定能力列表，供独立会话对照实验使用。
+pub async fn connect_with_features(
+    peer_ip: SocketAddr,
+    homekit: HomekitStorageRef,
+    remote_homekit_id: Option<Uuid>,
+    timeout: Duration,
+    controller_features: Vec<ControllerFeature>,
+) -> Result<Session, SessionError> {
     let bootstrap = AirPlayTransmitterBootstrap {
         homekit,
         peer_ip,

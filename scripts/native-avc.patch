@@ -1,0 +1,132 @@
+--- a/crates/aacourier/Cargo.toml
++++ b/crates/aacourier/Cargo.toml
+@@ -28,3 +28,18 @@
+ [[bin]]
+ name = "aacourier"
+ path = "src/main.rs"
++
++[dependencies.gst]
++package = "gstreamer"
++version = "0.24"
++features = ["v1_22"]
++
++[dependencies.gst-app]
++package = "gstreamer-app"
++version = "0.24"
++features = ["v1_22"]
++
++[dependencies.gst-video]
++package = "gstreamer-video"
++version = "0.24"
++features = ["v1_22"]
+--- a/crates/aacourier/src/carlink.rs
++++ b/crates/aacourier/src/carlink.rs
+@@ -22,6 +22,7 @@
+ //! 会因 JoinError::Cancelled 恐慌——vendor 已知问题，零改动原则下绕开）。
+
+ mod video_survey;
++pub(crate) mod native;
+
+ use std::collections::HashSet;
+ use std::fs;
+@@ -433,7 +434,15 @@
+     // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
+     // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
+     // 那一路补发，其余都在主屏
++    let transcode = main.visible() == (2732, 794) && main.uses_hevc() && !session.enabled_features().contains(&ControllerFeature::Hevc);
++    let mut native_marker = crate::identity::Online::default();
++    native_marker.set("native-avc", transcode);
++    let refresh = Arc::new(AtomicBool::new(false));
+     let ask = |cluster: bool| {
++        if transcode && !cluster {
++            refresh.store(true, Ordering::Release);
++            return true;
++        }
+         let sent =
+             if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
+         eprintln!(
+@@ -462,13 +471,18 @@
+             hub.request_reconfigure();
+         }
+     };
++    let (video, cfg) = if transcode {
++        (native::bridge(feed.video, Arc::clone(hub), Arc::clone(&refresh)), airplay::video::VideoRelayConfig { width: 2732, height: 794, ..Default::default() })
++    } else {
++        (feed.video, airplay::video::VideoRelayConfig {
++            width: main.codec.size().0, height: main.codec.size().1,
++            main_display: Some(main), ..Default::default()
++        })
++    };
+     let pump = airplay::tunnel::run_full(
+         session,
+         feed.letters,
+-        Some((feed.video, airplay::video::VideoRelayConfig {
+-            width: main.codec.size().0, height: main.codec.size().1,
+-            main_display: Some(main), ..Default::default()
+-        })),
++        Some((video, cfg)),
+         Some(feed.input_tx),
+         Some(feed.audio),
+         TUNNEL_FOREVER,
+@@ -502,6 +516,10 @@
+         tokio::select! {
+             result = &mut pump => break result,
+             _ = confirm.tick(), if plan.is_some() => {
++                if transcode && !native::available() {
++                    hub.close();
++                    return HoldEnd::Closed("原生转码停止，重建直通会话".into());
++                }
+                 if let Some(plan) = plan { plan.confirm(); }
+             }
+             result = &mut alt_pump, if alt_running => {
+--- a/crates/aacourier/src/daemon.rs
++++ b/crates/aacourier/src/daemon.rs
+@@ -66,6 +66,7 @@
+
+ /// 运行守护进程，直到 [`Config::run_for`] 时限（`None` = 一直运行）。
+ pub fn run(cfg: Config) -> RunSummary {
++    crate::carlink::native::init();
+     let stats = Sinks::new();
+     let state = Arc::new(LinkState::default());
+     // AA 侧出口 → 车机会话的转发桥（未配 --car-forward 时桥上没有车机会话，
+--- a/crates/aacourier/src/video_policy.rs
++++ b/crates/aacourier/src/video_policy.rs
+@@ -46,6 +46,9 @@
+ impl Screen {
+     fn options(self) -> Vec<MainDisplay> {
+         let (w, h) = (self.width, self.height);
++        if (w, h) == (2732, 794) && !self.hevc && crate::carlink::native::available() {
++            return vec![MainDisplay::native(w, h).unwrap(), MainDisplay::fit(Size::W1920H1080, w, h)];
++        }
+         let Some(native) = MainDisplay::native(w, h) else {
+             // 奇数边长向下对齐；超出最大画布仍按比例适配。
+             if w < 800 || h < 480 {
+@@ -107,6 +110,7 @@
+
+ impl VideoPolicy {
+     fn file(&self) -> Option<PathBuf> {
++        if (self.screen?.width, self.screen?.height) == (2732, 794) && !self.screen?.hevc { return None; }
+         let car = self.screen?.id?;
+         let phone = self.phone?;
+         Some(
+@@ -143,7 +147,7 @@
+     }
+
+     pub fn connect(&mut self, screen: Screen) -> MainDisplay {
+-        if self.screen != Some(screen) {
++        if self.screen != Some(screen) || (!screen.hevc && !crate::carlink::native::available() && self.options.first().is_some_and(|d|d.uses_hevc())) {
+             self.screen = Some(screen);
+             self.select();
+         }
+--- a/crates/airplay/src/video.rs
++++ b/crates/airplay/src/video.rs
+@@ -247,6 +247,9 @@
+                         aahost::av_timing::mark("screen", [2, pts_us, data.len() as u64, at,
+                             aahost::av_timing::now(), self.screen.queue_len() as u64, 0, 0]);
+                         self.report.frames_pushed += 1;
++                        if self.output_size==(2732,794) && self.report.frames_pushed%30==1 {
++                            eprintln!("[native] screen={} skipped={} queue={}",self.report.frames_pushed,self.report.frames_skipped,self.screen.queue_len());
++                        }
+                         self.report.bytes_pushed += data.len();
+                         if is_keyframe {
+                             self.report.keyframes_pushed += 1;

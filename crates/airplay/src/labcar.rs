@@ -37,7 +37,7 @@ use catplay_carplay::{
         AirPlayReceiverProfile, AirPlayReceiverSink,
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
-    audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
+    audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer, RingSegment},
     msg::{AudioFormat, AudioType, ControllerFeature, Display, HidDevice, InfoMessageResponse, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
     rtsp_session::{RtspReceiver, RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
@@ -116,10 +116,16 @@ pub struct AudioStats {
     /// Start/Pause/Stop 生命周期事件数。
     pub starts: usize,
     pub stops: usize,
-    /// 到达样本数（环 written 增量累计，i16）。
+    /// 到达样本数（仅实际 PCM，i16）。
     pub samples: usize,
     /// 到达字节数（样本 × 2）。
     pub bytes: usize,
+    /// 主音频流实际解码的 PCM 绝对峰值（静音为零）。
+    pub main_peak: u16,
+    /// 辅助音频流实际解码的 PCM 绝对峰值（静音为零）。
+    pub alt_peak: u16,
+    /// 主音频归属变化，true 表示手机角色使用。
+    pub controller_updates: Vec<bool>,
     /// 最近一次打开的流（MainAudio/AltAudio）。
     pub last_stream: Option<String>,
 }
@@ -131,13 +137,15 @@ pub struct CarIdentity {
     pub model: String,
     /// 指定实验室车机主屏的像素尺寸，默认沿用 catplay 的声明。
     pub main_size: Option<(u32, u32)>,
+    /// 主屏单视区，只有对端提出 ViewAreas 才回传。
+    pub main_view: Option<(i32, i32)>,
     /// 在初始 SETUP 中接受手机提出的 HEVC 能力。
     pub hevc: bool,
 }
 
 impl Default for CarIdentity {
     fn default() -> Self {
-        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, hevc: false }
+        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, main_view: None, hevc: false }
     }
 }
 
@@ -468,6 +476,9 @@ impl AirPlayReceiverSink for LabSink {
         if self.alt.is_some() && offered.contains(&ControllerFeature::AltScreen) {
             enabled.push(ControllerFeature::AltScreen);
         }
+        if self.identity.main_view.is_some() && offered.contains(&ControllerFeature::ViewAreas) {
+            enabled.push(ControllerFeature::ViewAreas);
+        }
         if self.identity.hevc && offered.contains(&ControllerFeature::Hevc) {
             enabled.push(ControllerFeature::Hevc);
         }
@@ -482,6 +493,15 @@ impl AirPlayReceiverSink for LabSink {
         if let Some((w, h)) = self.identity.main_size {
             main.width_pixels = w;
             main.height_pixels = h;
+        }
+        if let Some((width_pixels, height_pixels)) = self.identity.main_view {
+            if self.report.lock().unwrap().offered_features.iter().any(|f| f == "ViewAreas") {
+                main.initial_view_area = Some(0);
+                main.view_areas = Some(vec![catplay_carplay::msg::ViewArea {
+                    origin_x_pixels: 0, origin_y_pixels: 0, width_pixels, height_pixels,
+                    safe_area: None, view_area_status_bar_edge: None,
+                }]);
+            }
         }
         info.displays.push(main);
         // 第二路屏幕（仪表显示屏）：uuid 不同于主屏，手机据此把它选作 stream 111 的目标
@@ -504,8 +524,13 @@ impl AirPlayReceiverSink for LabSink {
     }
 
     async fn on_modes(&mut self, modes: &catplay_carplay::modes::AirPlayModeState) {
+        let mut r = self.report.lock().unwrap();
+        let controller = modes.main_audio.entity() == catplay_carplay::modes::EntityEnum::Controller;
+        if r.audio.controller_updates.last() != Some(&controller) {
+            r.audio.controller_updates.push(controller);
+        }
         if modes.screen.entity() == catplay_carplay::modes::EntityEnum::Controller {
-            self.report.lock().unwrap().controller_screen_updates += 1;
+            r.controller_screen_updates += 1;
         }
     }
 
@@ -546,8 +571,8 @@ impl AirPlayReceiverSink for LabSink {
             r.audio.opens += 1;
             r.audio.last_stream = Some(format!("{stream_type:?}"));
         }
-        // Phase 2：真实收流——观测 player（样本统计经环 stat 增量）
-        Ok(Box::new(LabAudioPlayer { report: self.report.clone(), ring: None, last_written: 0 }))
+        // Phase 2：真实收流——观测 player
+        Ok(Box::new(LabAudioPlayer { report: self.report.clone(), ring: None, stream_type }))
     }
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
@@ -628,12 +653,11 @@ impl AsyncShutdown for LabScreenSink {}
 
 /// 车机侧音频流观测 player（Phase 2：`open_audio` 返回）。
 ///
-/// catplay audio_rx 把 PCM 环消费者交给本 player——统计环 written 增量
-/// （样本到达量），不复制不播放。真车对应物是车机的音频输出管线。
+/// 消费接收环并分流统计真实 PCM，避免把静音、缺口或单路到达当成双流成功。
 struct LabAudioPlayer {
     report: Arc<Mutex<CarReport>>,
     ring: Option<RingConsumer<i16>>,
-    last_written: usize,
+    stream_type: StreamType,
 }
 
 impl AudioPlayer for LabAudioPlayer {
@@ -653,12 +677,17 @@ impl AudioPlayer for LabAudioPlayer {
             AudioPlayerEvent::Pause => {}
             AudioPlayerEvent::AddedDataToRing => {
                 if let Some(ring) = self.ring.as_mut() {
-                    let s = ring.stat();
-                    if s.written >= self.last_written {
-                        let delta = s.written - self.last_written;
-                        self.last_written = s.written;
-                        r.audio.samples += delta;
-                        r.audio.bytes += delta * 2;
+                    let available = ring.stat().readable;
+                    for segment in ring.iter_segments(available, false) {
+                        let RingSegment::Data(pcm) = segment else { continue };
+                        r.audio.samples += pcm.len();
+                        r.audio.bytes += pcm.len() * 2;
+                        let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+                        match self.stream_type {
+                            StreamType::MainAudio => r.audio.main_peak = r.audio.main_peak.max(peak),
+                            StreamType::AltAudio => r.audio.alt_peak = r.audio.alt_peak.max(peak),
+                            _ => {}
+                        }
                     }
                 }
             }

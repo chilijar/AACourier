@@ -15,7 +15,7 @@ for file in aacourier aac-iap2 aac-wpp; do
     mv "/usr/local/bin/$file.new" "/usr/local/bin/$file"
 done
 install -d -m 0755 /usr/local/libexec/aacourier
-install -m 0644 bluez_aa.py bluez_car.py roles.py shared_wifi.py pair_phone.py /usr/local/libexec/aacourier/
+install -m 0644 bluez_aa.py bluez_car.py roles.py shared_wifi.py native_dmc.py pair_phone.py /usr/local/libexec/aacourier/
 install -m 0644 systemd/aacourier-shared.service systemd/aacourier-bluetooth.service systemd/aacourier-pair-phone.service /etc/systemd/system/
 systemd-analyze verify aacourier-shared.service aacourier-bluetooth.service aacourier-pair-phone.service
 systemctl daemon-reload

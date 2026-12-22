@@ -79,12 +79,17 @@ async fn pcm_fixture_relay_to_audio_streams() {
     assert_eq!(media_report.audio.guidance_events, 6, "{:?}", media_report.audio);
     assert_eq!(media_report.audio.media_events, 4, "{:?}", media_report.audio);
     assert_eq!(media_report.audio.media_samples, total_media_samples);
-    assert_eq!(media_report.audio.guidance_samples, total_guidance_samples);
+    // labcar 声明 AltAudio/Default 只支持双声道 PCM，单声道必须复制两份。
+    assert_eq!(media_report.audio.guidance_samples, total_guidance_samples * 2);
+    assert_eq!(media_report.audio.unready_samples, 0);
     assert_eq!(media_report.audio.overflow_samples, 0, "{:?}", media_report.audio);
 
     // ⑤ 车侧对账：双流 open + 锚定 + 样本到达（RTP/UDP 通路）
     let rep = car.report();
     let a = &rep.audio;
+    // 两路信号幅度刻意不同，同时检查静音、错路和 i16 字节序。
+    assert_eq!((a.main_peak, a.alt_peak), (9000, 12000), "{a:?}");
+    assert_eq!(a.controller_updates, [true, false], "{a:?}");
     assert!(a.opens >= 2, "双流应开: {a:?}");
     assert!(a.anchors >= 1, "时间线锚定: {a:?}");
     assert!(a.samples > 1000, "车侧样本到达: {a:?}");

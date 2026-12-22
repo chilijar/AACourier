@@ -1,0 +1,84 @@
+--- a/crates/aahost/src/lib.rs
++++ b/crates/aahost/src/lib.rs
+@@ -38,4 +38,5 @@
+
+ pub mod audio_pipeline;
++pub mod av_timing;
+ pub mod input;
+ pub mod link;
+--- a/crates/aahost/src/session.rs
++++ b/crates/aahost/src/session.rs
+@@ -425,4 +425,5 @@
+     /// 消息边界由帧标志承载——见 read_encrypted_message）。
+     msg_fragment: Option<(ChannelId, Vec<u8>)>,
++    timing: [u64; 3],
+ }
+
+@@ -498,4 +499,8 @@
+         let fl = header[1];
+         let size = u16::from_be_bytes([header[2], header[3]]) as usize;
++        let timed = matches!(channel, 2 | 5) && fl & wire::flags::ENCRYPTED != 0;
++        if timed && fl & wire::flags::FIRST != 0 {
++            self.timing = [crate::av_timing::now(), 0, 0];
++        }
+         let is_first_frag = fl & wire::flags::FIRST != 0 && fl & wire::flags::LAST == 0;
+         let mut ext = [0u8; 4];
+@@ -505,4 +510,8 @@
+         let mut payload = vec![0u8; size];
+         self.stream.read_exact(&mut payload)?;
++        if timed {
++            self.timing[1] = crate::av_timing::now();
++            self.timing[2] += 1;
++        }
+         Ok(Frame {
+             channel,
+@@ -755,4 +764,5 @@
+             fragment: None,
+             msg_fragment: None,
++            timing: [0; 3],
+         };
+
+@@ -1589,4 +1599,5 @@
+             // AV 数据消息：完成重组后才确认一次，不逐片确认。
+             (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::DATA) => {
++                let assembled = crate::av_timing::now();
+                 // AADUMP：视频流落盘（Annex-B 原样，跳过 DATA 头 8B 时戳）
+                 if channel == 2 && body.len() > 8 {
+@@ -1604,4 +1615,10 @@
+                     push_varint_field(&mut ack, 2, 1);
+                     self.send_encrypted(channel, av_msg::ACK, &ack)?;
++                }
++                if matches!(channel, 2 | 5) && body.len() >= 8 {
++                    let [header, payload, fragments] = self.ssl.get_ref().timing;
++                    let pts = u64::from_be_bytes(body[..8].try_into().unwrap());
++                    crate::av_timing::mark("aa", [channel as u64, pts, body.len() as u64,
++                        header, payload, assembled, crate::av_timing::now(), fragments]);
+                 }
+                 // Phase 2：视频事件出口（帧 → AirPlay 屏幕流转发方；主屏与仪表显示屏）
+--- a/crates/airplay/src/audio.rs
++++ b/crates/airplay/src/audio.rs
+@@ -190,4 +190,5 @@
+     /// 处理一个音频事件（PCM 写环；环未装配时静默丢弃——RTP 任务未就绪）。
+     pub fn on_event(&mut self, ev: AudioEvent) {
++        let at = aahost::av_timing::now();
+         let (stream, is_media) = match &ev {
+             AudioEvent::Media { .. } => (&mut self.media, true),
+@@ -197,4 +198,6 @@
+         let (written, overflow) = stream.write_pcm(&samples);
+         if is_media {
++            aahost::av_timing::mark("pcm", [5, ev.pts_us(), written as u64, at,
++                aahost::av_timing::now(), overflow as u64, 0, 0]);
+             self.report.media_events += 1;
+             self.report.media_samples += written;
+--- a/crates/airplay/src/video.rs
++++ b/crates/airplay/src/video.rs
+@@ -242,6 +242,9 @@
+                     chacha_tag_buf: BytesMut::new(),
+                 };
++                let at = aahost::av_timing::now();
+                 match self.screen.push_frame(frame).await {
+                     Ok(()) => {
++                        aahost::av_timing::mark("screen", [2, pts_us, data.len() as u64, at,
++                            aahost::av_timing::now(), self.screen.queue_len() as u64, 0, 0]);
+                         self.report.frames_pushed += 1;
+                         self.report.bytes_pushed += data.len();

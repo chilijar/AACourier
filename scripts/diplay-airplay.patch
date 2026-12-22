@@ -75,3 +75,87 @@
 +            self.pending_ack.unacked_packets += 1;
          }
 -        self.pending_ack.unacked_packets += 1;
+--- a/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/client.rs
++++ b/vendor/catplay/carplay/catplay_carplay/src/carplay_tx/client.rs
+@@ -14,6 +14,46 @@
+ use catplay_hap::{HomekitStorageRef, auth_setup::MfiSapSuccess};
+ use log::debug;
+ use uuid::Uuid;
++
++// Inspect the serialized plist before typed decoding can discard unknown feature names.
++// Only record capability fields, never the full request or reply.
++fn log_video_features(message: &str, payload: &[u8]) {
++    use catplay_plist::Value;
++
++    let Ok(Value::Dictionary(fields)) = Value::from_bytes(payload) else {
++        eprintln!("[carplay] HEVC {message}: no readable plist dictionary");
++        return;
++    };
++    if message == "/info response" && !fields.contains_key("hevcInfo") {
++        eprintln!("[carplay] HEVC /info response: hevcInfo absent");
++    }
++    let mut found = false;
++    for (key, value) in fields.iter() {
++        let name = key.to_ascii_lowercase();
++        if !name.contains("feature") && !name.contains("hevc") && !name.contains("265") {
++            continue;
++        }
++        found = true;
++        match value {
++            Value::Array(values) => {
++                let items: Vec<_> = values.iter().take(64).map(|entry| {
++                    entry.as_string().map_or_else(|| "<non-string>".to_owned(), |s| s.chars().take(80).collect())
++                }).collect();
++                eprintln!("[carplay] HEVC {message} {key:?}: {items:?} ({} items)", values.len());
++            }
++            Value::String(text) => {
++                let text: String = text.chars().take(80).collect();
++                eprintln!("[carplay] HEVC {message} {key:?}: {text:?}");
++            }
++            Value::Boolean(value) => eprintln!("[carplay] HEVC {message} {key:?}: {value}"),
++            Value::Dictionary(_) => eprintln!("[carplay] HEVC {message} {key:?}: present (dictionary)"),
++            _ => eprintln!("[carplay] HEVC {message} {key:?}: present (non-string scalar or data)"),
++        }
++    }
++    if !found {
++        eprintln!("[carplay] HEVC {message}: no capability fields");
++    }
++}
+
+ #[derive(Clone)]
+ pub struct AirPlayRtspClient {
+@@ -45,13 +85,10 @@
+     pub async fn initial_setup(&self, req: InitialSetup) -> RtspResult<InitialSetupResponse> {
+         let mut req = RtspRequest::with_plist(RtspMethod::Setup, "/setup", req)?;
+         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
+-        let resp = self
+-            .rtsp
+-            .request_timeout(req, self.timeout)
+-            .await?
+-            .ok_payload()?;
+-
+-        Ok(resp)
++        log_video_features("SETUP request", &req.payload);
++        let resp = self.rtsp.request_timeout(req, self.timeout).await?;
++        log_video_features("SETUP response", &resp.payload);
++        resp.ok_payload()
+     }
+
+     pub async fn setup(&self, req: Setup) -> RtspResult<SetupResponse> {
+@@ -69,13 +106,9 @@
+     pub async fn info(&self) -> RtspResult<InfoMessageResponse> {
+         let mut req = RtspRequest::with_plist(RtspMethod::Get, "/info", InfoMessage::default())?;
+         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
+-        let resp = self
+-            .rtsp
+-            .request_timeout(req, Self::INFO_TIMEOUT)
+-            .await?
+-            .ok_payload()?;
+-
+-        Ok(resp)
++        let resp = self.rtsp.request_timeout(req, Self::INFO_TIMEOUT).await?;
++        log_video_features("/info response", &resp.payload);
++        resp.ok_payload()
+     }
+
+     pub async fn teardown(&self, req: TeardownPayload) -> RtspResult<()> {

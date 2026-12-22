@@ -2,14 +2,14 @@
 //!
 //! **零转码 PCM 直投**：本仓 SDR 的音频 sink 声明即 PCM（ch4 导航播报
 //! 16k/48k 单声道 / ch5 媒体音乐 48k 双声道）——AA App 因此直接发 PCM，
-//! 我们原样写入 CarPlay 音频流的 PCM 环。
+//! 按车机输出声道数写入 PCM 环，声道不同时仅做复制或下混。
 //!
 //! ```text
 //! aahost（ch4/ch5）                          AirPlay 手机角色
 //!   DATA(0x0000) [8B 时戳][PCM i16 LE] ──→ AudioEvent
 //!                                            │
 //!              setup_audio(MainAudio, Media, PCM_48000_STEREO) ← ch5 媒体音乐
-//!              setup_audio(AltAudio,  Default, PCM_48000_MONO) ← ch4 导航播报
+//!              setup_audio(AltAudio,  Default, PCM 48k mono/stereo) ← ch4 导航播报
 //!                                            │
 //!   RelayRecorder.init(ring, control) ← catplay RTP 任务（环生产者交我）
 //!                                            │ ring.write(样本) + control
@@ -31,12 +31,13 @@ use catplay_carplay::{
         AudioStreamBasicDescription, RingProducer, WriteReport,
     },
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, TeardownGuard},
-    msg::{AudioFormat, AudioType, StreamType},
+    msg::{AudioType, StreamType},
     rtsp_frame::{RtspError, RtspResult},
 };
 use tokio::sync::mpsc;
 
-use aahost::audio_pipeline::{pcm_le_i16, AudioEvent};
+use aahost::audio_pipeline::AudioEvent;
+use crate::audio_policy::Channels;
 
 /// 音频流延迟（RTSP SETUP 声明——语音导航要求低延迟，30ms 形态）。
 const AUDIO_LATENCY: Duration = Duration::from_millis(30);
@@ -52,6 +53,8 @@ pub struct AudioReport {
     pub guidance_samples: usize,
     /// 环溢出丢弃的样本数（编码器消费速度跟不上时）。
     pub overflow_samples: usize,
+    /// RTP 录音器尚未装配时丢弃的样本数。
+    pub unready_samples: usize,
 }
 
 /// 转发错误。
@@ -108,7 +111,7 @@ impl AudioRecorder for RelayRecorder {
 struct AudioStream {
     ring_slot: Arc<Mutex<Option<RecorderRing>>>,
     _guard: TeardownGuard<StreamType>,
-    label: &'static str,
+    channels: Channels,
 }
 
 impl AudioStream {
@@ -116,9 +119,10 @@ impl AudioStream {
         transmitter: &AirPlayTransmitterProxyRef,
         stream_type: StreamType,
         audio_type: AudioType,
-        format: AudioFormat,
-        label: &'static str,
+        channels: Channels,
     ) -> Result<Self, AudioError> {
+        let format = channels.format();
+        eprintln!("[audio] SETUP {stream_type:?}/{audio_type:?} {format:?}");
         let ring_slot: Arc<Mutex<Option<RecorderRing>>> = Arc::new(Mutex::new(None));
         let recorder = RelayRecorder { ring_slot: ring_slot.clone() };
         let recorder: AudioRecorderBox<i16> = Box::new(recorder);
@@ -126,18 +130,18 @@ impl AudioStream {
             .setup_audio(AUDIO_LATENCY, stream_type, format, audio_type, None, recorder)
             .await
             .map_err(AudioError::Setup)?;
-        Ok(Self { ring_slot, _guard: guard, label })
+        Ok(Self { ring_slot, _guard: guard, channels })
     }
 
     /// 写一个 PCM 字节载荷进环；返回 (写入样本数, 溢出丢弃样本数)。
     ///
     /// 环满时 `write` 走 Partial（尾部样本丢弃——溢出计数）。
-    fn write_pcm(&mut self, data: &[u8]) -> (usize, usize) {
-        let samples = pcm_le_i16(data);
-        let mut written = samples.len();
+    fn write_pcm(&mut self, samples: &[i16]) -> (usize, usize) {
+        let mut written = 0;
         let mut overflow = 0usize;
         if let Some(r) = self.ring_slot.lock().unwrap().as_mut() {
-            if let WriteReport::Partial { written: w } = r.ring.write(&samples) {
+            written = samples.len();
+            if let WriteReport::Partial { written: w } = r.ring.write(samples) {
                 written = w;
                 overflow = samples.len().saturating_sub(w);
             }
@@ -148,7 +152,6 @@ impl AudioStream {
             }
             r.control.added_data_to_ring();
         }
-        let _ = self.label;
         (written, overflow)
     }
 }
@@ -164,27 +167,21 @@ pub struct AudioPump {
 }
 
 impl AudioPump {
-    /// 建双流：媒体音乐（MainAudio/Media/48k 双声道 ← AA ch5）+ 导航播报
-    /// （AltAudio/48k 单声道 ← AA ch4）。声道数随 AA 侧的声明（2026-12-13
-    /// 真机更正通道语义后的配对）。
-    ///
-    /// 待办（CarPlay 第二步）：格式应从车机 `/info` 声明的各流类型可用
-    /// 格式里选取并与 AA 侧声道数对齐——真车未必同时接受这两种 PCM 形态。
+    /// 按车机 `/info` 分别选择媒体和辅助音频的 48 kHz PCM 声道数。
     pub async fn start(transmitter: &AirPlayTransmitterProxyRef) -> Result<Self, AudioError> {
+        let formats = &transmitter.info_cached().audio_formats;
         let media = AudioStream::setup(
             transmitter,
             StreamType::MainAudio,
             AudioType::Media,
-            AudioFormat::PCM_48000_STEREO,
-            "media",
+            Channels::select(formats, true),
         )
         .await?;
         let guidance = AudioStream::setup(
             transmitter,
             StreamType::AltAudio,
             AudioType::Default,
-            AudioFormat::PCM_48000_MONO,
-            "guidance",
+            Channels::select(formats, false),
         )
         .await?;
         Ok(Self { media, guidance, report: AudioReport::default() })
@@ -196,7 +193,8 @@ impl AudioPump {
             AudioEvent::Media { .. } => (&mut self.media, true),
             AudioEvent::Guidance { .. } => (&mut self.guidance, false),
         };
-        let (written, overflow) = stream.write_pcm(ev.data());
+        let samples = stream.channels.convert(ev.data(), is_media);
+        let (written, overflow) = stream.write_pcm(&samples);
         if is_media {
             self.report.media_events += 1;
             self.report.media_samples += written;
@@ -205,6 +203,7 @@ impl AudioPump {
             self.report.guidance_samples += written;
         }
         self.report.overflow_samples += overflow;
+        self.report.unready_samples += samples.len() - written - overflow;
     }
 
     /// 观测报告快照。

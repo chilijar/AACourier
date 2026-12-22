@@ -201,9 +201,11 @@ class Phones:
             self.pending = None
             return
         if fresh:
-            self.roles.remember(self.pending, PHONE)
+            device = self.pending
+            self.roles.remember(device, PHONE)
             self.pending = None
             self.last_tried = None
+            return device
 
     def can_recall(self, now, tcp):
         # 只约束主动唤醒。begin 仍接受已授权手机，busy 的 12 秒退避不能缩短换机窗口。
@@ -239,6 +241,8 @@ class Wireless(dbus.service.Object):
         self.car = None
         self.before = None
         self.switch_token = None
+        self.bound_phone = None
+        self.recall_once = None
         self.child = None
         self.phone_hint_until = None
         self.connecting = False
@@ -288,6 +292,39 @@ class Wireless(dbus.service.Object):
                 self.switch_token = None
                 self.phones.switch_until = 0
 
+    def check_reconfigure(self, now):
+        # 只有确认过 WPP → AA 握手的那一场才加速。旧 TCP 仍在时不要领走通知。
+        path = self.cfg.runtime_dir / 'aa-reconfigure'
+        claimed = path.with_suffix('.claimed')
+        try:
+            path.replace(claimed)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            print('领取重配通知失败：', exc)
+            return
+        try:
+            endpoint, token = claimed.read_text(encoding='ascii').split()
+            if (self.bound_phone is None or self.bound_phone[0] != token
+                    or endpoint != self.cfg.endpoint or self.session_event() != token
+                    or self.switch_token is not None or self.phones.pending is not None
+                    or not 0 <= time.time() - claimed.stat().st_mtime < 12):
+                return
+            device = self.bound_phone[1]
+            if not self.roles.preferred(device, PHONE):
+                return
+            self.recall_once = (device, token, now + 10)
+            self.phones.next_try = now + 2
+            self.try_generic.discard(device)
+            print('显示重配：留 2 秒等待手机自行连入，再优先召回原手机')
+        except (OSError, ValueError) as exc:
+            print('重配通知无效：', type(exc).__name__)
+        finally:
+            try:
+                claimed.unlink(missing_ok=True)
+            except OSError as exc:
+                print('清理重配通知失败：', exc)
+
     def clear_phone_hint(self):
         self.phone_hint_until = None
         try:
@@ -327,6 +364,7 @@ class Wireless(dbus.service.Object):
             raise Rejected('Device is establishing CarPlay')
         self.check_switch(time.monotonic())
         self.phones.begin(str(device), props, time.monotonic(), tcp)
+        self.recall_once = None
         self.before = self.session_event()
         self.clear_phone_hint()
         fd = None
@@ -369,7 +407,7 @@ class Wireless(dbus.service.Object):
         if error:
             print('蓝牙重连未成：', error.get_dbus_name())
 
-    def reconnect(self, device, props):
+    def reconnect(self, device, props, retry_token=None):
         # Connected 也可能只是 LE。已投影过的手机优先唤醒经典蓝牙；不拆现有 ACL。
         peer = dbus.Interface(self.bus.get_object(BLUEZ, device), DEVICE)
         known = self.roles.role(device) == PHONE
@@ -379,6 +417,13 @@ class Wireless(dbus.service.Object):
                 # 本机可能没有 HFP 服务，下一轮允许退回普通 Connect。
                 if error.get_dbus_name() not in ('org.bluez.Error.AlreadyConnected', 'org.bluez.Error.InProgress'):
                     self.try_generic.add(device)
+                    # 重配后的 HFP 超时：再给同一手机一次普通 Connect，仍走 tick 的所有门禁。
+                    if (retry_token is not None and self.phones.owner is None
+                            and self.phones.pending is None and self.switch_token is None
+                            and self.session_event() == retry_token):
+                        now = time.monotonic()
+                        self.recall_once = (device, retry_token, now + 8)
+                        self.phones.next_try = now + 1
                 self.connected(error)
 
             self.connecting = True
@@ -414,10 +459,16 @@ class Wireless(dbus.service.Object):
         if self.phones.pending is not None:
             event = self.session_event()
             try:
-                self.phones.handshake(now, active and event is not None and event != self.before)
+                device = self.phones.handshake(now, active and event is not None and event != self.before)
+                if device is not None:
+                    self.bound_phone = (event, device)
             except OSError as exc:
                 print('手机角色记录失败：', exc)
                 self.phones.pending = None
+        if active or not ready or self.switch_token is not None:
+            self.recall_once = None
+        else:
+            self.check_reconfigure(now)
         if not ready or not self.phones.can_recall(now, active) or self.connecting:
             return True
         try:
@@ -426,11 +477,21 @@ class Wireless(dbus.service.Object):
             if adapter.Get(ADAPTER, 'Pairable'):
                 return True
             known = devices(self.bus)
+            retry_token = None
+            if self.recall_once is not None:
+                device, token, expires = self.recall_once
+                self.recall_once = None
+                if now >= expires or token != self.session_event():
+                    self.phones.next_try = now + 5
+                    return True
+                # 快速重试仅限原手机。撤销绑定、设备消失时让普通轮询接手。
+                known = {device: known[device]} if device in known else {}
+                retry_token = token
             device = self.phones.candidate(known, now, active)
             if device is None:
                 self.phones.next_try = now + 5
             else:
-                self.reconnect(device, known[device])
+                self.reconnect(device, known[device], retry_token)
         except dbus.DBusException as exc:
             self.connected(exc)
             self.phones.next_try = now + 10

@@ -96,6 +96,7 @@ fn main() -> io::Result<()> {
 
     tx.write_all(&session.wireless_carplay_available())?;
     tx.flush()?;
+    eprintln!("[iap2] 已通告 0x4300，等待车机端点");
     let mut buf = [0; 4096];
     let mut announced = false;
     loop {

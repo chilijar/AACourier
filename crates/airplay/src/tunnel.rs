@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use catplay_carplay::{
-    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef},
+    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError},
     modes::{EntityEnum, Resource, ResourceConstraint, ResourceController, ResourceID, ResourceTransferPriority},
     msg::{Command, CommandIApSendMessage},
     rtsp_frame::HttpStatus,
@@ -154,6 +154,8 @@ pub enum TunnelError {
     Timeout(Duration),
     #[error("AirPlay 命令通道关闭")]
     Closed,
+    #[error("CarPlay 会话关闭: {0}")]
+    SessionClosed(AirPlayTransmitterSessionError),
     #[error("iAP2 会话错误: {0:?}")]
     Csm(#[from] CsmSessionError),
     #[error("发送 IApSendMessage 失败: {0}")]
@@ -831,7 +833,7 @@ pub async fn run_idle<F: FnMut(&TunnelReport)>(
             return Err(TunnelError::Timeout(timeout));
         }
         let pending = tokio::select! {
-            _ = &mut closed => return Err(TunnelError::Closed),
+            reason = &mut closed => return Err(TunnelError::SessionClosed(reason)),
             cmd = transmitter.pop_command() => { trace.tick(0); match cmd {
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
@@ -1104,6 +1106,14 @@ pub async fn run_full(
     let mut car_input = crate::input::CarInput::default();
     let mut input_events = Vec::new();
     let mut modes = ResourceController::from_change_modes(&car_info.modes);
+    let mut lease = crate::audio_policy::MediaLease::default();
+    let mut allow_borrow = true;
+    let trace_audio = audio_pump.is_some() && std::env::var_os("AAC_AUDIO_TRACE").is_some();
+    if trace_audio {
+        eprintln!("[audio] /info formats={:?} latencies={:?}", car_info.audio_formats, car_info.audio_latencies);
+        eprintln!("[audio] initial main={:?} speech={:?} phone={:?} turn={:?}",
+                  modes.main_audio.entity(), modes.speech, modes.phone_call, modes.turn_by_turn);
+    }
     if trace_input {
         for (i, device) in car_info.hid_devices.iter().enumerate() {
             let desc: &[u8] = device.hid_descriptor.as_ref();
@@ -1141,6 +1151,16 @@ pub async fn run_full(
     let closed = transmitter.closed();
     tokio::pin!(closed);
     loop {
+        if lease.expire(&mut modes.main_audio, Instant::now()) {
+            match transmitter.assert_modes(modes.serialize_to_state()).await {
+                Ok(()) => if trace_audio { eprintln!("[audio] 媒体间歇，归还主音频"); },
+                Err(catplay_carplay::rtsp_frame::RtspError::Code(status)) => {
+                    allow_borrow = false;
+                    eprintln!("[audio] 归还通告被拒绝 {status:?}，本会话停止借用");
+                }
+                Err(e) => return Err(TunnelError::Modes(e)),
+            }
+        }
         let (subscribed, stopped, ready) = {
             let state = report.lock().unwrap();
             (state.subscription_active, state.unsubscribed, state.authenticated)
@@ -1171,14 +1191,17 @@ pub async fn run_full(
         let waiting = video_open && pump.as_ref().is_some_and(|p| p.waiting_for_keyframe());
         let keyframe_next = keyframe_poll.starved(waiting, pump.as_mut(), keyframe_request);
         // 三种时刻里最早的一个唤醒：超时兜底、源尽后的冲刷窗口、关键帧冷却
-        let wake = [Some(deadline), drain_deadline, keyframe_next].into_iter().flatten().min();
+        // 有限回放最后一帧异步出队不会唤醒 select；仅源尽且仍在排空时短轮询。
+        let drain_poll = (!letters_open && !video_open && !audio_open && drain_deadline.is_none())
+            .then(|| Instant::now() + DRAIN_POLL);
+        let wake = [Some(deadline), drain_deadline, keyframe_next, drain_poll, lease.deadline].into_iter().flatten().min();
 
         // ① 多路：AirPlay 命令进站（车机 iAP2 帧）、iAP2 引擎事件、drain 出站
         //    唤醒（catplay mpsc 缓存槽语义：take() 只吐 sleep() 预取的帧）、
         //    订阅生效后的信件到达、视频事件（合并形态）、绝对 deadline 兜底
         //    （无命令/无信件时也醒——超时判定在循环顶，不靠其他事件唤醒，否则死等）
         let pending = tokio::select! {
-            _ = &mut closed => return Err(TunnelError::Closed),
+            reason = &mut closed => return Err(TunnelError::SessionClosed(reason)),
             cmd = transmitter.pop_command() => { trace.tick(0); match cmd {
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
@@ -1230,7 +1253,33 @@ pub async fn run_full(
                     trace.tick(6);
                     // 音频事件 → 双音频流（AudioPump 写 PCM 环）
                     if let Some(p) = audio_pump.as_mut() {
+                        let media = matches!(ev, aahost::audio_pipeline::AudioEvent::Media { .. });
+                        if media && allow_borrow && ev.data().chunks_exact(4).any(|frame| frame != [0; 4]) {
+                            let mut next = modes;
+                            if lease.packet(&mut next.main_audio, Instant::now()) {
+                                match transmitter.assert_modes(next.serialize_to_state()).await {
+                                    Ok(()) => {
+                                        modes = next;
+                                        if trace_audio { eprintln!("[audio] 媒体开始，已通告借用主音频"); }
+                                    }
+                                    Err(catplay_carplay::rtsp_frame::RtspError::Code(status)) => {
+                                        allow_borrow = false;
+                                        lease = Default::default();
+                                        eprintln!("[audio] 借用通告被拒绝 {status:?}，沿用车机音源");
+                                    }
+                                    Err(e) => return Err(TunnelError::Modes(e)),
+                                }
+                            }
+                        }
                         p.on_event(ev);
+                        if trace_audio {
+                            let r = p.report();
+                            let events = if media { r.media_events } else { r.guidance_events };
+                            if events == 1 || events.is_multiple_of(250) {
+                                let channel = if media { 5 } else { 4 };
+                                eprintln!("[audio] ch{channel} main={:?} {r:?}", modes.main_audio.entity());
+                            }
+                        }
                     }
                     None
                 }
@@ -1268,6 +1317,7 @@ pub async fn run_full(
                     iap2.read_frame_buf(bytes);
                 }
                 Command::RequestUI(_) if pump.is_some() => {
+                    if trace_audio { eprintln!("[audio] 车机请求投影界面 requestUI"); }
                     // BMW 会在 0x5200 后请求切到投影。即便已持有主屏，也要重申归属。
                     let priority = ResourceTransferPriority::UserInitiated;
                     if modes.screen.entity() != EntityEnum::Controller && modes.screen.can_take(priority) {
@@ -1279,7 +1329,8 @@ pub async fn run_full(
                     refresh_screen = modes.screen.entity() == EntityEnum::Controller;
                     publish_modes = true;
                 }
-                Command::ChangeModes(request) if pump.is_some() => {
+                Command::ChangeModes(request) if pump.is_some() || audio_pump.is_some() => {
+                    if trace_audio { eprintln!("[audio] changeModes resources={:?}", request.resources); }
                     let response = modes.process_request_to_response(request);
                     pending.respond_plist(HttpStatus::Ok, response).map_err(TunnelError::Modes)?;
                     publish_modes = true;
@@ -1307,6 +1358,7 @@ pub async fn run_full(
                 }
                 // 车机要关键帧（forceKeyFrame）→ 转请手机补发；与上面的补发共用冷却
                 Command::ForceKeyFrame(c) if keyframe_poll.ready() => {
+                    if trace_audio { eprintln!("[audio] 车机请求关键帧 forceKeyFrame"); }
                     keyframe_poll.ask(c.uuid.as_deref(), pump.as_mut(), keyframe_request);
                 }
                 _ => {}
@@ -1321,8 +1373,8 @@ pub async fn run_full(
                 if refresh_screen && keyframe_poll.ready() {
                     keyframe_poll.ask(None, pump.as_mut(), keyframe_request);
                 }
-                if trace_link {
-                    eprintln!("[iap-link] modesChanged 已确认 screen={:?} audio={:?}", state.screen, state.main_audio);
+                if trace_link || trace_audio {
+                    eprintln!("[iap-link] modesChanged 通告成功 screen={:?} audio={:?}", state.screen, state.main_audio);
                 }
             }
         }
@@ -1346,6 +1398,10 @@ pub async fn run_full(
         //    （区别于停订/超时路径）。burst 期间事件流挤压 select——车机 ACK
         //    滞留命令队列、drain 预取不足、链路流控窗口不推进；冲刷窗口内
         //    事件分支全禁用，命令/预取/引泵全速跑，余帧全数发车机后静默收尾。
+        // 无导航源的纯视频回放可能永远收不到订阅，recv 分支也就不会发现关闭。
+        if !video_open && !audio_open && letters.is_closed() && letters.is_empty() {
+            letters_open = false;
+        }
         if drain_deadline.is_none()
             && !letters_open
             && !video_open

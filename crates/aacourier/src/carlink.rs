@@ -21,6 +21,8 @@
 //! 收尾只用 drop，不调 catplay 的 `shutdown()`（其 abort→await().unwrap()
 //! 会因 JoinError::Cancelled 恐慌——vendor 已知问题，零改动原则下绕开）。
 
+mod video_survey;
+
 use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
@@ -210,17 +212,24 @@ fn run(
         .build()
         .expect("tokio runtime");
     rt.block_on(async move {
+        let mut trial = if let Some(output) = video_survey::Survey::pending(&cfg) {
+            tokio::select! {
+                trial = video_survey::run(&cfg, output) => trial,
+                _ = wait_stop(&stop) => return,
+            }
+        } else { None };
         let mut attempt: u32 = 0;
+        let mut pending = None;
         while !stopped(&stop) {
             attempt += 1;
             set(&status, CarStatus::Connecting { attempt });
             let outcome = tokio::select! {
-                result = connect_once(&cfg) => Some(result),
+                result = connect_once(&cfg, trial.take(), pending.take()) => Some(result),
                 _ = wait_stop(&stop) => None,
             };
             let Some(result) = outcome else { break };
             let reason = match result {
-                Ok((session, summary, endpoint, _control, car_id)) => {
+                Ok((session, summary, endpoint, control, car_id)) => {
                     attempt = 0;
                     sessions.fetch_add(1, Ordering::Relaxed);
                     set(
@@ -238,7 +247,26 @@ fn run(
                         "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
                         summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
                     );
-                    hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref(), car_id).await
+                    let active = hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref(), car_id);
+                    tokio::pin!(active);
+                    if let (Some(mut service), Some(id)) = (control, car_id) {
+                        let mut last = None;
+                        let reason = loop {
+                            tokio::select! {
+                                end = &mut active => break end,
+                                _ = service.next_invite() => {
+                                    last = Some(Instant::now());
+                                    eprintln!("[aacourier] 同一车机重复邀请，保持现有投影");
+                                }
+                            }
+                        };
+                        if let Some(at) = last {
+                            pending = Some(RepeatInvite { service, id, at });
+                        }
+                        reason
+                    } else {
+                        active.await
+                    }
                 }
                 Err(error) => {
                     eprintln!("[aacourier] 车机连接未成：{}", clip(&error));
@@ -281,6 +309,19 @@ impl std::fmt::Display for HoldEnd {
     }
 }
 
+// 只用静态、原点对齐的单视区。多视区依赖 updateViewArea，不能把初始值当作永久布局。
+fn main_extent(display: &Display, enabled: bool) -> (u32, u32) {
+    let canvas = (display.width_pixels, display.height_pixels);
+    if !enabled || display.initial_view_area.unwrap_or(0) != 0 { return canvas; }
+    let Some([view]) = display.view_areas.as_deref() else { return canvas };
+    let (w, h) = (view.width_pixels, view.height_pixels);
+    if view.origin_x_pixels != 0 || view.origin_y_pixels != 0 || w < 800 || h < 480
+        || w as u32 > canvas.0 || h as u32 > canvas.1 || (w | h) & 1 != 0 {
+        return canvas;
+    }
+    (w as u32, h as u32)
+}
+
 /// 在线保持：跑 iAP2 控制隧道，直到会话关闭或收到停止请求。配了转发则跑
 /// 转发泵，否则只握手。
 async fn hold(
@@ -299,8 +340,13 @@ async fn hold(
     let alt = car_cluster(session);
     let mut main = ClusterResolution::DEFAULT.into();
     if let Some(plan) = cluster {
-        let (width, height) = session.info_cached().displays.first()
-            .map(|d| (d.width_pixels,d.height_pixels)).unwrap_or((800,480));
+        let views = session.enabled_features().contains(&ControllerFeature::ViewAreas);
+        let (width, height) = session.info_cached().displays.first().map(|d| {
+            let extent = main_extent(d, views);
+            eprintln!("[aacourier] 主屏几何 {}，viewAreas={views}，静态排版 {extent:?}",
+                      video_survey::geometry(d));
+            extent
+        }).unwrap_or((800, 480));
         let hevc = session.enabled_features().contains(&ControllerFeature::Hevc);
         let screen = Screen { id: car_id, width, height, hevc };
         if plan.screen(screen, alt.as_ref().map(|(_, r)| *r)) {
@@ -599,8 +645,21 @@ fn pick_car<'a>(
     }
 }
 
+// 只给紧随其后的一次重试，覆盖实车约 25s 断线、2s 退避和 5s 发现窗口。
+struct RepeatInvite {
+    service: ControlService,
+    id: Uuid,
+    at: Instant,
+}
+
+fn matching_repeat(previous: (Uuid, std::net::IpAddr, Instant), known: Option<Uuid>,
+                   peer: std::net::IpAddr, now: Instant) -> bool {
+    known == Some(previous.0) && peer == previous.1
+        && now.saturating_duration_since(previous.2) < Duration::from_secs(40)
+}
+
 /// 一次连接尝试。已知车机验证失败不降级到自动重新配对。
-async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, String, Option<ControlService>, Option<Uuid>), String> {
+async fn connect_once(cfg: &CarLinkConfig, offer: Option<&[ControllerFeature]>, repeat: Option<RepeatInvite>) -> Result<(Session, SessionSummary, String, Option<ControlService>, Option<Uuid>), String> {
     let storage = open_storage(cfg.pairing_file.as_deref())?;
     let note_path = cfg.pairing_file.as_deref().map(cars_note_path);
     let mut note = note_path.as_deref().map(PairingNote::load).unwrap_or_default();
@@ -623,8 +682,14 @@ async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, S
             if car.features.contains(AirPlayFeature::CARPLAY_CONTROL) {
                 if let (Ok(ip), Ok(id)) = (std::env::var("AAC_CAR_LOCAL_IP"), std::env::var("AAC_CAR_BT_ID")) {
                     let local = ip.parse().map_err(|_| "车侧 Wi-Fi 地址无效")?;
-                    control = Some(ControlService::invited(iface, local, &id, car.addr.ip())
-                        .await.map_err(|e| format!("发布 CarPlay Control 失败：{e}"))?);
+                    control = if let Some(old) = repeat.filter(|r| matching_repeat(
+                        (r.id, r.service.peer(), r.at), known, car.addr.ip(), Instant::now())) {
+                        eprintln!("[aacourier] 沿用同一车机近期重复邀请，重新验证配对");
+                        Some(old.service)
+                    } else {
+                        Some(ControlService::invited(iface, local, &id, car.addr.ip())
+                            .await.map_err(|e| format!("发布 CarPlay Control 失败：{e}"))?)
+                    };
                 }
             }
             (car.addr, car.instance.clone(), known)
@@ -633,14 +698,18 @@ async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, S
     let session = match known {
         Some(id) => {
             let pinned = PinnedCar::new(storage.clone(), id);
-            let session = client::connect_known(addr, pinned.clone(), id, cfg.connect_timeout)
-                .await
-                .map_err(|e| e.to_string())?;
+            let session = match offer {
+                Some(features) => client::connect_with_features(
+                    addr, pinned.clone(), Some(id), cfg.connect_timeout, features.to_vec(),
+                ).await,
+                None => client::connect_known(addr, pinned.clone(), id, cfg.connect_timeout).await,
+            }.map_err(|e| e.to_string())?;
             if !pinned.key_consulted() {
                 return Err("已配对车机未执行身份验证，拒绝明文会话".into());
             }
             session
         }
+        None if offer.is_some() => return Err("能力对照仅使用已配对车机".into()),
         None => client::connect(addr, storage.clone(), cfg.connect_timeout).await.map_err(|e| e.to_string())?,
     };
     let id = known.or_else(|| storage.paired_ids().into_iter().find(|id| !paired.contains(id)));
@@ -648,7 +717,7 @@ async fn connect_once(cfg: &CarLinkConfig) -> Result<(Session, SessionSummary, S
         return Err("自动发现的车机未完成配对；明文实验室车机请指定地址".into());
     }
     let summary = client::summarize(&session);
-    if let (Some(path), Some(id)) = (note_path.as_deref(), id) {
+    if let (Some(path), Some(id)) = (note_path.as_deref().filter(|_| offer.is_none()), id) {
         note.record(path, &key, id);
         let info = session.info_cached();
         let displays: Vec<_> = info.displays.iter().map(|d| serde_json::json!({
@@ -797,6 +866,41 @@ fn clip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_use_negotiated_static_origin_view() {
+        use catplay_carplay::msg::ViewArea;
+        let mut d = Display { width_pixels: 2736, height_pixels: 800, initial_view_area: Some(0),
+            view_areas: Some(vec![ViewArea { origin_x_pixels: 0, origin_y_pixels: 0,
+                width_pixels: 2736, height_pixels: 798, safe_area: None, view_area_status_bar_edge: None }]),
+            ..Display::default() };
+        assert_eq!(main_extent(&d, false), (2736, 800));
+        assert_eq!(main_extent(&d, true), (2736, 798));
+        for (x, h) in [(1, 798), (0, -2), (0, 802), (0, 799)] {
+            let v = &mut d.view_areas.as_mut().unwrap()[0];
+            v.origin_x_pixels = x;
+            v.height_pixels = h;
+            assert_eq!(main_extent(&d, true), (2736, 800));
+        }
+        let views = d.view_areas.as_mut().unwrap();
+        views[0].height_pixels = 798;
+        views.push(views[0].clone());
+        assert_eq!(main_extent(&d, true), (2736, 800));
+    }
+
+    #[test]
+    fn repeat_invitation_is_short_lived_and_scoped_to_verified_car() {
+        let id = Uuid::new_v4();
+        let ip = "192.0.2.3".parse().unwrap();
+        let t = Instant::now();
+        let first = (id, ip, t);
+        let retry = t + Duration::from_secs(32);
+        assert!(matching_repeat(first, Some(id), ip, retry));
+        assert!(!matching_repeat(first, None, ip, retry));
+        assert!(!matching_repeat(first, Some(Uuid::new_v4()), ip, retry));
+        assert!(!matching_repeat(first, Some(id), "192.0.2.4".parse().unwrap(), retry));
+        assert!(!matching_repeat(first, Some(id), ip, t + Duration::from_secs(40)));
+    }
 
     #[test]
     fn ambiguous_secondary_displays_do_not_route_by_order() {

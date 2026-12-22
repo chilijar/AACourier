@@ -12,6 +12,7 @@ StateDirectoryMode=0700
 RuntimeDirectory=aacourier-shared
 RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/python3 -Bu /usr/local/libexec/aacourier/bluez_aa.py --shared --iface ${AA_AP_IFACE} --runtime-dir /run/aacourier-shared
+ExecStopPost=/usr/bin/python3 -B /usr/local/libexec/aacourier/native_dmc.py
 Restart=on-failure
 RestartSec=3s
 UMask=0077

@@ -1475,6 +1475,9 @@ impl AaHostSession {
                 // 手机请求音频焦点 → 回应镜像状态（RELEASE→LOSS(3)；GAIN 类→GAIN(1)）。
                 // 之前恒回 GAIN 导致 0x12 风暴（手机重复请求释放确认，10k+/30s 实测）
                 let req = proto::aap_protobuf::service::control::message::AudioFocusRequest::decode(body)?;
+                if std::env::var_os("AAC_AUDIO_TRACE").is_some() {
+                    eprintln!("[audio] AA focus request={}", req.audio_focus_type);
+                }
                 let state = match req.audio_focus_type {
                     4 => 3, // RELEASE → LOSS
                     _ => 1,      // GAIN 系 → GAIN
@@ -1501,7 +1504,7 @@ impl AaHostSession {
                     &proto::nav_focus_notification_bytes(&resp)?,
                 )?;
             }
-            // AV 通道 setup 请求（ch2 视频 H264 / ch4 媒体音频 / ch5 导航语音 PCM /
+            // AV 通道 setup 请求（ch2 视频 H264 / ch4 导航语音 / ch5 媒体音频 PCM /
             // 仪表显示屏视频——同一套应答）
             (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::SETUP_REQUEST) => {
                 // 回 Config(0x8003)——DHU 实测形态：`08 02 10 02 18 00`，
@@ -1546,9 +1549,15 @@ impl AaHostSession {
             (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::START_INDICATION) => {
                 // proto: field1 session_id(varint)、field2 configuration_index(varint)
                 let sid = proto_varint(body, 1).unwrap_or(0);
+                if matches!(channel, 4 | 5) && std::env::var_os("AAC_AUDIO_TRACE").is_some() {
+                    eprintln!("[audio] AA ch{channel} START config={:?}", proto_varint(body, 2));
+                }
                 self.av_sessions.insert(channel, sid as i32);
             }
             (2 | 4 | 5 | CLUSTER_VIDEO_CHANNEL, av_msg::STOP_INDICATION) => {
+                if matches!(channel, 4 | 5) && std::env::var_os("AAC_AUDIO_TRACE").is_some() {
+                    eprintln!("[audio] AA ch{channel} STOP");
+                }
                 self.av_sessions.remove(&channel);
             }
             // AV 编码器配置（SPS/PPS）：AADUMP 落盘（Annex-B 原样）

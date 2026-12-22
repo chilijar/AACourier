@@ -12,6 +12,8 @@ use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use catplay_bonjour::{Bonjour, BonjourType};
 use catplay_carplay::common::{AirPlayBonjourEntry, AirPlayFeature};
+use catplay_carplay::ctrl::{CarPlayCtrlInvite, CarPlayCtrlSession};
+use catplay_util::{mpsc, EventSleeper};
 
 /// 一个发现的 AirPlay 端点。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +116,8 @@ pub async fn find_carplay_car(iface: &str, timeout: Duration) -> Result<CarEndpo
 
 /// 仅在车侧接口的本机地址发布手机控制服务；随车机会话一起撤销。
 pub struct ControlService {
+    peer: std::net::IpAddr,
+    invites: Invitations,
     _entry: catplay_bonjour::BonjourEntryHandle,
     _server: catplay_tokio::TcpServer<catplay_carplay::ctrl::CarPlayCtrlSession>,
 }
@@ -126,12 +130,11 @@ impl ControlService {
         bluetooth_id: &str,
         peer: std::net::IpAddr,
     ) -> std::io::Result<Self> {
-        use catplay_carplay::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlSession};
-        use catplay_util::{mpsc, EventSleeper};
+        use catplay_carplay::ctrl::CarPlayCtrlBonjourEntry;
         let listener = std::net::TcpListener::bind((local, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let (tx, mut rx) = mpsc::unbounded();
+        let (tx, rx) = mpsc::unbounded();
         let server = catplay_tokio::TcpServer::new_with_listeners(vec![listener], move |addr| {
             if addr.ip() == peer {
                 CarPlayCtrlSession::with_invite_sender(tx.clone())
@@ -148,9 +151,69 @@ impl ControlService {
             "aacourier.local.", "AACourier", port, &[local],
         )?;
         eprintln!("[aacourier] 已发布 CarPlay Control，等待车机邀请");
-        rx.sleep().await;
-        rx.take().ok_or_else(|| std::io::Error::other("CarPlay Control 已关闭"))?;
+        let invites = Invitations::accept(rx).await?;
         eprintln!("[aacourier] 已收到车机 CarPlay Control 邀请");
-        Ok(Self { _entry: entry, _server: server })
+        Ok(Self { peer, invites, _entry: entry, _server: server })
+    }
+
+    /// 同一控制监听器只接收已选 IP 的邀请，重复邀请还须匹配首次通告的接收器标识。
+    pub async fn next_invite(&mut self) {
+        self.invites.next_matching().await;
+    }
+
+    /// 接收首次邀请时所选的车机地址。
+    pub fn peer(&self) -> std::net::IpAddr {
+        self.peer
+    }
+}
+
+struct Invitations {
+    first: CarPlayCtrlInvite,
+    rx: mpsc::UnboundedReceiver<CarPlayCtrlInvite>,
+}
+
+impl Invitations {
+    async fn accept(mut rx: mpsc::UnboundedReceiver<CarPlayCtrlInvite>) -> std::io::Result<Self> {
+        rx.sleep().await;
+        let first = rx.take().ok_or_else(|| std::io::Error::other("CarPlay Control 已关闭"))?;
+        Ok(Self { first, rx })
+    }
+
+    async fn next_matching(&mut self) {
+        loop {
+            self.rx.sleep().await;
+            if self.rx.take().as_ref() == Some(&self.first) { return; }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn repeated_control_request_must_match_first_receiver() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::unbounded();
+        let _server = catplay_tokio::TcpServer::new_with_listeners(vec![listener], move |_| {
+            CarPlayCtrlSession::with_invite_sender(tx.clone())
+        }).unwrap();
+        let send = |id| tokio::task::spawn_blocking(move || {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(socket, "GET /ctrl-int/1/connect HTTP/1.1\r\nHost: {addr}\r\nAirPlay-Receiver-Device-ID: {id}\r\n\r\n").unwrap();
+            let mut response = [0; 19];
+            socket.read_exact(&mut response).unwrap();
+            assert_eq!(&response, b"HTTP/1.1 200 OK\r\n\r\n");
+        });
+        send(963347909223u64).await.unwrap();
+        let mut invitations = tokio::time::timeout(Duration::from_secs(2), Invitations::accept(rx)).await.unwrap().unwrap();
+        send(963347909224).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), invitations.next_matching()).await.is_err());
+        send(963347909223).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), invitations.next_matching()).await.unwrap();
     }
 }

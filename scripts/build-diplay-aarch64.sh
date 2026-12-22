@@ -7,6 +7,23 @@ build=$(mktemp -d "${TMPDIR:-/tmp}/aacourier-diplay-XXXXXX")
 trap 'rm -rf -- "$build"' EXIT
 cp -r crates vendor Cargo.toml Cargo.lock .cargo scripts "$build/"
 patch --batch --forward -d "$build" -p1 < scripts/diplay-airplay.patch
+if [[ ${1:-} == --native-avc ]]; then
+    # 仅 Zero 3W 台架构建使用板端 GStreamer 1.22，普通发布版仍无此依赖。
+    patch --batch --forward -d "$build" -p1 < scripts/av-timing.patch
+    cp scripts/av-timing.rs "$build/crates/aahost/src/av_timing.rs"
+    patch --batch --forward -d "$build" -p1 < scripts/native-avc.patch
+    cp scripts/native-avc.rs "$build/crates/aacourier/src/carlink/native.rs"
+fi
+if [[ ${1:-} == --avc-probe || ${1:-} == --test-avc-probe ]]; then
+    # 仅实验构建读取临时标记，普通构建无此路径。
+    patch --batch --forward -d "$build" -p1 < scripts/avc-scale-probe.patch
+    cp scripts/avc-rect.rs "$build/vendor/catplay/carplay/catplay_carplay/src/screen/tx/"
+    if [[ $1 == --test-avc-probe ]]; then
+        cp scripts/avc-rect{,-test}.rs "$build/crates/airplay/tests/"
+        CARGO_TARGET_DIR="$root/target/diplay-link-test" cargo test --manifest-path "$build/Cargo.toml" -p airplay --test avc-rect-test
+        exit 0
+    fi
+fi
 if [[ ${1:-} == --test-link ]]; then
     # 只在临时副本引入链路层测试依赖，原工作区继续使用未打补丁的上游。
     cp scripts/airplay-zero-timer.rs "$build/crates/airplay/tests/zero_timer.rs"

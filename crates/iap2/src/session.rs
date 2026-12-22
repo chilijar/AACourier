@@ -136,7 +136,7 @@ impl CourierSession {
         Event::Out(self.link.build_msg(self.sess, msg_id, body))
     }
 
-    /// 通知车机无线 CarPlay 可用，车机可以回 StartSession。
+    /// Wi-Fi 凭据交付后通告可用性。BMW 未列出 0x4300，仍沿用实车出画的序列。
     pub fn wireless_carplay_available(&mut self) -> Vec<u8> {
         let mut wireless = rgi::tlv::TlvBuf::new();
         wireless.push_bool(0, true);
@@ -633,6 +633,36 @@ mod tests {
             }
         }
         assert_eq!(messages, [0x1d02, 0x4e0c, 0x4e0d, 0x5702]);
+        let frame = session.wireless_carplay_available();
+        assert_eq!(car.parse(&frame).unwrap().payload,
+                   [0x40, 0x40, 0, 15, 0x43, 0, 0, 9, 0, 1, 0, 5, 0, 0, 1]);
+    }
+
+    #[test]
+    fn diplay_and_legacy_receivers_keep_start_session_handover() {
+        // DiPlay 0x1D01 参数 6、7；同时使用 0x4E0D 和 0x4300/01。
+        let send = [0xaa01, 0xaa03, 0x5000, 0x5002, 0x5200, 0x5203, 0xae00, 0xae02,
+                    0x4157, 0x4159, 0x4154, 0x4156, 0x4301, 0x5703];
+        let recv = [0xaa00, 0xaa02, 0xaa04, 0xaa05, 0xea00, 0xea01, 0x5001, 0x5201,
+                    0x5202, 0x5204, 0xae01, 0x4158, 0x4155, 0x4300, 0x4e0d, 0x4e0e, 0x5702];
+        for (tx, rx) in [
+            (&send[..], &recv[..]), (&[0x5703], &[0x5702]),
+            (&[0x4301, 0x5703], &[0x4e0d, 0x5702]), (&[0x5703], &[0x4300, 0x4e0d, 0x5702]),
+        ] {
+            let mut session = CourierSession::wireless_bootstrap_with_order(true, true);
+            let mut car = Link::new();
+            session.feed(&car.build_syn(&SYN_PARAMS));
+            session.feed(&car.build_ack());
+            let mut ident = TlvBuf::new();
+            ident.push_u16_array(6, tx);
+            ident.push_u16_array(7, rx);
+            session.feed(&car.build_msg(1, 0x1d01, ident.as_bytes()));
+            session.feed(&car.build_msg(1, 0xaa01, &[0, 5, 0, 0, 1]));
+            session.feed(&car.build_msg(1, 0xaa03, &[0, 5, 0, 0, 2]));
+            let frame = session.wireless_carplay_available();
+            assert_eq!(car.parse(&frame).unwrap().payload,
+                       [0x40, 0x40, 0, 15, 0x43, 0, 0, 9, 0, 1, 0, 5, 0, 0, 1]);
+        }
     }
 
     #[test]
