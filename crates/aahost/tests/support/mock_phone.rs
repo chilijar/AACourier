@@ -333,11 +333,13 @@ pub struct PhoneObs {
     /// 收到的 ACK：(通道, 会话号, ack 字段)，以手机视角检查音频流控。
     pub acks: Vec<(u8, u64, u64)>,
     pub sensor_responses: usize,
+    pub sensor_batches: Vec<Vec<u8>>,
     pub configs: usize,
     /// Ch9 response and audio bodies, in wire order.
     pub microphone: Vec<(u16, Vec<u8>)>,
     /// 收到的 ch3 InputReport 数（宿主 → 手机 的反向输入）。
     pub input_reports: usize,
+    pub cluster_input_reports: Vec<Vec<u8>>,
     /// 主屏按键绑定应答：(通道, 消息体)。
     pub key_binding_responses: Vec<(u8, Vec<u8>)>,
     /// 正常走完收尾的会话数。
@@ -689,11 +691,13 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
                 inner.obs.lock().unwrap().acks.push((channel, sid, ack));
             }
             (1, SENSOR_RESPONSE) => inner.obs.lock().unwrap().sensor_responses += 1,
+            (1, 0x8003) => inner.obs.lock().unwrap().sensor_batches.push(body),
             (0, 16) => inner.obs.lock().unwrap().goodbye_responses.push(body),
             (0, PING_RESPONSE) => inner.obs.lock().unwrap().pings_answered += 1,
             (3, 0x8003) => inner.obs.lock().unwrap().key_binding_responses.push((channel, body)),
             (9, 0x8006 | 0) => inner.obs.lock().unwrap().microphone.push((msg_type, body)),
             (3, INPUT_REPORT) => inner.obs.lock().unwrap().input_reports += 1,
+            (11, INPUT_REPORT) => inner.obs.lock().unwrap().cluster_input_reports.push(body),
             _ => {}
         }
     }

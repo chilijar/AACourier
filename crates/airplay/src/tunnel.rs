@@ -1009,6 +1009,10 @@ const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 /// 长驻媒体泵的回调。导航恢复订阅时向手机要完整路线，避免发送停订期间的增量。
 pub struct ForwardControl<'a> {
+    /// UUID of the selected AltScreen for display-specific input commands.
+    pub alt_display: Option<&'a str>,
+    /// Update the phone sensor when the car switches day/night mode.
+    pub night_mode: &'a (dyn Fn(bool) + Send + Sync),
     /// Microphone lease for the current AA connection.
     pub microphone: &'a (dyn Fn() -> Option<Arc<aahost::microphone::Microphone>> + Send + Sync),
     /// 车机或转发泵请求关键帧。
@@ -1035,8 +1039,7 @@ pub async fn run_full(
         tokio::sync::mpsc::Receiver<aahost::video_pipeline::VideoEvent>,
         crate::video::VideoRelayConfig,
     )>,
-    // 反向输入出口（Phase 2：车机 HID 报文解码后的语义事件——触摸/dpad；
-    // aahost 会话经 set_input_rx 消费编码 ch3）
+    // 反向输入出口：车机语义事件经 AA set_input_rx 发到主屏或仪表输入通道。
     input: Option<std::sync::mpsc::Sender<aahost::input::InputEvent>>,
     // 音频事件源（Phase 2：ch4 媒体/ch5 导航 PCM → 双音频流）
     audio: Option<tokio::sync::mpsc::Receiver<aahost::audio_pipeline::AudioEvent>>,
@@ -1358,6 +1361,9 @@ pub async fn run_full(
                     publish_modes = true;
                 }
                 // Phase 2 反向输入：车机触摸/dpad 的 HID 报文 → 语义事件出口
+                Command::SetNightMode(request) => {
+                    if let Some(control) = &control { (control.night_mode)(request.night_mode); }
+                }
                 Command::RequestSiri(request) => {
                     // 与方向盘 HID 语音键一样，转给 AA 语音搜索。
                     let down = match request.siri_action {
@@ -1369,6 +1375,22 @@ pub async fn run_full(
                         (input.as_ref(), down, aahost::input::named_keycode("voice"))
                     {
                         let _ = tx.send(aahost::input::InputEvent::Key { keycode, down });
+                    }
+                }
+                Command::ChangeMapZoomLevel(request)
+                    if control.as_ref().and_then(|c| c.alt_display) == Some(request.uuid.as_str()) =>
+                {
+                    use aahost::input::{InputEvent, ZOOM_IN_KEYCODE, ZOOM_OUT_KEYCODE};
+                    // DiPlay 的仪表命令约定：0 放大，1 缩小。
+                    let keycode = match request.zoom_direction {
+                        0 => Some(ZOOM_IN_KEYCODE),
+                        1 => Some(ZOOM_OUT_KEYCODE),
+                        _ => None,
+                    };
+                    if let (Some(tx), Some(keycode)) = (input.as_ref(), keycode) {
+                        for down in [true, false] {
+                            let _ = tx.send(InputEvent::ClusterKey { keycode, down });
+                        }
                     }
                 }
                 Command::HidSendReport(hid) => {

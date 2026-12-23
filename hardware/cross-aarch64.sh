@@ -1,8 +1,8 @@
 #!/bin/bash
 # 交叉编译 aarch64 板（Radxa Zero 3W 等 arm64 的 Debian / Armbian）上运行的守护进程。
 #
-# 用法：scripts/cross-aarch64.sh            构建 target/aarch64-unknown-linux-gnu/release/aacourier
-#       scripts/cross-aarch64.sh --test     构建后再把全仓测试编译成 aarch64，经运行器执行
+# 用法：hardware/cross-aarch64.sh            构建 target/aarch64-unknown-linux-gnu/release/aacourier
+#       hardware/cross-aarch64.sh --test     构建后再把全仓测试编译成 aarch64，经运行器执行
 #
 # 需要：
 #   - rustup 目标 aarch64-unknown-linux-gnu（中国网络下安装时设

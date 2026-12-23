@@ -337,6 +337,8 @@ async fn hold(
     };
     // 先让手机会话按这台车机的仪表屏来声明，再开始转发——需要重建的话，这时车机
     // 屏幕上还没有我们的画面
+    let info = session.info_cached();
+    hub.set_night_mode(info.night_mode.as_ref().is_some_and(|mode| mode.to_bool()));
     let alt = car_cluster(session);
     let mut main = ClusterResolution::DEFAULT.into();
     if let Some(plan) = cluster {
@@ -349,7 +351,7 @@ async fn hold(
         }).unwrap_or((800, 480));
         let hevc = session.enabled_features().contains(&ControllerFeature::Hevc);
         let screen = Screen { id: car_id, width, height, hevc };
-        if plan.screen(screen, alt.as_ref().map(|(_, r)| *r)) {
+        if plan.screen(screen, alt.as_ref().map(|(_, r)| *r), info.right_hand_drive.to_bool()) {
             align_phone_session(plan, hub, stop).await;
         }
         main = plan.wanted().main;
@@ -463,6 +465,7 @@ async fn hold_forward(
         }
     };
     let microphone = || hub.microphone.lock().unwrap().clone();
+    let night_mode = |night| hub.set_night_mode(night);
     let pump = airplay::tunnel::run_full(
         session,
         feed.letters,
@@ -474,8 +477,9 @@ async fn hold_forward(
         Some(feed.audio),
         TUNNEL_FOREVER,
         Some(airplay::tunnel::ForwardControl {
+            alt_display: alt_display.as_deref(),
             keyframe: &request_keyframe, resync: &resync, online: &online,
-            picture: &picture, video_failed: &video_failed, microphone: &microphone,
+            picture: &picture, video_failed: &video_failed, microphone: &microphone, night_mode: &night_mode,
         }),
     );
     tokio::pin!(pump);

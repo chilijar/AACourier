@@ -226,4 +226,6 @@ class Accessory(dbus.service.Object):
         else:
             submitted = join_car(self.bus, self.wireless.cfg.car_iface, profile_id, raw)
         roles.remember(self.owner, CAR)
+        if self.wireless.repair is not None:
+            self.wireless.repair.link_ready(self.owner)
         print('已向 NetworkManager 提交车机网络连接' if submitted else '复用已有车机网络请求，未重新激活 Wi-Fi')

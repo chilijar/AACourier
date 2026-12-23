@@ -1,5 +1,7 @@
 # Radxa Zero 3W 部署
 
+除非另有说明，以下仓库内命令在仓库根目录执行。
+
 面向带 systemd 的 arm64 Debian（glibc ≥ 2.30）。实测配置为 1 GB Zero 3W、Radxa 官方
 Bookworm b1、板载 AIC8800D80 和用于独立有线管理的 RTL8153。按网络拓扑选择服务：
 
@@ -8,10 +10,31 @@ Bookworm b1、板载 AIC8800D80 和用于独立有线管理的 RTL8153。按网�
 - **独立热点模式**：准备手机侧 AP、DHCP 和车机侧 Wi-Fi，使用 `aacourier.service` 与
   `aacourier-bluetooth.service`。`AA_LINK` 填手机侧地址，`--car-iface` 填车机侧接口。
 
+
+## 当前基线（2026-12-23）
+
+台架为 S25／S22、Zero 3W 官方 Bookworm b1 与 Windows ChairPlay。板端开机启动共享服务，
+两侧分别维护绑定，保留有线管理。以下为当前已经验证的范围：
+
+| 能力 | 结果 |
+|---|---|
+| 自动建链 | 车机通过蓝牙 iAP2 交付网络，盒子入网后监听 AA。板端重启后 S25 与已运行的 ChairPlay 自动连回，早期固化轮约 41 秒首帧。冷启动断电全链仍待验。 |
+| 手机侧重配和换机 | S22/S25 独立绑定且不抢占。S25 单边忘记盒子后，从手机确认数字可重配并恢复 AA，不需要手动打开板端窗口；一次确认后报错，不能保证一次成功。主动退出 AA 后停发媒体，保留 30 秒主动召回宽限；实测手动连回蓝牙后 AA 自动恢复。退出后接收端可能保留最后一帧。 |
+| 车机侧重配和回连 | ChairPlay 移除盒子时，已有 Wi-Fi CarPlay 会话可以继续；停止旧会话再重配，板端自动接受，接收端重新完成 AirPlay 配对和验证。蓝牙 iAP2 接入后约 25 秒两路投影恢复。随后保留配对重启 ChairPlay，未手动点连接即恢复双屏。 |
+| 主屏 | 优先直转可用的 H.264；宽屏原生路径为 4K HEVC → MPP 硬解 → NV12 显式裁剪 → 2732×794 整帧 x264，默认 3 帧队列。运行时 DMC 下限 780 MHz，退出还原原值。BMW 临时转码全屏及触摸曾通过，尚未用当前完整基线复验。 |
+| 仪表屏与输入 | ChairPlay 两路 H.264 均解码，副屏用 stream 111；AA 副屏档位按车机选择。触摸、旋钮和应用快捷键已验证。仪表地图缩放命令已接入并通过协议测试，地图实际响应及 BMW 行为待验。 |
+| 音频与语音 | 台架验证媒体播放、语音助手唤起和麦克风 PCM 上行。ChairPlay 曾收到媒体但无法打开配置的 Windows mixer；重启后用 Windows 默认输出恢复声音。真人识别、双向电话和实车音频仍待验。 |
+| 车辆状态和 HUD | 左／右舵进入 AA 建链声明，日夜变化无需重连，已通过协议测试。实车显示待验。导航信件可生成；ChairPlay／BMW 的 HUD 实际渲染未证实，RFCOMM 合成探针未启用。 |
+
+最新双屏加音乐运行约 25 分钟：主屏转码 3894 帧入／3893 帧出，两端未重连，服务无自动重启；
+ChairPlay 3 次音频重新缓冲。主屏平均约 2.6 fps，属于日常负载。密闭采样分版本统计：旧版
+连续约 31 分 45 秒、峰值 67.5°C；日夜版连续约 25 分 45 秒、峰值 71.1°C。两段不合并为
+一次长稳，AltScreen 缩放版运行时密闭采样已结束。
+
 ## 双网卡候选：1 GB Zero 3W + RTL8812BU
 
 这套组合尚未上板验证。AACourier 无需视频转码；开发机的 H.264 双屏回环压测在约 63 Mbit/s 下所有视频帧均到达，守护进程峰值内存约
-18 MiB（见 [压测记录](wireless-protocol.md#821-高码率双屏转发压测2026-12-13)）。
+18 MiB（见 [压测记录](../../docs/wireless-protocol.md#821-高码率双屏转发压测2026-12-13)）。
 板载 AIC8800D80 的无线 AA 已在 Radxa Bookworm b1 上验证，双无线吞吐仍需实测。
 
 - 若使用 [Armbian Debian Minimal（current，6.18 系列）](https://armbian.com/boards/radxa-zero3)，
@@ -49,8 +72,8 @@ Bookworm b1、板载 AIC8800D80 和用于独立有线管理的 RTL8153。按网�
 
 ## 安装与配置
 
-在开发机运行 `scripts/cross-aarch64.sh`，把生成的
-`target/aarch64-unknown-linux-gnu/release/aacourier` 与 `deploy/systemd/` 中的
+在开发机运行 `hardware/cross-aarch64.sh`，把生成的
+`target/aarch64-unknown-linux-gnu/release/aacourier` 与 `hardware/radxa-zero-3w/deploy/systemd/` 中的
 `aacourier.service`、`aacourier.conf`复制到板子同一目录。在板上执行（首次安装时系统分区需要可写）：
 
 ```sh
@@ -162,10 +185,10 @@ aasdk 的无线定义复用了 TCP Wi-Fi 服务的枚举 `5`。字节测试使�
   Pairable 仍为 no。此检查需要 BlueZ 工具 `btmgmt`、`hciconfig` 和 `busctl`。
 
 ```sh
-sudo install -m 0755 deploy/connectable deploy/unblock-onboard-bt deploy/reset-onboard-bt /usr/local/libexec/aacourier/
-sudo install -Dm 0644 deploy/systemd/rsetup-aic8800-reset@ttyS1.service.d/10-aacourier.conf \
+sudo install -m 0755 hardware/radxa-zero-3w/deploy/connectable hardware/radxa-zero-3w/deploy/unblock-onboard-bt hardware/radxa-zero-3w/deploy/reset-onboard-bt /usr/local/libexec/aacourier/
+sudo install -Dm 0644 hardware/radxa-zero-3w/deploy/systemd/rsetup-aic8800-reset@ttyS1.service.d/10-aacourier.conf \
   /etc/systemd/system/rsetup-aic8800-reset@ttyS1.service.d/10-aacourier.conf
-sudo install -m 0644 deploy/systemd/aacourier-connectable.* deploy/systemd/aacourier-dhcp.service /etc/systemd/system/
+sudo install -m 0644 hardware/radxa-zero-3w/deploy/systemd/aacourier-connectable.* hardware/radxa-zero-3w/deploy/systemd/aacourier-dhcp.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now aacourier-connectable.timer aacourier-dhcp.service
 ```
@@ -183,11 +206,11 @@ sudo systemctl enable --now aacourier-connectable.timer aacourier-dhcp.service
 sudo install -m 0755 target/aarch64-unknown-linux-gnu/release/aac-wpp \
   target/aarch64-unknown-linux-gnu/release/aac-iap2 /usr/local/bin/
 sudo install -d /usr/local/libexec/aacourier
-sudo install -m 0644 deploy/bluez_aa.py deploy/bluez_car.py deploy/roles.py deploy/shared_wifi.py \
-  deploy/native_dmc.py deploy/pair_phone.py /usr/local/libexec/aacourier/
-sudo install -m 0755 deploy/recover-onboard-bt /usr/local/libexec/aacourier/
-sudo install -m 0644 deploy/systemd/aacourier-bluetooth.service \
-  deploy/systemd/aacourier-pair-phone.service /etc/systemd/system/
+sudo install -m 0644 hardware/radxa-zero-3w/deploy/bluez_aa.py hardware/radxa-zero-3w/deploy/bluez_car.py hardware/radxa-zero-3w/deploy/roles.py hardware/radxa-zero-3w/deploy/shared_wifi.py \
+  hardware/radxa-zero-3w/deploy/native_dmc.py hardware/radxa-zero-3w/deploy/pair_phone.py /usr/local/libexec/aacourier/
+sudo install -m 0755 hardware/radxa-zero-3w/deploy/recover-onboard-bt /usr/local/libexec/aacourier/
+sudo install -m 0644 hardware/radxa-zero-3w/deploy/systemd/aacourier-bluetooth.service \
+  hardware/radxa-zero-3w/deploy/systemd/aacourier-pair-phone.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now aacourier-bluetooth.service
 ```
@@ -195,7 +218,8 @@ sudo systemctl enable --now aacourier-bluetooth.service
 **添加新手机**：管理员或未来的配对按钮只需触发一次
 `sudo systemctl start aacourier-pair-phone.service`。在手机上选盒子实际的蓝牙设备名，
 确认蓝牙配对和 AA 首次授权。板端只在 120 秒窗口内自动接受第一个数字比较请求；
-收到该设备的 `Paired` 事件后才信任，随即关闭窗口。窗口不设开机自启；现场用户
+收到该设备的 `Paired` 事件，或已配对设备在重新确认后收到新的 `Bonded` 事件，才信任并关闭窗口。
+窗口不设开机自启；现场用户
 无需在盒子上输入数字。`journalctl -u aacourier-pair-phone.service -n 12` 可查看结果。
 需要在板端核对数字或扫描车机时，仍可直接运行 `pair_phone.py`。
 
@@ -221,8 +245,9 @@ sudo systemctl enable --now aacourier-bluetooth.service
 的手机优先用 `ConnectProfile` 唤醒经典蓝牙，服务不可用时下一轮退回普通 `Connect`。
 `Device1.Connected` 也可能只有 LE，不能据此跳过唤醒。引导进程不主动拆蓝牙连接。新手机配对窗口内
 暂停主动召回。一次只处理一个 WPP，成功后最多留 20 秒等 TCP；已有 AA TCP 会话时拒绝
-新的引导。此策略管理蓝牙凭据交付，不把 Wi-Fi 地址当作蓝牙身份。只读根部署须保留
-`/var/lib/bluetooth`。多机状态机测试：`/usr/bin/python3 -B -m unittest discover -s deploy`。
+新的引导。若 WPP 成功但 20 秒内未建立 AA 会话，清除本次手机提示，优先重试同一台手机一次；
+仍未成功则回到普通轮询。此策略管理蓝牙凭据交付，不把 Wi-Fi 地址当作蓝牙身份。只读根部署须保留
+`/var/lib/bluetooth`。多机状态机测试：`/usr/bin/python3 -B -m unittest discover -s hardware/radxa-zero-3w/deploy`。
 
 ### 角色隔离和自动选车
 
@@ -301,7 +326,7 @@ AIC8800D80 在启动复位超时后曾报 SSP `0x05`；解除 `bt_default` 软�
 不需要固定 RFCOMM 通道或手机地址。首场 TCP 比 WPP 成功应答早约 64 ms，后续也观察到
 相反次序。同板实验室车机已收到双屏和导航信件。每隔几分钟出现的 `PeerClosed` 可由
 音频和视频的累计 ACK 分别触发；改成逐条确认后，同一连接持续至少 833 s，媒体和仪表
-均越过 8192，见[协议记录 §8.22](wireless-protocol.md#822-真机每隔几分钟断开av-确认数2026-12-18)。
+均越过 8192，见[协议记录 §8.22](../../docs/wireless-protocol.md#822-真机每隔几分钟断开av-确认数2026-12-18)。
 另一次 `Stalled`、双无线并发和真实车机仍需验证。
 
 
@@ -408,18 +433,18 @@ catplay 原接收上限 1422 字节；扩展台架接收上限后，响应的浮
 
 ### 共享 Wi-Fi 服务
 
-`scripts/build-diplay-aarch64.sh` 在独立构建树应用 AirPlay 兼容补丁，处理 DiPlay 的配对顺序、
+`hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh` 在独立构建树应用 AirPlay 兼容补丁，处理 DiPlay 的配对顺序、
 控制记录长度和整值浮点字段，以及 BMW 的 SETUP 接口标识、副屏缺省字段和 iAP2 全零计时参数。
 普通构建与 vendor 源树不变。
 把该目录 release 的 `aacourier`、`aac-iap2`、`aac-wpp` 及部署脚本安装到板子。
-`deploy/shared_wifi.py`、`deploy/native_dmc.py` 与蓝牙助手放在同一目录，将 `aacourier-shared.service` 安装到
+`hardware/radxa-zero-3w/deploy/shared_wifi.py`、`hardware/radxa-zero-3w/deploy/native_dmc.py` 与蓝牙助手放在同一目录，将 `aacourier-shared.service` 安装到
 systemd 并选择启用它，替代热点模式的 `aacourier.service`、`aacourier-bluetooth.service`
 及 `aacourier-dhcp.service`。共享接口沿用 `AA_AP_IFACE`，由管理员在切换模式时停止该
 接口自启的已保存连接并释放接口。服务拒绝替换仍在使用的其他 Wi-Fi。共享服务需要
 NetworkManager 入网权限，台架单元使用系统服务账号 root，运行目录仅服务可读写。
 
 ```sh
-sudo deploy/install-shared.sh target/diplay/aarch64-unknown-linux-gnu/release
+sudo hardware/radxa-zero-3w/deploy/install-shared.sh target/diplay/aarch64-unknown-linux-gnu/release
 # 如需保留当前网络直到关机：加 --next-boot，冷启动时再切换服务。
 ```
 
@@ -467,10 +492,17 @@ WPP 提示。标识仅作偏好索引，不参与身份授权。屏幕尺寸或 
 已配对设备可重连。BlueZ 的连接标志、Wi-Fi、TCP 和 `aa-ready` 握手事件都不能代替投影状态。
 共享服务还会检查并补齐 CarPlay 手机侧 EIR UUID，保留已有蓝牙服务。
 
-添加新设备时运行 `sudo systemctl start aacourier-pair-phone.service`，按实际蓝牙名称
-选择盒子并在对端确认。配对窗口独占蓝牙可见性，最多 120 秒，配对完成立即关闭新配对，
-随后恢复按会话显示或隐藏。`bluetoothctl show` 查看 `Discoverable` 与 `Pairable`，
-两项含义不同。普通断链仅改变可发现性，不开放新配对。
+**单边忘记后重配**：共享模式下，任一端未就绪时自动开放已登记设备的重配入口；从手机
+或车机选择盒子并确认数字即可，无需在板上开启窗口。盒子核对本控制器的角色记录和 BlueZ
+当前绑定，只接受已配对、受信任、未阻止且该侧离线的设备；一次只处理一台，最多等待
+120 秒。重配中的同一设备重新进入无线引导后，正常的会话状态与自动召回接手。盒子不删除
+其他绑定，也不会仅因普通断线主动重配。没有数字比较的 Just Works 重配与车机单边删除
+AirPlay 配对的恢复不由此流程处理；BMW 真机仍待验收。
+
+**添加新设备**仍运行 `sudo systemctl start aacourier-pair-phone.service`，按实际蓝牙名称
+选择盒子并在对端确认。首配窗口独占蓝牙可见性，最多 120 秒；关闭后恢复上述会话策略。
+`bluetoothctl show` 中 `Discoverable` 是可发现，`Pairable` 是允许发起配对；是否接受请求
+由当前配对代理按上述条件决定。
 
 **工作室验收（2026-12-20）**：Zero 3W 原生运行 `native_screen`、`video_fallback` 和
 `forward` 共 7 项。假手机在两次主屏 SETUP 后拒绝 HEVC，第三次 SDR 改为 H.264，
@@ -503,7 +535,7 @@ S22/S25 无线投影中手动退出时是否发送该请求，仍待实测。
   累积 ACK 参数均为零，按零毫秒超时调度会立即报 `RetransmissionsExceeded`。
   兼容构建保留协商值，零超时且零重试时不启用定时重传。四项全零时普通数据由
   下行载荷捎带确认，协商和重复包的 ACK 独立处理。回归命令：
-  `scripts/build-diplay-aarch64.sh --test-link`（在临时副本中应用补丁后跑宿主机测试）。
+  `hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --test-link`（在临时副本中应用补丁后跑宿主机测试）。
 - 实车对照：收到 916 字节的 `0x1D01` 后先发裸 ACK 再发 `0x1D02`，车机约 56 ms
   后重发 DETECT，暂缓 `0xAA00` 仍然如此。只去掉这一个裸 ACK 后，每轮均收到
   628 字节的 `0xAA01`。四项全零时改用捎带确认，并按 608 字节证书选用 32 字节
@@ -651,10 +683,10 @@ BMW 七次 `SETUP /setup` 都是 `features=[altScreen, hevc]`，仅返回 `altSc
 结束后标记改名为 `video-survey.done`，不再自动启动。重做前先归档旧目录，勿复用旧报告。
 
 可选 `cards.bin`：将编号 1–7 烧录在格图上，每段 120 帧、30 fps、2732×794，依次为
-x264 3/32/33/50 片、MPP Baseline/Main/High 各 50 片。`scripts/slice-cards.py` 加
+x264 3/32/33/50 片、MPP Baseline/Main/High 各 50 片。`hardware/radxa-zero-3w/scripts/slice-cards.py` 加
 `--numbered` 生成前四段和带编号输入，后面三段用 `bench-fullscreen.py` 分别处理
 `input-5.h264` 至 `input-7.h264`（参数同下文 MPP 三档）。以 `1.h264` 至 `7.h264` 存放，
-运行 `python3 scripts/pack-survey-cards.py <目录>` 生成并复制到任务目录。最后一组
+运行 `python3 hardware/radxa-zero-3w/scripts/pack-survey-cards.py <目录>` 生成并复制到任务目录。最后一组
 `alt-only` 握手成功且主屏尺寸匹配才会播放，最长等 45 秒。格图实际显示由乘员或停车时
 录像核对；`cards.frames` 只代表送入屏幕流的帧数。用 `AAC_TEST_SURVEY_CARDS=<绝对路径>`
 运行 `cargo test -p aacourier --test video_survey` 可在开发机回归中途重启、收齐 840 帧及恢复投影。
@@ -678,7 +710,7 @@ x264 3/32/33/50 片、MPP Baseline/Main/High 各 50 片。`scripts/slice-cards.p
 则退出对照，转入正常连车流程。实验不覆盖车机档案和视频偏好。记录实际启用的特性、`hevcInfo`、
 显示数量、尺寸、视区、缩放、帧率及 iAP2 认证状态。取回任务目录里的
 `video-survey.jsonl`，也可从对应启动的 `journalctl -b -u aacourier-shared -o cat` 提取。
-在开发机运行 `python3 scripts/video-survey-report.py < video-survey.jsonl`；完成 11 组
+在开发机运行 `python3 hardware/radxa-zero-3w/scripts/video-survey-report.py < video-survey.jsonl`；完成 11 组
 才是完整对照。结合 `[carplay] HEVC` 原始字段核对，失败不是拒绝，`enabled` 不是解码实测。
 
 持久任务结束后首次连接优先复用本次明确接受 HEVC 的简单组合（仅 H/A/L，优先同时启用
@@ -815,7 +847,7 @@ Wi-Fi 重新激活；现按是否实际提交分别记录。
 上述 1920×1080 单 slice 样本；输出文件须不存在）：
 
 ```sh
-timeout 140 python3 scripts/bench-fullscreen.py raw.video fast.h264 --profile fast \
+timeout 140 python3 hardware/radxa-zero-3w/scripts/bench-fullscreen.py raw.video fast.h264 --profile fast \
   --crop 260 262 --size 2732 794 --repeat 10
 ```
 
@@ -837,13 +869,13 @@ timeout 140 python3 scripts/bench-fullscreen.py raw.video fast.h264 --profile fa
 切换 VEPU2 在 2732×794 和 1920×558 试验中均出现无 VCL 输出和内核编码器复位，
 未作为备选。以上结果说明直接减少分片不可用，不能据此认定 BMW 有 32 片限制。
 
-实车用同一动态格图对照。开发机运行 `python3 scripts/slice-cards.py cards`，
+实车用同一动态格图对照。开发机运行 `python3 hardware/radxa-zero-3w/scripts/slice-cards.py cards`，
 得到 `grid.h264`（板端输入）与 3、32、33、50 片的四段 x264 视频；四段 SPS/PPS
 相同。将输入复制到板上，在同一目录用系统 MPP 生成另外三段：
 
 ```sh
 for p in baseline main high; do
-  timeout 15 python3 scripts/bench-fullscreen.py grid.h264 "mpp-$p.h264" \
+  timeout 15 python3 hardware/radxa-zero-3w/scripts/bench-fullscreen.py grid.h264 "mpp-$p.h264" \
     --profile mpp --mpp-profile "$p" --crop 260 262 --size 2732 794
 done
 ```
@@ -930,8 +962,8 @@ ffmpeg -v error -xerror -i trial/mix.h264 -f null -
 
 #### 2026-12-22：Rust 进程内整帧 AVC 与裁剪视图（实验构建）
 
-`scripts/build-diplay-aarch64.sh --native-avc` 在临时副本应用 `scripts/native-avc.patch`、
-`scripts/native-avc.rs`。交叉构建需为 aarch64 的 `pkg-config` 提供 GLib、GObject、
+`hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --native-avc` 在临时副本应用 `hardware/radxa-zero-3w/scripts/native-avc.patch`、
+`hardware/radxa-zero-3w/scripts/native-avc.rs`。交叉构建需为 aarch64 的 `pkg-config` 提供 GLib、GObject、
 GStreamer 1.22（含 base、app、video）的目标库及 `.pc`，板端另需 `h265parse`、
 `mppvideodec`、`videocrop`、`x264enc` 等插件。该版本动态链接 GStreamer，不能作为
 仅依赖 glibc 的常规发布包。普通构建不启用。测试用 `AAC_VIDEO_MODE=auto`，车机声明
@@ -1069,7 +1101,7 @@ WSL 时钟与 Windows 有秒级偏差）。第一次附近没有板端扫描，�
 220 ms，第三次在扫描期间。单凭扫描无法解释全部事件。
 
 投影并播放音乐后，在板端执行 `sudo python3 audio-gaps.py wlan0 --seconds 90`
-（脚本在 `scripts/`）。只取 IPv4/UDP 头，按当前守护进程源端口和标准 PCM 包长筛选；
+（仓库中的脚本为 `hardware/radxa-zero-3w/scripts/audio-gaps.py`）。只取 IPv4/UDP 头，按当前守护进程源端口和标准 PCM 包长筛选；
 内核先过滤再入队，检查 `observer_drops=0`。将 `gap` 的板端时间与同机
 `journalctl -b -o short-unix -u aacourier-shared`、内核 `rwnx_cfg80211_scan` 对照，
 再按时差对齐 ChairPlay `Receive: audio`。主机出站到接收端之间还包括无线驱动、空口和
@@ -1089,7 +1121,7 @@ WSL 时钟与 Windows 有秒级偏差）。第一次附近没有板端扫描，�
 
 共享模式连接的是车机的固定热点。关联后收发业务无需扫描其他信道；初次搜索和失联后
 重新寻找热点仍需要扫描。NetworkManager 1.42.4 的 `nm_supplicant_config_add_bgscan`
-对指定 BSSID 的连接跳过漫游扫描。`deploy/shared_wifi.py` 只查询已有缓存，SSID 唯一匹配
+对指定 BSSID 的连接跳过漫游扫描。`hardware/radxa-zero-3w/deploy/shared_wifi.py` 只查询已有缓存，SSID 唯一匹配
 且最近 120 秒可见时，在本次 volatile 配置中指定该 BSSID。多候选、缓存过期、首次未发现
 均走普通选网；指定热点激活失败时，下次凭据请求跳过一次指定。没有写入固定地址，
 没有禁用系统扫描。连接过程中发现新热点、外部请求扫描等不受此策略保证。
@@ -1194,6 +1226,12 @@ AltScreen；同时用户切换地图，之后单屏截图正常。不能把恢�
 `requestSiri` 的按下/抬起映射到 AA 语音搜索键 84，预热不注入。双屏台架实测按下后
 主屏出现 Android Auto 的语音浮层；本次未验收麦克风上行和识别。
 
+仪表地图缩放：车机的 `changeMapZoomLevel` 必须指向选中的 AltScreen UUID。按 DiPlay
+命令约定，`zoomDirection=0` 放大、`1` 缩小；各发送一次 AA 按下／抬起（键码 168／169），
+仅走已打开的仪表输入 ch11。实验室验证了 UUID 过滤、未知方向忽略、按键序列以及主屏 ch3
+不收到缩放。已部署到 Zero 3W；S25 上的地图应用是否响应这些键、BMW 实车使用的方向值，
+仍待验证。
+
 双屏随后再次花屏。原 AA 接收端只用一个明文分片槽，两个通道的首/尾片交错会丢掉完整
 视频 DATA。新增假手机的两通道交错序列，旧代码漏帧，改为按通道重组后两路载荷逐字节
 一致，各只回一个 ACK。ARM64 修复版上板后两路重连并渲染，首次同步截图未见花屏；还需
@@ -1215,6 +1253,23 @@ HUD 单独核对：同一会话已有 3 封 AA 导航信件（`0x5201`、`0x5202
 `0x5200` 已见于无线 RFCOMM 日志；尚无接收端收到回送信件的记录。发送泵等待 AirPlay
 内 iAP2 订阅，RFCOMM 上的订阅不能据此视为已进入该泵。AltScreen 的地图是视频，不能
 作为 HUD 元数据接收或渲染的证据。
+
+ChairPlay 源码的运行期 iAP2 入口等候 AirPlay type 130；当前发送端的车机隧道走
+`iAPMessage`，这段会话没有 type 130 SETUP。台架新增一次性 `AAC_RGI_RFCOMM_PROBE=1`：
+仅在车机确认了 Wi-Fi 端点、原 RFCOMM 链路有有效订阅且匹配 Identify 的组件后，按顺序
+回一封合成转向与路线消息。不广播真实目的地，不接入常规投递；不开开关就不发送。验证
+订阅同读交付、正确组件和停订门控。ARM64 探针已备好，先保留密闭长稳的原运行版本，结束后
+单独启动探针，对照接收端 `RX 0x5202/0x5201` 与 HUD 实际渲染。
+
+车机环境状态：建立 AirPlay 会话时读取 `/info` 的 `rightHandDrive` 和 `nightMode`。
+驾驶员侧进入 AA SDR（左=0、右=1），与仪表屏声明共用建链协调；车机迟到且驾驶员侧
+不一致时只按已有的重配流程重建一次。夜间状态由 `setNightMode` 即时更新 AA ch1
+SensorBatch，首拍与周期拍保留当前值，不触发 AA 重建。缺省保持左舵与白天，`AASDR=dhu`
+仍原样重放其固定 SDR。已在实验室验证 CarPlay 命令入口与 AA 收到的 SDR、日夜字节及
+同会话切换。ARM64 版于 2026-12-23 部署到 Zero 3W；重启服务后手机和 ChairPlay 自动重连，
+主屏恢复 2732×794 H.264（`raw_queue=3`），仪表屏 stream 111 和媒体音频也恢复。接收端日志
+仍出现媒体欠载并重新缓冲。密闭温度采样跨重启保留，部署前后的运行时长分别统计。实车右舵
+布局与行驶中日夜切换仍待验证。
 
 #### 2026-12-21：Windows 独立接收端 ChairPlay（源码核对与无线实测）
 
@@ -1309,8 +1364,8 @@ ChairPlay 1.2.4 的 [PictureGl.draw](https://github.com/NumberOneBot/ChairPlay/b
   1920×560 居中于 2736×800 时左上 10% 标记约在 (600,176)，按视区铺满约在 (274,80)。
   若仍居中，再单独评估 avc1 封装；先确认等尺寸 `source` 可见再比较 `display`。已接入实验版发送路径，BMW 尚未测试；旧的两组外层视频头已做过实车对照，无需重跑。
 
-**独立实验构建**：`scripts/build-diplay-aarch64.sh --avc-probe` 在临时副本再应用
-`scripts/avc-scale-probe.patch`。实验二进制仅对 2732×794 主屏、1920×558 H.264 生效。
+**独立实验构建**：`hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --avc-probe` 在临时副本再应用
+`hardware/radxa-zero-3w/scripts/avc-scale-probe.patch`。实验二进制仅对 2732×794 主屏、1920×558 H.264 生效。
 在板端 `/run/aacourier-shared/avc-probe` 写 `source` 或 `display`，然后重新建立车侧屏幕流；
 每条流只在 SETUP 时读取一次，避免中途切换解码参数。删除标记并重连恢复裸配置。检查
 `[avc-probe]` 记录及接收器的配置长度、首帧和可见边界。`display` 是尺寸不匹配的实验，
@@ -1347,7 +1402,7 @@ ChairPlay 1.2.4 收到的配置体分别为 36、130、130 B，均提取 36 B �
 保留原标志与 PTS，在 VideoConfig 和每帧 VideoFrame 写 40/44=1920,558。前两组末两数同为
 1919,557，只将 48/52 从 406,118 改为 0,0；后两组原点同为零，仅把 56/60 改为 2731,793。
 先看是否发生平移，再看是否发生缩放；只平移不等于能放大。每组重新建立车侧屏幕流，
-保持单一 AA 画幅，结束删除标记并重连。`scripts/build-diplay-aarch64.sh --test-avc-probe`
+保持单一 AA 画幅，结束删除标记并重连。`hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --test-avc-probe`
 核对公开样本和对照组；`--avc-probe` 构建 ARM64 实验版。未在 BMW 上验证这些新增组。
 
 #### 2026-12-21：零转码视区与 32 片混合编码对照
@@ -1362,11 +1417,11 @@ ChairPlay 1.2.4 收到的配置体分别为 36、130、130 B，均提取 36 B �
 **混合编码，仅离线实验**：一次硬解后分两路，系统 MPP 仍编码 2732×794 全图，保留前
 30 个宏块行（480 像素）；x264 仅编码下部 2732×314，用两个 slice。按相同 PTS 对齐，
 复用 MPP 的 SPS/PPS，改写下部 CAVLC 片头的宏块起点、帧号、IDR ID、POC 和 QP。
-仅匹配测试过的参数集和 GOP，不能用于任意 H.264。复现（板上同目录放两个 bench 脚本）：
+仅匹配测试过的参数集和 GOP，不能用于任意 H.264。在板上从仓库根目录复现：
 
 ```sh
-python3 scripts/bench-hybrid.py encode raw.video trial
-python3 scripts/bench-hybrid.py join trial/top.h264 trial/bottom.h264 trial/mix.h264
+python3 hardware/radxa-zero-3w/scripts/bench-hybrid.py encode raw.video trial
+python3 hardware/radxa-zero-3w/scripts/bench-hybrid.py join trial/top.h264 trial/bottom.h264 trial/mix.h264
 ffmpeg -v error -xerror -i trial/mix.h264 -f null -
 ```
 

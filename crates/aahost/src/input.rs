@@ -1,4 +1,4 @@
-//! 车机输入 → AA ch3 InputReport（触摸 + dpad/按键——Phase 2 反向通路）。
+//! 车机输入 → AA InputReport（主屏 ch3、仪表屏 ch11）。
 //!
 //! [`InputEvent`]（语义事件）→ InputReport protobuf 手工编码（字段号见
 //! aasdk `service/inputsource/message/*.proto`）：
@@ -10,7 +10,14 @@
 //! 解码器——CarPlay 车机的触摸/dpad 报文形态见 docs/wireless-protocol.md
 //! §8.11）。
 
-/// 语义输入事件（AirPlay HID 解码的产物，aahost ch3 的编码输入）。
+use crate::proto::aap_protobuf::service::media::sink::message::KeyCode;
+
+/// AA 仪表地图放大键。
+pub const ZOOM_IN_KEYCODE: u32 = KeyCode::KeycodeZoomIn as u32;
+/// AA 仪表地图缩小键。
+pub const ZOOM_OUT_KEYCODE: u32 = KeyCode::KeycodeZoomOut as u32;
+
+/// 语义输入事件，由 AA 会话发往相应的输入通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     /// 触摸：绝对坐标（AA 主屏视频流坐标系），down=false 即 UP。
@@ -21,6 +28,8 @@ pub enum InputEvent {
     Rotary { delta: i32 },
     /// 按键：Android keycode（KEYCODE_*），down=false 即抬起。
     Key { keycode: u32, down: bool },
+    /// 仪表屏按键，和主屏共用 KeyEvent 编码。
+    ClusterKey { keycode: u32, down: bool },
 }
 
 /// 车机按键名 → Android keycode（取值 = AA `KeyCode` 枚举的线值）。
@@ -195,7 +204,7 @@ pub fn translated_keycodes() -> Vec<i32> {
     codes
 }
 
-/// 编码 ch3 INPUT_REPORT 消息体（时间戳毫秒 + 单事件）。
+/// 编码 INPUT_REPORT 消息体（时间戳毫秒 + 单事件）。
 ///
 /// 与 session 历史形态（send_tap）同构：Touch 走 TouchEvent(3)，Key 走
 /// KeyEvent(4)，旋钮走 RelativeEvent(6)，共用 InputReport 信封（field1 = 毫秒时戳）。
@@ -255,7 +264,7 @@ pub fn encode_input_report(ts_ms: u64, ev: &InputEvent) -> Vec<u8> {
                 ..Default::default()
             }.encode_to_vec();
         }
-        InputEvent::Key { keycode, down } => {
+        InputEvent::Key { keycode, down } | InputEvent::ClusterKey { keycode, down } => {
             // KeyEvent.keys[{keycode, down, metastate}]
             let mut key = Vec::new();
             tag(&mut key, 1, 0);

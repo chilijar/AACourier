@@ -1,4 +1,4 @@
-"""运行：/usr/bin/python3 -B -m unittest discover -s deploy。无需真机或系统总线。"""
+"""运行：/usr/bin/python3 -B -m unittest discover -s hardware/radxa-zero-3w/deploy。无需真机或系统总线。"""
 from io import StringIO
 from pathlib import Path
 import socket
@@ -9,7 +9,7 @@ import uuid
 from unittest.mock import Mock, call, patch
 
 from bluez_aa import ADAPTER as ADAPTER_IFACE
-from bluez_aa import (DEVICE, DISCOVERABLE_LEASE, HFP_AG, Phones, Rejected, SharedVisibility,
+from bluez_aa import (DEVICE, DISCOVERABLE_LEASE, HFP_AG, PAIRING_WINDOW, Phones, Rejected, RepairAgent, SharedVisibility,
                       Wireless, bluetooth_control, set_discoverable, tcp_state, wait_for_adapter)
 from pair_phone import Pairing, run_window
 from roles import Roles, PHONE, CAR, CAR_EIR, IAP_SERVER
@@ -122,6 +122,24 @@ class PhonesTest(unittest.TestCase):
         timer.call_args.args[1]()
         agent.loop.quit.assert_called_once()
 
+    @patch('pair_phone.GLib.timeout_add')
+    @patch('pair_phone.dbus.Interface')
+    def test_fresh_bond_completes_repair_without_paired_transition(self, interface, timer):
+        with patch('pair_phone.dbus.service.Object.__init__', return_value=None):
+            agent = Pairing(Mock(), ADAPTER, Mock(), confirm_on_phone=True)
+        props = interface.return_value
+        props.Get.return_value = True  # Paired was already true before re-pairing.
+        agent.paired(DEVICE, {'Bonded': True}, [], A)
+        agent.RequestConfirmation(A, 123, Mock(), Mock(), sender=agent.bluez)
+        agent.paired(DEVICE, {'Connected': True}, [], A)
+        agent.paired(DEVICE, {'Bonded': True}, [], B)
+        props.Set.assert_not_called()
+        agent.paired(DEVICE, {'Bonded': True}, [], A)
+        props.Get.assert_called_once_with(DEVICE, 'Paired', timeout=2)
+        props.Set.assert_any_call(DEVICE, 'Trusted', True, timeout=2)
+        self.assertTrue(agent.complete)
+        timer.assert_called_once()
+
     @patch('pair_phone.dbus.Interface')
     def test_numeric_confirmation_is_bound_to_one_device_and_window(self, interface):
         with patch('pair_phone.dbus.service.Object.__init__', return_value=None):
@@ -149,7 +167,7 @@ class SharedVisibilityTest(unittest.TestCase):
         self.path = Path(tmp)
         interface = self.enterContext(patch('bluez_aa.dbus.Interface'))
         self.set_scan = self.enterContext(patch('bluez_aa.set_discoverable'))
-        self.adapter = dict(Powered=True, Discoverable=False, Pairable=True, DiscoverableTimeout=0,
+        self.adapter = dict(Powered=True, Discoverable=False, Pairable=False, PairableTimeout=0, DiscoverableTimeout=0,
                             Address='02:00:00:00:00:05', Alias='Box 02:00:00:00:00:05')
         self.props = interface.return_value
         self.props.GetAll.side_effect = lambda *args, **kwargs: self.adapter.copy()
@@ -162,7 +180,8 @@ class SharedVisibilityTest(unittest.TestCase):
 
     def test_connection_transitions_without_listener_or_wpp(self):
         self.assertTrue(self.visibility.tick())
-        self.assertFalse(self.adapter['Pairable'])
+        self.assertTrue(self.adapter['Pairable'])
+        self.assertEqual(self.adapter['PairableTimeout'], PAIRING_WINDOW)
         self.assertEqual(self.adapter['DiscoverableTimeout'], 180)
         self.assertEqual(self.adapter['Alias'], 'AACourier')
         self.set_scan.assert_called_once_with('hci0', DISCOVERABLE_LEASE)
@@ -174,9 +193,11 @@ class SharedVisibilityTest(unittest.TestCase):
         self.set_scan.assert_called_once()
         car.write_text('123')
         self.visibility.tick()
+        self.assertFalse(self.adapter['Pairable'])
         self.assertEqual(self.set_scan.call_args.args, ('hci0', 0))
         aa.unlink()
         self.visibility.tick()
+        self.assertTrue(self.adapter['Pairable'])
         self.assertEqual(self.set_scan.call_args.args, ('hci0', DISCOVERABLE_LEASE))
         aa.write_text('123')
         self.visibility.tick()
@@ -190,6 +211,7 @@ class SharedVisibilityTest(unittest.TestCase):
         self.assertTrue(self.adapter['Discoverable'])
         self.visibility.close()
         self.assertFalse(self.adapter['Discoverable'])
+        self.assertFalse(self.adapter['Pairable'])
 
     def test_renews_finite_lease_and_yields_to_pairing_even_on_exit(self):
         with patch('bluez_aa.time.monotonic', return_value=10) as now:
@@ -207,7 +229,7 @@ class SharedVisibilityTest(unittest.TestCase):
                 self.props.Set.assert_not_called()
                 self.set_scan.assert_not_called()
             self.visibility.tick()
-            self.assertFalse(self.adapter['Pairable'])
+            self.assertTrue(self.adapter['Pairable'])
             self.set_scan.assert_called_once_with('hci0', DISCOVERABLE_LEASE)
             now.return_value = 30 + DISCOVERABLE_LEASE // 2
             self.visibility.tick()
@@ -223,6 +245,62 @@ class SharedVisibilityTest(unittest.TestCase):
         run.return_value.stdout = 'Set Discoverable failed with status 0x0b (Rejected)'
         with self.assertRaises(OSError):
             set_discoverable('hci0', DISCOVERABLE_LEASE)
+
+
+class RepairAgentTest(unittest.TestCase):
+    def setUp(self):
+        self.roles = Roles('controller')
+        self.roles.remember(A, PHONE)
+        self.roles.remember(B, CAR)
+        self.state_dir = Path(self.enterContext(TemporaryDirectory()))
+        self.wireless = Mock(bluez=':1.2', roles=self.roles, phones=Phones(ADAPTER, self.roles),
+                             cfg=Mock(state_dir=self.state_dir))
+        self.wireless.check_sender.side_effect = lambda sender: Wireless.check_sender(self.wireless, sender)
+        self.visibility = Mock(**{'online.return_value': False})
+        self.props = self.enterContext(patch('bluez_aa.dbus.Interface')).return_value
+        self.props.GetAll.return_value = OK
+        self.clock = self.enterContext(patch('bluez_aa.time.monotonic', return_value=10))
+        with patch('bluez_aa.dbus.service.Object.__init__', return_value=None):
+            self.agent = RepairAgent(self.wireless, self.visibility)
+
+    def confirm(self, device, sender=':1.2'):
+        return self.agent.RequestConfirmation(device, 123456, sender=sender)
+
+    def test_known_phone_or_car_can_repair_without_accepting_an_unrelated_device(self):
+        self.confirm(A)
+        self.assertTrue(self.agent.busy())
+        with self.assertRaises(Rejected):
+            self.confirm(B)
+        self.agent.link_ready(B)
+        self.assertTrue(self.agent.busy())
+        self.agent.link_ready(A)
+        self.confirm(B)
+        self.assertEqual(self.visibility.online.call_args.args, ('car',))
+        self.assertTrue(self.agent.busy())
+        self.clock.return_value = 10 + PAIRING_WINDOW
+        self.assertFalse(self.agent.busy())
+        self.confirm(A)
+        self.agent.Cancel(sender=':1.2')
+        self.assertFalse(self.agent.busy())
+
+    def test_rejects_unknown_blocked_online_and_non_bluez_requests(self):
+        with bluetooth_control(self.state_dir):
+            with self.assertRaises(Rejected):
+                self.confirm(A)
+        for path, sender in ((OTHER, ':1.2'), (A + '1', ':1.2'), (A, ':1.9')):
+            with self.assertRaises(Rejected):
+                self.confirm(path, sender)
+        self.props.GetAll.return_value = dict(OK, Blocked=True)
+        with self.assertRaises(Rejected):
+            self.confirm(A)
+        self.props.GetAll.return_value = OK
+        self.visibility.online.return_value = True
+        with self.assertRaises(Rejected):
+            self.confirm(A)
+        self.assertFalse(self.agent.busy())
+        self.props.Set.assert_not_called()
+        with self.assertRaises(Rejected):
+            self.agent.RequestAuthorization(A, sender=':1.2')
 
 
 class PairingWindowTest(unittest.TestCase):
@@ -281,6 +359,21 @@ class PhoneHintTest(unittest.TestCase):
         return switch
 
     @patch('bluez_aa.devices', return_value={A: OK})
+    def test_auto_pairable_does_not_block_recall_but_explicit_pairing_does(self, devices):
+        self.wireless.repair = Mock(**{'busy.return_value': False})
+        self.interface.Get.return_value = True  # Pairable remains on while offline.
+        self.clock.return_value = 10
+        with bluetooth_control(self.path.parent):
+            self.wireless.tick()
+        devices.assert_not_called()
+        self.wireless.repair.busy.return_value = True
+        self.wireless.tick()
+        devices.assert_not_called()
+        self.wireless.repair.busy.return_value = False
+        self.wireless.tick()
+        self.interface.Connect.assert_called_once()
+
+    @patch('bluez_aa.devices', return_value={A: OK})
     def test_switch_waits_from_goodbye_not_poll_then_restarts_recall(self, devices):
         self.interface.Get.return_value = False  # 不在新配对窗口
         switch = self.switch_event(age=3)
@@ -295,6 +388,46 @@ class PhoneHintTest(unittest.TestCase):
         self.clock.return_value = 130
         self.wireless.tick()
         self.interface.Connect.assert_called_once()
+
+    @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, Connected=True, UUIDs=[HFP_AG])})
+    def test_bluetooth_return_targets_the_phone_that_exited_after_grace(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        w.roles.remember(B, PHONE)
+        w.roles.remember(A, PHONE)  # Ordinary recall would pick A.
+        w.bound_phone = ('first', B)
+        self.switch_event()
+        w.tick()
+        self.clock.return_value = 5
+        w.bluetooth_changed(DEVICE, {'Connected': True}, [], A)
+        self.assertIsNone(w.returned_phone)
+        w.bluetooth_changed(DEVICE, {'Connected': True}, [], B)
+        self.assertEqual(w.returned_phone[:2], (B, 'first'))
+        self.clock.return_value = 29
+        w.tick()
+        devices.assert_not_called()
+        self.clock.return_value = 30
+        w.tick()
+        self.assertEqual(w.phones.last_tried, B)
+        self.assertIsNone(w.returned_phone)
+        self.interface.ConnectProfile.assert_called_once()
+        self.interface.Connect.assert_not_called()
+
+    @patch('bluez_aa.devices', return_value={A: OK, B: OK})
+    def test_incoming_wpp_clears_bluetooth_return_without_recalling_old_phone(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        w.bound_phone = ('first', A)
+        self.switch_event()
+        w.tick()
+        w.bluetooth_changed(DEVICE, {'Connected': True}, [], A)
+        self.assertIsNotNone(w.returned_phone)
+        self.connect(B)
+        self.assertIsNone(w.returned_phone)
+        self.assertIsNone(w.recent_exit)
+        with self.assertRaises(Rejected):
+            self.connect(A)
+        devices.assert_not_called()
 
     def test_incoming_wpp_before_tick_can_switch_but_not_preempt(self):
         switch = self.switch_event()
@@ -376,6 +509,40 @@ class PhoneHintTest(unittest.TestCase):
         self.assertEqual(w.phones.last_tried, B)
         self.interface.Connect.assert_called_once()
         self.interface.ConnectProfile.assert_called_once()
+
+    @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, UUIDs=[HFP_AG])})
+    def test_wpp_without_tcp_retries_the_same_phone_once(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        w.roles.remember(B, PHONE)
+        w.roles.remember(A, PHONE)
+        w.phones.last_tried = B
+        self.connect(B)
+        self.popen.return_value.poll.return_value = 0
+        self.popen.return_value.returncode = 0
+        self.clock.return_value = 1
+        w.tick()
+        self.clock.return_value = 21
+        w.tick()
+        self.assertFalse(self.path.exists())
+        self.assertIsNone(w.phones.pending)
+        devices.assert_not_called()
+        self.clock.return_value = 23
+        w.tick()
+        self.assertEqual(w.phones.last_tried, B)
+        self.interface.ConnectProfile.assert_called_once()
+        self.interface.Connect.assert_not_called()
+        self.interface.ConnectProfile.call_args.kwargs['reply_handler']()
+
+        self.clock.return_value = 24
+        self.connect(B)
+        w.tick()
+        self.clock.return_value = 44
+        w.tick()
+        self.assertIsNone(w.recall_once)
+        self.assertEqual(w.phones.last_tried, A)
+        self.interface.ConnectProfile.assert_called_once()
+        self.interface.Connect.assert_called_once()
 
     @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, Trusted=False)})
     def test_fast_recall_does_not_wake_another_phone_if_original_loses_trust(self, devices):

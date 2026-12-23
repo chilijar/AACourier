@@ -1,4 +1,4 @@
-//! Experimental geometry for the temporary transmitter only. See docs/zero-3w.md.
+//! Experimental geometry for the temporary transmitter only. See hardware/radxa-zero-3w/README.md.
 use crate::screen::{ScreenFrame, ScreenOpCode, Value64};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

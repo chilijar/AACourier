@@ -269,7 +269,7 @@ async fn car_with_a_cluster_display_receives_the_cluster_picture() {
     use airplay::labcar::LabAltDisplay;
 
     let hub = std::sync::Arc::new(ForwardHub::default());
-    let (input_tx, _input_rx) = mpsc::channel::<InputEvent>();
+    let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
     hub.set_input(Some(input_tx));
     let (control_tx, _control_rx) = mpsc::channel::<aahost::session::SessionControl>();
     hub.set_control(Some(control_tx));
@@ -320,6 +320,23 @@ async fn car_with_a_cluster_display_receives_the_cluster_picture() {
     assert!(report.alt_screen.keyframes >= 1, "以关键帧开头：{:?}", report.alt_screen);
     assert_eq!(report.alt_screen.annexb_errors, 0, "{:?}", report.alt_screen);
     assert_eq!(report.screen.frames, report.alt_screen.frames, "两路收到同样的画面");
+
+    let injector = car.input_injector();
+    // Wrong UUID and unknown direction must not produce any input before the two valid taps.
+    injector.change_map_zoom_level("not-the-cluster", 0);
+    injector.change_map_zoom_level("labcar-cluster", 2);
+    for (direction, keycode) in [(0, 168), (1, 169)] {
+        injector.change_map_zoom_level("labcar-cluster", direction);
+        let mut events = Vec::new();
+        assert!(wait_until(Duration::from_secs(2), || {
+            events.extend(input_rx.try_iter());
+            events.len() >= 2
+        }).await);
+        assert_eq!(events, [
+            InputEvent::ClusterKey { keycode, down: true },
+            InputEvent::ClusterKey { keycode, down: false },
+        ]);
+    }
 
     link.stop();
     car.shutdown().await;
@@ -394,7 +411,7 @@ async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
     let mut car = LabCar::spawn_full_with_alt(
         LabMode::Lenient,
         HomekitStorageFile::memory(),
-        Default::default(),
+        airplay::labcar::CarIdentity { right_hand_drive: true, night_mode: true, ..Default::default() },
         CarTunnelMode::Live,
         LabAltDisplay { uuid: "labcar-cluster".into(), width: 1440, height: 540 },
     )
@@ -428,6 +445,7 @@ async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
     assert_eq!(report.alt_screen_opened, 0);
 
     // 手机会话按车机的仪表屏重建：1440x540 的仪表屏用 1280x720 这一档
+    assert!(plan.wanted().right_hand_drive);
     plan.phone_session_ended();
     assert!(plan.phone_session_started(Displays { cluster: Some(ClusterResolution::W1280H720), ..plan.wanted() }));
     let opened = wait_until(Duration::from_secs(10), || {
@@ -436,6 +454,17 @@ async fn car_reporting_a_cluster_display_rebuilds_the_phone_session_first() {
     })
     .await;
     assert!(opened, "手机会话重建后应开始转发：{:?}", car.report());
+
+    let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
+    assert!(hub.start_phone_control(control_tx), "night initial value from /info");
+    car.input_injector().set_night_mode(false);
+    let mut received = None;
+    assert!(wait_until(Duration::from_secs(2), || {
+        received = control_rx.try_recv().ok();
+        received.is_some()
+    }).await);
+    assert_eq!(received, Some(SessionControl::NightMode(false)));
+    assert!(plan.is_matched(), "day/night must not change the AA layout");
 
     let video_msgs = load_replay(include_bytes!("../../aahost/fixtures/video-replay.bin"));
     for (mid, body) in &video_msgs {

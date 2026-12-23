@@ -166,6 +166,7 @@ pub fn run(cfg: Config) -> RunSummary {
         let declared = plan.wanted();
         session.set_main_display(declared.main);
         session.set_cluster_spec(declared.cluster);
+        session.set_right_hand_drive(declared.right_hand_drive);
         if !plan.phone_session_started(declared) {
             eprintln!("[aacourier] 手机建链期间车机的显示配置变了：这个会话不用，立即重建");
             drop(session);
@@ -183,7 +184,7 @@ pub fn run(cfg: Config) -> RunSummary {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             session.set_control_rx(rx);
-            *control_tx.lock().unwrap() = Some(tx);
+            session.set_initial_night_mode(hub.start_phone_control(tx));
         }
         if cfg.car_forward {
             let microphone = Arc::new(aahost::microphone::Microphone::default());

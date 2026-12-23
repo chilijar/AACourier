@@ -464,6 +464,72 @@ fn interleaved_video_fragments_keep_each_channels_message_and_ack() {
     assert_eq!(obs.acks.iter().filter(|a| a.0 == 10).copied().collect::<Vec<_>>(), vec![(10, 7, 1)]);
 }
 
+/// Zoom is advertised on ch11 and sent as press/release without touching main-screen input.
+#[test]
+fn cluster_zoom_sends_key_reports_only_to_the_cluster() {
+    use aahost::proto::aap_protobuf::service::inputsource::message::InputReport;
+    use aahost::session::ClusterResolution;
+
+    let phone = MockPhone::spawn();
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let _taps = tap(&mut session);
+    session.set_cluster_spec(Some(ClusterResolution::DEFAULT));
+    // Before service discovery and channel open, the report must be dropped.
+    session.send_input_event(&InputEvent::ClusterKey { keycode: 168, down: true }).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    session.set_input_rx(rx);
+    let run = std::thread::spawn(move || session.run(IO));
+    assert!(phone.wait_for(IO, |o| o.channels_opened.contains(&11)));
+    let expected = [(168, true), (168, false), (169, true), (169, false)];
+    for (keycode, down) in expected {
+        tx.send(InputEvent::ClusterKey { keycode, down }).unwrap();
+    }
+    assert!(phone.wait_for(IO, |o| o.cluster_input_reports.len() >= expected.len()));
+    phone.close();
+    run.join().unwrap();
+
+    let obs = phone.obs();
+    assert_eq!(obs.input_reports, 0);
+    let actual: Vec<_> = obs.cluster_input_reports.iter().map(|body| {
+        let report = InputReport::decode(body.as_slice()).unwrap();
+        let keys = report.key_event.unwrap().keys;
+        assert_eq!(keys.len(), 1);
+        (keys[0].keycode as u32, keys[0].down)
+    }).collect();
+    assert_eq!(actual, expected);
+}
+
+/// Driver side is announced once; day/night changes are sent on the live sensor channel.
+#[test]
+fn vehicle_driver_side_in_sdr_and_live_day_night_sensor() {
+    use aahost::session::SessionControl;
+    let phone = Arc::new(MockPhone::spawn());
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let _taps = tap(&mut session);
+    session.set_right_hand_drive(true);
+    session.set_initial_night_mode(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    session.set_control_rx(rx);
+    let peer = phone.clone();
+    let worker = std::thread::spawn(move || {
+        let dark = [0x52, 2, 8, 1, 0x6a, 2, 8, 0];
+        let light = [0x52, 2, 8, 0, 0x6a, 2, 8, 0];
+        assert!(peer.wait_for(IO, |o| o.sensor_batches.iter().any(|s| s == &dark)));
+        let sdr = aahost::proto::ServiceDiscoveryResponse::decode(peer.obs().sdr_response.unwrap().as_slice()).unwrap();
+        assert_eq!(sdr.driver_position, Some(1));
+        tx.send(SessionControl::NightMode(false)).unwrap();
+        assert!(peer.wait_for(Duration::from_secs(2), |o| o.sensor_batches.last().is_some_and(|s| s == &light)));
+        tx.send(SessionControl::NightMode(true)).unwrap();
+        assert!(peer.wait_for(Duration::from_secs(2), |o| o.sensor_batches.last().is_some_and(|s| s == &dark)));
+        peer.close();
+    });
+    session.run(IO);
+    worker.join().unwrap();
+    assert_eq!(phone.obs().connections, 1);
+}
+
 /// Ch9 waits for capture readiness, limits unacknowledged DATA and stops on close.
 #[test]
 fn microphone_open_pcm_credit_and_close() {

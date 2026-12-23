@@ -38,7 +38,7 @@ use catplay_carplay::{
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
     audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer, RingSegment},
-    msg::{AudioFormat, AudioType, Command, CommandRequestSiri, ControllerFeature, Display, HidDevice, InfoMessageResponse, SiriAction, StreamType},
+    msg::{AudioFormat, AudioType, Command, CommandChangeMapZoomLevel, CommandRequestSiri, CommandSetNightMode, ControllerFeature, Display, HidDevice, InfoMessageResponse, SiriAction, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
     rtsp_session::{RtspReceiver, RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
 };
@@ -141,11 +141,14 @@ pub struct CarIdentity {
     pub main_view: Option<(i32, i32)>,
     /// 在初始 SETUP 中接受手机提出的 HEVC 能力。
     pub hevc: bool,
+    /// 驾驶员侧与日夜初值，随 `/info` 声明。
+    pub right_hand_drive: bool,
+    pub night_mode: bool,
 }
 
 impl Default for CarIdentity {
     fn default() -> Self {
-        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, main_view: None, hevc: false }
+        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, main_view: None, hevc: false, right_hand_drive: false, night_mode: false }
     }
 }
 
@@ -358,6 +361,23 @@ impl LabInputInjector {
         }
     }
 
+    /// Send an instrument-cluster map zoom command as a CarPlay receiver.
+    pub fn change_map_zoom_level(&self, uuid: &str, zoom_direction: i64) {
+        if let Some(handle) = self.handle.lock().unwrap().as_ref() {
+            handle.send_command_and_forget(Command::ChangeMapZoomLevel(CommandChangeMapZoomLevel {
+                zoom_direction,
+                uuid: uuid.into(),
+            }));
+        }
+    }
+
+    /// Simulate a live day/night update from the car.
+    pub fn set_night_mode(&self, night_mode: bool) {
+        if let Some(handle) = self.handle.lock().unwrap().as_ref() {
+            handle.send_command_and_forget(Command::SetNightMode(CommandSetNightMode { night_mode }));
+        }
+    }
+
     /// 模拟触摸（down+up 两报文，5B 绝对坐标形态，800x480 坐标系）。
     /// 会话未建立（init 未到）时静默丢弃。
     pub fn send_touch(&self, x: u16, y: u16) {
@@ -500,6 +520,8 @@ impl AirPlayReceiverSink for LabSink {
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
         info.manufacturer = self.identity.manufacturer.clone();
         info.model = self.identity.model.clone();
+        info.right_hand_drive = self.identity.right_hand_drive.into();
+        info.night_mode = Some(self.identity.night_mode.into());
         // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
         let mut main = Display::default();
         if let Some((w, h)) = self.identity.main_size {

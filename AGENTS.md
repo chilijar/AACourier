@@ -14,7 +14,7 @@
 当前阶段：**pi 类 Linux 开发板上的无线桥接**。Zero 3W 已用 S22/S25 验证无线 AA、
 双机绑定与不抢占换机。`--car-forward` 在实验室车机验证了双屏、声音、导航信件和输入；
 BMW MGU-43 实车已确认 H.264 主屏显示和旋钮操作，收到导航订阅。HEVC、自动降档和
-主动换机宽限期的验收范围见 `docs/zero-3w.md`，下一步见 `PLAN.md` 的「pi 板形态续点」。
+主动换机宽限期的验收范围见 `hardware/radxa-zero-3w/README.md`，下一步见 `PLAN.md` 的「pi 板形态续点」。
 
 ## 技术栈
 
@@ -239,11 +239,11 @@ crates/
 
 ```bash
 cargo build --workspace           # 构建（须 PROTOC，见 AGENTS.local.md）
-scripts/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
-scripts/build-diplay-aarch64.sh   # DiPlay / BMW 共享模式，在临时源码副本应用兼容补丁
-scripts/build-diplay-aarch64.sh --test-link  # 回归 AirPlay iAP2 全零计时参数
+hardware/cross-aarch64.sh          # 交叉编译 aarch64 板上的守护进程；加 --test 连测试一起跑
+hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh   # DiPlay / BMW 共享模式，在临时源码副本应用兼容补丁
+hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --test-link  # 回归 AirPlay iAP2 全零计时参数
 cargo test --workspace            # 全仓测试（零模拟器依赖）
-/usr/bin/python3 -B -m unittest discover -s deploy  # 无线引导、可发现性、配对与换机
+/usr/bin/python3 -B -m unittest discover -s hardware/radxa-zero-3w/deploy  # 无线引导、可发现性、配对与换机
 cargo run --bin aacourier         # 守护进程：连模拟器（自动拉起 server / 重连）
 #   --link adb[/<serial>] | tcp/<ip:port> | listen/[<ip>]:<port>
 #   --car <ip:port|auto> [--car-iface <iface>] [--car-pairing <file>]
@@ -282,7 +282,7 @@ Android 交叉编译开的 7 处 cfg 例外已全部还原；需要时见 git �
   `openssl/asm_base.h` 只定义了 `_CET_ENDBR`，而 `chacha20_poly1305_armv8-linux.S`
   还用到 `AARCH64_SIGN_LINK_REGISTER` / `AARCH64_VALIDATE_LINK_REGISTER`
   （上游没有跑过这个目标的构建；Android 目标不走这段汇编）。
-  `scripts/cross-aarch64.sh` 用 `CFLAGS_aarch64_unknown_linux_gnu` 给这两个宏
+  `hardware/cross-aarch64.sh` 用 `CFLAGS_aarch64_unknown_linux_gnu` 给这两个宏
   补上空定义——与 BoringSSL 不带指针认证和分支保护时的定义一致。
 
 1. **升级路径锁**：catplay rx 会话锁（453）拒绝配对升级——vendor 一行开关

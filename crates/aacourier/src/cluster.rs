@@ -12,11 +12,13 @@ use aahost::session::{ClusterResolution, MainDisplay};
 pub struct Displays {
     pub main: MainDisplay,
     pub cluster: Option<ClusterResolution>,
+    /// 车机驾驶员侧，与显示配置一起在 AA 服务发现时声明。
+    pub right_hand_drive: bool,
 }
 
 impl Default for Displays {
     fn default() -> Self {
-        Self { main: ClusterResolution::DEFAULT.into(), cluster: None }
+        Self { main: ClusterResolution::DEFAULT.into(), cluster: None, right_hand_drive: false }
     }
 }
 
@@ -61,10 +63,10 @@ impl ClusterPlan {
         lock(self).video.directory = Some(path);
     }
 
-    pub(crate) fn screen(&self, screen: Screen, cluster: Option<ClusterResolution>) -> bool {
+    pub(crate) fn screen(&self, screen: Screen, cluster: Option<ClusterResolution>, right_hand_drive: bool) -> bool {
         let mut state = lock(self);
         let main = state.video.connect(screen);
-        state.car = Some(Displays { main, cluster });
+        state.car = Some(Displays { main, cluster, right_hand_drive });
         state.car_online = false;
         self.display_ready.notify_all();
         matches!(state.phone, Phone::Online(declared) if declared != wanted(&state))
@@ -197,7 +199,7 @@ mod tests {
     fn main_only_change_rebuilds_once() {
         let plan = ClusterPlan::new(false);
         assert!(plan.phone_session_started(Displays::default()));
-        let wide = Displays { main: W1920H1080.into(), cluster: None };
+        let wide = Displays { main: W1920H1080.into(), ..Displays::default() };
         assert!(plan.set_car(wide));
         assert!(!plan.is_matched());
         assert!(plan.phone_session_started(wide));

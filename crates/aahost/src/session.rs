@@ -45,7 +45,7 @@ pub mod control_msg {
 /// 仪表显示屏的视频 sink 通道：SDR 服务 10（`display_type = CLUSTER` 的媒体
 /// sink，见 [`AaHostSession::set_cluster_display`]）。手机经它送仪表板屏画面。
 pub const CLUSTER_VIDEO_CHANNEL: ChannelId = 10;
-/// 仪表显示屏的输入通道：SDR 服务 11（方向键 + 副触屏）。
+/// 仪表显示屏的输入通道：SDR 服务 11（方向键、缩放键和副触屏）。
 pub const CLUSTER_INPUT_CHANNEL: ChannelId = 11;
 
 /// 仪表显示屏的分辨率。AA 的服务发现只能从这个固定集合里选（aasdk
@@ -174,6 +174,8 @@ pub enum SessionControl {
     /// 把当前的导航路线重新发一遍完整的到信件出口（车机在导航进行中接入时用，
     /// 见 [`crate::nav_pipeline::NavPipeline::resync`]）。
     ResendNavigation,
+    /// Publish a changed vehicle day/night state on the sensor channel.
+    NightMode(bool),
 }
 
 /// 会话控制指令的执行结果。
@@ -614,6 +616,9 @@ type DisplaySelector = Box<dyn FnOnce(Option<&str>) -> (MainDisplay, u64) + Send
 
 /// AA 宿主会话（同步实验室形态）。
 pub struct AaHostSession {
+    right_hand_drive: bool,
+    night_mode: bool,
+    sensors_started: bool,
     microphone: Option<std::sync::Arc<crate::microphone::Microphone>>,
     mic_pending: Option<Instant>,
     mic_credit: u32,
@@ -644,7 +649,7 @@ pub struct AaHostSession {
     /// 仪表显示屏的视频事件出口（与 `video_sink` 同一事件类型，画面来自
     /// [`CLUSTER_VIDEO_CHANNEL`]）。
     cluster_video_sink: Option<std::sync::mpsc::Sender<crate::video_pipeline::VideoEvent>>,
-    /// 反向输入入口（Phase 2：AirPlay HID 解码事件经此注入 ch3；run 泵吸）。
+    /// 车机反向输入入口，run 循环按事件选择主屏或仪表通道。
     input_rx: Option<std::sync::mpsc::Receiver<crate::input::InputEvent>>,
     /// 会话控制入口（请手机补发关键帧等；run 泵吸）。
     control_rx: Option<std::sync::mpsc::Receiver<SessionControl>>,
@@ -860,6 +865,9 @@ impl AaHostSession {
         Ok(Self {
             ssl: ssl_stream,
             report,
+            right_hand_drive: false,
+            night_mode: false,
+            sensors_started: false,
             microphone: None,
             mic_pending: None,
             mic_credit: 0,
@@ -950,8 +958,7 @@ impl AaHostSession {
         }
     }
 
-    /// 注入反向输入入口（Phase 2：车机触摸/dpad 经 AirPlay HID 解码后由
-    /// 转发泵送入；run 循环逐事件编码 ch3 InputReport）。
+    /// 注入车机反向输入入口；run 循环逐事件编码 InputReport。
     pub fn set_input_rx(&mut self, rx: std::sync::mpsc::Receiver<crate::input::InputEvent>) {
         self.input_rx = Some(rx);
     }
@@ -985,6 +992,12 @@ impl AaHostSession {
                 }
             }
             SessionControl::Reconfigure => return Ok(ControlOutcome::Reconfigure),
+            SessionControl::NightMode(night) => {
+                if self.night_mode != night {
+                    self.night_mode = night;
+                    if self.sensors_started { self.send_sensor_batch()?; }
+                }
+            }
             SessionControl::ResendNavigation => {
                 if let Some(letter) = self.nav_pipeline.resync() {
                     self.nav_flush_letter = Some(letter);
@@ -1000,16 +1013,24 @@ impl AaHostSession {
         self.audio_sink = Some(sink);
     }
 
-    /// 发一个反向输入事件（ch3 INPUT_REPORT，毫秒时戳）。
+    /// 发一个反向输入事件（主屏 ch3、仪表屏 ch11，毫秒时戳）。
     pub fn send_input_event(&mut self, ev: &crate::input::InputEvent) -> Result<(), SessionError> {
+        let channel = if matches!(ev, crate::input::InputEvent::ClusterKey { .. }) {
+            if self.cluster.is_none() || !self.report.channels_opened.contains(&CLUSTER_INPUT_CHANNEL) {
+                return Ok(());
+            }
+            CLUSTER_INPUT_CHANNEL
+        } else {
+            3
+        };
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let body = crate::input::encode_input_report(ts, ev);
-        self.send_encrypted(3, input_msg::INPUT_REPORT, &body)?;
+        self.send_encrypted(channel, input_msg::INPUT_REPORT, &body)?;
         if std::env::var_os("AAC_INPUT_TRACE").is_some() {
-            eprintln!("[aahost] 已发送 ch3 INPUT_REPORT（{} 字节）", body.len());
+            eprintln!("[aahost] 已发送 ch{channel} INPUT_REPORT（{} 字节）", body.len());
         }
         Ok(())
     }
@@ -1039,12 +1060,12 @@ impl AaHostSession {
         }
     }
 
-    /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) + NIGHT_MODE=false。
+    /// 发一拍 SENSOR_BATCH：DRIVING_STATUS=UNRESTRICTED(0) 与当前 NIGHT_MODE。
     ///
     /// SensorBatch：field10 night_mode_data{night_mode}、field13 driving_status_data{status}。
     fn send_sensor_batch(&mut self) -> Result<(), SessionError> {
         let mut night = Vec::new();
-        push_varint_field(&mut night, 1, 0); // night_mode = false（白天）
+        push_varint_field(&mut night, 1, u64::from(self.night_mode));
         let mut driving = Vec::new();
         push_varint_field(&mut driving, 1, 0); // DRIVE_STATUS_UNRESTRICTED
         let mut batch = Vec::new();
@@ -1148,7 +1169,7 @@ impl AaHostSession {
                     }
                 }
             }
-            // ⓪'' 反向输入（Phase 2）：AirPlay HID 解码事件 → ch3 InputReport
+            // ⓪'' 反向输入（Phase 2）：AirPlay 车机输入 → ch3 / ch11 InputReport
             //     （触摸/dpad——车机屏/旋钮的回程；take/put 规避借用交叉）
             if self.input_rx.is_some() {
                 let rx = self.input_rx.take().expect("input_rx is_some");
@@ -1178,7 +1199,7 @@ impl AaHostSession {
             }
             // ⓪''' 周期传感器拍（10s）：DRIVING_STATUS/NIGHT_MODE 是手机持续消费的状态，
             //     停发会让 AA 回落保守态（launcher 不渲染）
-            if last_sensor.elapsed() >= Duration::from_secs(10) {
+            if self.sensors_started && last_sensor.elapsed() >= Duration::from_secs(10) {
                 last_sensor = Instant::now();
                 if let Err(e) = self.send_sensor_batch() {
                     self.push_error(format!("SENSOR_BATCH: {e}"));
@@ -1647,8 +1668,9 @@ impl AaHostSession {
                 // 帧类型 = SPECIFIC（服务消息，非通道控制）
                 let resp = vec![0x08, 0x00];
                 self.send_encrypted(1, sensor_msg::RESPONSE, &resp)?;
-                // 立即跟一拍 SENSOR_BATCH（DRIVING_STATUS=UNRESTRICTED(0) + 白天）：
+                // 立即跟一拍 SENSOR_BATCH（驾驶状态 + 当前日夜）：
                 // 无驾驶状态数据 AA 卡保守加载画面（launcher 不渲染 app 列表，实测）
+                self.sensors_started = true;
                 self.send_sensor_batch()?;
             }
             // AV 流开始（手机→HU）：Start{session_id, configuration_index}
@@ -1849,6 +1871,16 @@ impl AaHostSession {
         Ok(None)
     }
 
+    /// 驾驶员侧在 SDR 中声明，需在运行本次 AA 会话前指定。
+    pub fn set_right_hand_drive(&mut self, right_hand_drive: bool) {
+        self.right_hand_drive = right_hand_drive;
+    }
+
+    /// 本次 AA 会话开始时的日夜状态。
+    pub fn set_initial_night_mode(&mut self, night_mode: bool) {
+        self.night_mode = night_mode;
+    }
+
     /// 在手机发来服务发现请求时选择主屏配置。只有偏好匹配可使用这个可选实例标识。
     pub fn set_display_selector(&mut self, selector: impl FnOnce(Option<&str>) -> (MainDisplay, u64) + Send + 'static) {
         self.display_selector = Some(Box::new(selector));
@@ -1904,6 +1936,7 @@ impl AaHostSession {
         developer_identity: bool,
         main: MainDisplay,
         cluster: Option<ClusterResolution>,
+        right_hand_drive: bool,
     ) -> proto::ServiceDiscoveryResponse {
         use proto::aap_protobuf::service::control::message::{
             ConnectionConfiguration, HeadUnitInfo, PingConfiguration,
@@ -2081,7 +2114,11 @@ impl AaHostSession {
             channels.push(Service {
                 id: CLUSTER_INPUT_CHANNEL as i32,
                 input_source_service: Some(InputSourceService {
-                    keycodes_supported: vec![19, 20, 21, 22, 23], // 方向键 + 确认
+                    keycodes_supported: vec![
+                        19, 20, 21, 22, 23, // 方向键 + 确认
+                        crate::input::ZOOM_IN_KEYCODE as i32,
+                        crate::input::ZOOM_OUT_KEYCODE as i32,
+                    ],
                     touchscreen: vec![TouchScreen {
                         width: width as i32,
                         height: height as i32,
@@ -2102,7 +2139,7 @@ impl AaHostSession {
             model: Some(model.into()),
             year: Some("2026".into()),
             vehicle_id: Some("aacourier-0001-0001-0001-000000000001".into()),
-            driver_position: Some(0),
+            driver_position: Some(i32::from(right_hand_drive)),
              head_unit_make: Some(make.into()),
              head_unit_model: Some(model.into()),
             head_unit_software_build: Some("2026-12-04".into()),
@@ -2142,7 +2179,7 @@ impl AaHostSession {
             let bytes = include_bytes!("../fixtures/dhu-sdr.bin");
             bytes[2..].to_vec()
         } else {
-            let sdr = Self::build_our_sdr(self.developer_identity, self.main, self.cluster);
+            let sdr = Self::build_our_sdr(self.developer_identity, self.main, self.cluster, self.right_hand_drive);
             proto::service_discovery_response_bytes(&sdr)?
         };
         self.report.discovery_responded = true;
@@ -2246,7 +2283,7 @@ mod sdr_tests {
     #[test]
     fn native_sdr_matches_both_physical_dimensions() {
         let main = MainDisplay::native(2732, 794).unwrap();
-        let sdr = AaHostSession::build_our_sdr(false, main, None);
+        let sdr = AaHostSession::build_our_sdr(false, main, None, false);
         let sink = sdr.channels[1].media_sink_service.as_ref().unwrap();
         let cfg = &sink.video_configs[0];
         assert_eq!((cfg.codec_resolution, cfg.frame_rate), (Some(5), Some(2)));
@@ -2267,7 +2304,7 @@ mod sdr_tests {
     fn wide_sdr_matches_the_visible_screen_without_cropping_cluster() {
         use prost::Message;
         let main = MainDisplay::fit(ClusterResolution::W1920H1080, 2732, 794);
-        let sdr = AaHostSession::build_our_sdr(false, main, Some(ClusterResolution::W1920H1080));
+        let sdr = AaHostSession::build_our_sdr(false, main, Some(ClusterResolution::W1920H1080), false);
         let decoded = proto::ServiceDiscoveryResponse::decode(sdr.encode_to_vec().as_slice()).unwrap();
         let config = |i: usize| &decoded.channels[i].media_sink_service.as_ref().unwrap().video_configs[0];
         assert_eq!((config(1).codec_resolution, config(1).height_margin), (Some(3), Some(522)));
@@ -2285,7 +2322,7 @@ mod sdr_tests {
     #[test]
     fn our_sdr_full_form_matches_dhu_service_set() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), None);
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), None, false);
         let bytes = ours.encode_to_vec();
         // 编码体量与 DHU 623B 同量级（同服务集 + 完整身份字段）
         assert!(
@@ -2348,7 +2385,7 @@ mod sdr_tests {
     /// 仪表屏的分辨率可以指定：服务 10 的 `codec_resolution` 与输入源的副触屏尺寸随之变化。
     #[test]
     fn cluster_display_resolution_is_configurable() {
-        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), Some(ClusterResolution::W1280H720));
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), Some(ClusterResolution::W1280H720), false);
         let sink = ours.channels[9].media_sink_service.as_ref().expect("服务 10 是媒体 sink");
         assert_eq!(sink.video_configs[0].codec_resolution, Some(2), "VIDEO_1280x720");
         let input = ours.channels[10].input_source_service.as_ref().expect("服务 11 是输入源");
@@ -2375,7 +2412,7 @@ mod sdr_tests {
     #[test]
     fn cluster_display_appends_video_and_input_services() {
         use prost::Message as _;
-        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), Some(ClusterResolution::DEFAULT));
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), Some(ClusterResolution::DEFAULT), false);
         let ids: Vec<i32> = ours.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let cluster = &ours.channels[9];
@@ -2388,7 +2425,7 @@ mod sdr_tests {
         let input = &ours.channels[10];
         let source = input.input_source_service.as_ref().expect("服务 11 应是输入源");
         assert_eq!(source.display_id, Some(1));
-        assert_eq!(source.keycodes_supported, vec![19, 20, 21, 22, 23]);
+        assert_eq!(source.keycodes_supported, vec![19, 20, 21, 22, 23, 168, 169]);
         assert_eq!(source.touchscreen[0].is_secondary, Some(true));
         // 主屏不受影响；SDR 可编码
         let main = ours.channels[1].media_sink_service.as_ref().unwrap();
@@ -2400,8 +2437,8 @@ mod sdr_tests {
     /// AACourier 身份逐项一致。
     #[test]
     fn developer_identity_only_swaps_make_and_model() {
-        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), None);
-        let dev = AaHostSession::build_our_sdr(true, ClusterResolution::DEFAULT.into(), None);
+        let ours = AaHostSession::build_our_sdr(false, ClusterResolution::DEFAULT.into(), None, false);
+        let dev = AaHostSession::build_our_sdr(true, ClusterResolution::DEFAULT.into(), None, false);
         assert_eq!(dev.make.as_deref(), Some(crate::DEVELOPER_MAKE));
         assert_eq!(dev.model.as_deref(), Some(crate::DEVELOPER_MODEL));
         assert_eq!(dev.head_unit_make.as_deref(), Some(crate::DEVELOPER_MAKE));

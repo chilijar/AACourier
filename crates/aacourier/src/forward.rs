@@ -50,6 +50,7 @@ type Slot<T> = Mutex<Option<Sender<T>>>;
 pub struct ForwardHub {
     /// Current phone's microphone capture state; never shared across AA sessions.
     pub microphone: Mutex<Option<Arc<aahost::microphone::Microphone>>>,
+    night_mode: Mutex<bool>,
     video: Slot<VideoEvent>,
     /// 仪表显示屏的画面（与主屏相同的事件类型，来自另一条 AA 通道）。
     cluster: Slot<VideoEvent>,
@@ -127,6 +128,24 @@ impl ForwardHub {
     pub fn clear_video_configs(&self) {
         *lock(&self.video_config) = None;
         *lock(&self.cluster_config) = None;
+    }
+
+    /// 从当前车机接受日夜状态，并在变化时通知已连接的手机。
+    pub fn set_night_mode(&self, night: bool) {
+        let mut current = lock(&self.night_mode);
+        if *current != night {
+            *current = night;
+            if let Some(tx) = lock(&self.control).as_ref() {
+                let _ = tx.send(SessionControl::NightMode(night));
+            }
+        }
+    }
+
+    /// 登记 AA 控制通道时，同步同一时刻的初始日夜状态。
+    pub fn start_phone_control(&self, tx: StdSender<SessionControl>) -> bool {
+        let current = lock(&self.night_mode);
+        self.set_control(Some(tx));
+        *current
     }
 
     /// 转发一帧主屏画面或它的编码配置；返回是否有车机会话收下了它。

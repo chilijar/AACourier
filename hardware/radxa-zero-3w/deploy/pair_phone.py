@@ -13,14 +13,13 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from bluez_aa import (ADAPTER, BLUEZ, DEVICE, PROPS, STATE_DIR, Rejected, bluetooth_control,
+from bluez_aa import (ADAPTER, AGENT, BLUEZ, DEVICE, PAIRING_WINDOW, PROPS, STATE_DIR, Rejected, bluetooth_control,
                       discoverable_name, finite_discoverable_timeout, set_discoverable)
 from bluez_car import devices
 from roles import has_car_service
 
-AGENT = 'org.bluez.Agent1'
 AGENT_PATH = '/org/aacourier/pair'
-WINDOW = 120
+WINDOW = PAIRING_WINDOW
 
 
 class Pairing(dbus.service.Object):
@@ -115,11 +114,15 @@ class Pairing(dbus.service.Object):
         self.loop.quit()
 
     def paired(self, iface, changed, invalidated, path=None):
-        if self.complete or iface != DEVICE or not changed.get('Paired') or not self.verified(path):
+        if (self.complete or iface != DEVICE or not self.verified(path)
+                or time.monotonic() >= self.deadline):
             return
-        if time.monotonic() >= self.deadline:
+        # Re-pairing can retain Paired=true while BlueZ publishes a fresh Bonded event.
+        if not (changed.get('Paired') or changed.get('Bonded')):
             return
         props = dbus.Interface(self.bus.get_object(self.bluez, path), PROPS)
+        if not changed.get('Paired') and not props.Get(DEVICE, 'Paired', timeout=2):
+            return
         props.Set(DEVICE, 'Trusted', dbus.Boolean(True), timeout=2)
         self.complete = True
         # BlueZ 可能在 Paired 信号之后才投递已经排队的 HFP 服务授权。
