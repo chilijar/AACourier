@@ -462,6 +462,7 @@ async fn hold_forward(
             hub.request_reconfigure();
         }
     };
+    let microphone = || hub.microphone.lock().unwrap().clone();
     let pump = airplay::tunnel::run_full(
         session,
         feed.letters,
@@ -474,7 +475,7 @@ async fn hold_forward(
         TUNNEL_FOREVER,
         Some(airplay::tunnel::ForwardControl {
             keyframe: &request_keyframe, resync: &resync, online: &online,
-            picture: &picture, video_failed: &video_failed,
+            picture: &picture, video_failed: &video_failed, microphone: &microphone,
         }),
     );
     tokio::pin!(pump);

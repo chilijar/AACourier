@@ -193,6 +193,8 @@ pub mod av_msg {
     pub const STOP_INDICATION: u16 = 0x8002;
     pub const CONFIG: u16 = 0x8003;
     pub const ACK: u16 = 0x8004;
+    pub const MICROPHONE_REQUEST: u16 = 0x8005;
+    pub const MICROPHONE_RESPONSE: u16 = 0x8006;
     pub const VIDEO_FOCUS_REQUEST: u16 = 0x8007;
     pub const VIDEO_FOCUS_NOTIFICATION: u16 = 0x8008;
 }
@@ -363,6 +365,8 @@ pub enum Direction {
 /// 会话摘要。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionReport {
+    /// Number of microphone PCM packets sent to the phone (never logs samples).
+    pub microphone_packets: usize,
     pub version_negotiated: bool,
     pub phone_version: Option<(u16, u16)>,
     pub phone_status: Option<i32>,
@@ -423,7 +427,7 @@ struct TunnelIo {
     fragment: Option<Vec<u8>>,
     /// ENCRYPTED 分片的明文层消息重组缓冲（AA 大消息每片独立 TLS 记录，
     /// 消息边界由帧标志承载——见 read_encrypted_message）。
-    msg_fragment: Option<(ChannelId, Vec<u8>)>,
+    msg_fragments: std::collections::HashMap<ChannelId, Vec<u8>>,
 }
 
 enum OutMode {
@@ -610,6 +614,12 @@ type DisplaySelector = Box<dyn FnOnce(Option<&str>) -> (MainDisplay, u64) + Send
 
 /// AA 宿主会话（同步实验室形态）。
 pub struct AaHostSession {
+    microphone: Option<std::sync::Arc<crate::microphone::Microphone>>,
+    mic_pending: Option<Instant>,
+    mic_credit: u32,
+    mic_limit: u32,
+    mic_session: i32,
+    mic_open: bool,
     ssl: SslStream<TunnelIo>,
     report: SessionReport,
     /// 各 AV 通道当前的 START 会话号。ACK 返回本次消费的帧数，不是累计序号。
@@ -753,7 +763,7 @@ impl AaHostSession {
             current_in_flags: 0,
             plain_queue: Default::default(),
             fragment: None,
-            msg_fragment: None,
+            msg_fragments: Default::default(),
         };
 
         // ① 版本交换（PLAIN ch0）
@@ -850,6 +860,12 @@ impl AaHostSession {
         Ok(Self {
             ssl: ssl_stream,
             report,
+            microphone: None,
+            mic_pending: None,
+            mic_credit: 0,
+            mic_limit: 1,
+            mic_session: 0,
+            mic_open: false,
             av_sessions: Default::default(),
             nav_pipeline: Default::default(),
             nav_flush_letter: None,
@@ -1174,6 +1190,23 @@ impl AaHostSession {
                     self.push_error(format!("PLAIN 控制消息处理: {e}"));
                 }
             }
+            if let Err(e) = self.pump_microphone() {
+                self.push_error(format!("MIC: {e}"));
+                end = classify_end(&e);
+                break;
+            }
+            // 快轮询只用于捕获期间，且只等首字节。读到帧后仍用正常超时读完。
+            if (self.mic_open || self.mic_pending.is_some()) && self.ssl.ssl().pending() == 0 {
+                let io = self.ssl.get_ref();
+                if io.in_pos >= io.in_buf.len() {
+                    io.stream.set_read_timeout(Some(Duration::from_millis(10))).ok();
+                    let available = io.stream.peek(&mut [0u8]);
+                    io.stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+                    if available.is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) {
+                        continue;
+                    }
+                }
+            }
             // ② 密文帧（500ms 读超时轮询，穿插侧队列检查）
             match self.read_encrypted_message() {
                 Ok(Some((channel, msg_type, body))) => {
@@ -1202,6 +1235,7 @@ impl AaHostSession {
                 }
             }
         }
+        if let Some(source) = &self.microphone { source.set_request(None); }
         self.report.end = end;
         self.report.clone()
     }
@@ -1244,27 +1278,22 @@ impl AaHostSession {
         if is_first && is_last {
             return Ok(Some(self.finish_message(channel, seg)));
         }
+        let pending = &mut self.ssl.get_mut().msg_fragments;
         if is_first {
-            // 新消息开头（替换可能残留的未完成消息）
-            self.ssl.get_mut().msg_fragment = Some((channel, seg.to_vec()));
+            // 新消息开头只替换本通道残留的半条消息。
+            pending.insert(channel, seg.to_vec());
             return Ok(None);
         }
-        // MIDDLE / LAST：追加到挂起的同通道 fragment
-        let pending = self.ssl.get_mut().msg_fragment.take();
-        match pending {
-            Some((frag_ch, mut frag)) if frag_ch == channel => {
-                frag.extend_from_slice(seg);
-                if is_last {
-                    Ok(Some(self.finish_message(channel, &frag)))
-                } else {
-                    self.ssl.get_mut().msg_fragment = Some((channel, frag));
-                    Ok(None)
-                }
-            }
-            _ => {
-                // 无挂起 fragment 或通道不匹配（中途接入的尾巴）：丢弃并继续
-                Ok(None)
-            }
+        let Some(frag) = pending.get_mut(&channel) else {
+            // 中途接入的尾片与其他通道正在重组的消息无关。
+            return Ok(None);
+        };
+        frag.extend_from_slice(seg);
+        if is_last {
+            let whole = pending.remove(&channel).unwrap();
+            Ok(Some(self.finish_message(channel, &whole)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1286,6 +1315,49 @@ impl AaHostSession {
         (channel, msg_type, whole[2..].to_vec())
     }
 
+    /// Attach a microphone source scoped to this phone connection.
+    pub fn set_microphone(&mut self, microphone: std::sync::Arc<crate::microphone::Microphone>) {
+        self.microphone = Some(microphone);
+    }
+
+    fn microphone_response(&mut self, ok: bool) -> Result<(), SessionError> {
+        use proto::aap_protobuf::service::media::source::message::MicrophoneResponse;
+        self.send_encrypted(9, av_msg::MICROPHONE_RESPONSE, &MicrophoneResponse {
+            status: if ok { 0 } else { -7 },
+            session_id: Some(self.mic_session),
+        }.encode_to_vec())
+    }
+
+    fn pump_microphone(&mut self) -> Result<(), SessionError> {
+        let Some(source) = self.microphone.clone() else { return Ok(()) };
+        if let Some(at) = self.mic_pending {
+            let ready = source.readiness();
+            if ready.is_some() || at.elapsed() >= Duration::from_secs(2) {
+                self.mic_pending = None;
+                self.mic_open = ready == Some(true);
+                if !self.mic_open { source.set_request(None); }
+                self.microphone_response(self.mic_open)?;
+            }
+        }
+        if self.mic_open && source.readiness() == Some(false) {
+            self.mic_open = false;
+            source.set_request(None);
+        }
+        if self.mic_open && self.mic_credit > 0 {
+            if let Some(samples) = source.pop() {
+                let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_micros() as u64;
+                let mut body = Vec::with_capacity(8 + samples.len() * 2);
+                body.extend_from_slice(&timestamp.to_be_bytes());
+                for sample in samples { body.extend_from_slice(&sample.to_le_bytes()); }
+                self.send_encrypted(9, av_msg::DATA, &body)?;
+                self.mic_credit -= 1;
+                self.report.microphone_packets += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// 发一条加密消息（channel + [type][body] 过 TLS）。
     fn send_encrypted(&mut self, channel: ChannelId, msg_type: u16, body: &[u8]) -> Result<(), SessionError> {
         let mut msg = Vec::with_capacity(2 + body.len());
@@ -1296,7 +1368,7 @@ impl AaHostSession {
         // SslStream::flush → 我们的 flush 是 no-op；显式 flush_tls_out
         self.ssl.get_mut().flush_tls_out()?;
         // 调试：TX 对称日志（与 RX 同格式，验证应答确实发出）
-        if self.verbose {
+        if self.verbose && !(channel == 9 && msg_type == av_msg::DATA) {
             eprintln!(
                 "[aahost] TX ch{} type=0x{:04X} {}B hex: {}",
                 channel,
@@ -1503,6 +1575,40 @@ impl AaHostSession {
                     14, // MESSAGE_NAV_FOCUS_NOTIFICATION
                     &proto::nav_focus_notification_bytes(&resp)?,
                 )?;
+            }
+            (9, av_msg::SETUP_REQUEST) => {
+                self.send_encrypted(9, av_msg::CONFIG, &[0x08, 0x02, 0x10, 0x02, 0x18, 0x00])?;
+            }
+            (9, av_msg::MICROPHONE_REQUEST) => {
+                use proto::aap_protobuf::service::media::source::message::MicrophoneRequest;
+                let request = MicrophoneRequest::decode(body)?;
+                eprintln!("[mic] AA request open={}", request.open);
+                if !request.open {
+                    self.mic_open = false;
+                    self.mic_pending = None;
+                    if let Some(source) = &self.microphone { source.set_request(None); }
+                    self.microphone_response(true)?;
+                } else if self.mic_open {
+                    self.microphone_response(true)?;
+                } else if self.mic_pending.is_none() {
+                    if let Some(source) = &self.microphone {
+                        self.mic_session = self.mic_session.wrapping_add(1);
+                        self.mic_limit = request.max_unacked.unwrap_or(2).clamp(1, 5) as u32;
+                        self.mic_credit = self.mic_limit;
+                        let at = Instant::now();
+                        source.set_request(Some(at));
+                        self.mic_pending = Some(at);
+                    } else {
+                        self.microphone_response(false)?;
+                    }
+                }
+            }
+            (9, av_msg::ACK) => {
+                use proto::aap_protobuf::service::media::source::message::Ack;
+                let ack = Ack::decode(body)?;
+                if ack.session_id == self.mic_session {
+                    self.mic_credit = self.mic_credit.saturating_add(ack.ack.unwrap_or(1)).min(self.mic_limit);
+                }
             }
             // AV 通道 setup 请求（ch2 视频 H264 / ch4 导航语音 / ch5 媒体音频 PCM /
             // 仪表显示屏视频——同一套应答）

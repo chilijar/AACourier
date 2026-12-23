@@ -10,7 +10,7 @@
 +++ b/crates/aahost/src/session.rs
 @@ -425,4 +425,5 @@
      /// 消息边界由帧标志承载——见 read_encrypted_message）。
-     msg_fragment: Option<(ChannelId, Vec<u8>)>,
+     msg_fragments: std::collections::HashMap<ChannelId, Vec<u8>>,
 +    timing: [u64; 3],
  }
 
@@ -34,7 +34,7 @@
              channel,
 @@ -755,4 +764,5 @@
              fragment: None,
-             msg_fragment: None,
+             msg_fragments: Default::default(),
 +            timing: [0; 3],
          };
 

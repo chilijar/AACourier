@@ -334,6 +334,8 @@ pub struct PhoneObs {
     pub acks: Vec<(u8, u64, u64)>,
     pub sensor_responses: usize,
     pub configs: usize,
+    /// Ch9 response and audio bodies, in wire order.
+    pub microphone: Vec<(u16, Vec<u8>)>,
     /// 收到的 ch3 InputReport 数（宿主 → 手机 的反向输入）。
     pub input_reports: usize,
     /// 主屏按键绑定应答：(通道, 消息体)。
@@ -350,6 +352,8 @@ pub struct PhoneObs {
 pub enum Cmd {
     /// 在指定通道上发一条消息（大消息自动分片）。
     Send { channel: u8, control: bool, msg_type: u16, body: Vec<u8> },
+    /// 人工安排独立 TLS 记录的 AA 分片顺序。
+    Fragment { channel: u8, flags: u8, total: Option<u32>, data: Vec<u8> },
     /// 主动断开当前连接（模拟手机端用户断开）。
     Close,
 }
@@ -459,6 +463,10 @@ impl MockPhone {
         self.command(Cmd::Send { channel, control, msg_type, body });
     }
 
+    pub fn fragment(&self, channel: u8, flags: u8, total: Option<u32>, data: Vec<u8>) {
+        self.command(Cmd::Fragment { channel, flags, total, data });
+    }
+
     /// 手机主动断开。
     pub fn close(&self) {
         self.command(Cmd::Close);
@@ -546,6 +554,16 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
             match cmd {
                 Cmd::Send { channel, control, msg_type, body } => {
                     if phone_send(&mut phone, channel, control, msg_type, &body).is_err() {
+                        break 'session;
+                    }
+                }
+                Cmd::Fragment { channel, flags, total, data } => {
+                    if phone.write_all(&data).is_err() {
+                        break 'session;
+                    }
+                    let io = phone.get_mut();
+                    let record = std::mem::take(&mut io.out);
+                    if write_frame(&mut io.stream, channel, flags | ENCRYPTED, &record, total).is_err() {
                         break 'session;
                     }
                 }
@@ -674,6 +692,7 @@ fn handle_connection(mut stream: TcpStream, inner: &Inner) {
             (0, 16) => inner.obs.lock().unwrap().goodbye_responses.push(body),
             (0, PING_RESPONSE) => inner.obs.lock().unwrap().pings_answered += 1,
             (3, 0x8003) => inner.obs.lock().unwrap().key_binding_responses.push((channel, body)),
+            (9, 0x8006 | 0) => inner.obs.lock().unwrap().microphone.push((msg_type, body)),
             (3, INPUT_REPORT) => inner.obs.lock().unwrap().input_reports += 1,
             _ => {}
         }

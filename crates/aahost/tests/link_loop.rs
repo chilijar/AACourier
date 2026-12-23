@@ -423,6 +423,97 @@ fn large_message_fragments_are_reassembled() {
     assert_eq!(acks, vec![(2, 1, 1); 25]);
 }
 
+/// 两路视频分片交错，期间仍可接收完整控制帧和丢弃无首片的尾片。
+#[test]
+fn interleaved_video_fragments_keep_each_channels_message_and_ack() {
+    use aahost::wire::flags::{FIRST, LAST};
+
+    let phone = Arc::new(MockPhone::spawn());
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let taps = tap(&mut session);
+    let (cluster_tx, cluster_rx) = std::sync::mpsc::channel();
+    session.set_cluster_spec(Some(aahost::session::ClusterResolution::DEFAULT));
+    session.set_cluster_video_sink(cluster_tx);
+    let sender = Arc::clone(&phone);
+    let feeder = std::thread::spawn(move || {
+        assert!(sender.wait_for(IO, |o| o.channels_opened.len() == 11 && o.configs == 1));
+        sender.send(10, false, 0x8001, vec![0x08, 7, 0x10, 0]);
+        for (channel, pts, value) in [(2, 101u64, 0x42), (10, 202u64, 0x43)] {
+            let mut first = vec![0, 0]; // AV DATA
+            first.extend_from_slice(&pts.to_be_bytes());
+            first.extend_from_slice(&[value; 8000]);
+            sender.fragment(channel, FIRST, Some(16_010), first);
+        }
+        sender.fragment(4, LAST, None, vec![0x44; 16]);
+        sender.send(0, false, 0x000c, vec![0x08, 0x01]); // 独立完整控制消息
+        sender.fragment(2, LAST, None, vec![0x52; 8000]);
+        sender.fragment(10, LAST, None, vec![0x53; 8000]);
+    });
+    session.run(RUN);
+    feeder.join().unwrap();
+    for (events, pts, first, last) in [(taps.video, 101, 0x42, 0x52), (cluster_rx, 202, 0x43, 0x53)] {
+        let data = events.try_iter().find_map(|event| match event {
+            VideoEvent::Frame { pts_us, data, .. } if pts_us == pts => Some(data),
+            _ => None,
+        }).expect("应收到完整的视频 DATA");
+        assert_eq!(data, [[first; 8000], [last; 8000]].concat());
+    }
+    let obs = phone.obs();
+    assert_eq!(obs.acks.iter().filter(|a| a.0 == 2).count(), 25);
+    assert_eq!(obs.acks.iter().filter(|a| a.0 == 10).copied().collect::<Vec<_>>(), vec![(10, 7, 1)]);
+}
+
+/// Ch9 waits for capture readiness, limits unacknowledged DATA and stops on close.
+#[test]
+fn microphone_open_pcm_credit_and_close() {
+    let phone = Arc::new(MockPhone::spawn());
+    let mut sup = LinkSupervisor::new(LinkStrategy::Connect(phone.addr));
+    let mut session = sup.acquire(IO).expect("直连 + 握手");
+    let _taps = tap(&mut session);
+    let source = Arc::new(aahost::microphone::Microphone::default());
+    session.set_microphone(source.clone());
+    let sender = phone.clone();
+    let worker = std::thread::spawn(move || {
+        wait_streaming(&sender);
+        sender.send(9, false, 0x8005, vec![8, 1, 32, 1]); // open, one outstanding packet
+        let until = std::time::Instant::now() + IO;
+        let request = loop {
+            if let Some(at) = source.request() { break at; }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(sender.obs().microphone.is_empty(), "must wait for car capture");
+        source.ready(request, true);
+        source.push(request, [0x1234; aahost::microphone::SAMPLES]);
+        assert!(sender.wait_for(IO, |o| o.microphone.len() >= 2));
+        source.push(request, [-7; aahost::microphone::SAMPLES]);
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(sender.obs().microphone.len(), 2);
+        sender.send(9, false, 0x8004, vec![8, 1, 16, 1]);
+        assert!(sender.wait_for(IO, |o| o.microphone.len() >= 3));
+        sender.send(9, false, 0x8005, vec![8, 0]);
+        assert!(sender.wait_for(IO, |o| o.microphone.len() >= 4));
+        assert!(source.request().is_none());
+        source.push(request, [9; aahost::microphone::SAMPLES]);
+        sender.close();
+    });
+    let report = session.run(IO);
+    worker.join().unwrap();
+    let obs = phone.obs();
+    let frames = obs.microphone;
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0x8006, 0, 0, 0x8006]);
+    assert_eq!(frames[0].1, [8, 0, 16, 1]);
+    assert_eq!(frames[3].1, [8, 0, 16, 1]);
+    for (index, sample) in [(1, 0x1234i16), (2, -7i16)] {
+        let body = &frames[index].1;
+        assert_eq!(body.len(), 648);
+        assert_ne!(&body[..8], &[0; 8]);
+        assert!(body[8..].chunks_exact(2).all(|s| s == sample.to_le_bytes()));
+    }
+    assert_eq!(report.microphone_packets, 2);
+}
+
 /// S25 实测：先由媒体流、再由仪表流独立触发第 4097 帧掉线。交错推送两路，
 /// 检查重启后的多字节 session_id、停止后的迟到包，以及跨过边界后的流控。
 #[test]

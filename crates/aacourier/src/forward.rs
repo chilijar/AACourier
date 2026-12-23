@@ -48,6 +48,8 @@ type Slot<T> = Mutex<Option<Sender<T>>>;
 /// AA 侧出口与车机会话之间的桥。
 #[derive(Debug, Default)]
 pub struct ForwardHub {
+    /// Current phone's microphone capture state; never shared across AA sessions.
+    pub microphone: Mutex<Option<Arc<aahost::microphone::Microphone>>>,
     video: Slot<VideoEvent>,
     /// 仪表显示屏的画面（与主屏相同的事件类型，来自另一条 AA 通道）。
     cluster: Slot<VideoEvent>,

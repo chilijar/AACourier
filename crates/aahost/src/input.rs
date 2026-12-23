@@ -47,6 +47,7 @@ fn named_special(name: &str) -> Option<u32> {
         "media" => 65537,              // KEYCODE_MEDIA：切到媒体应用
         "nav" | "navigation" => 65538, // KEYCODE_NAVIGATION：切到导航应用
         "radio" => 65539,              // KEYCODE_RADIO
+        "phone" => 65540,              // KEYCODE_TEL：切到电话应用
         // 媒体键（控制手机当前的媒体会话）
         "next" => 87,                  // KEYCODE_MEDIA_NEXT
         "prev" => 88,                  // KEYCODE_MEDIA_PREVIOUS

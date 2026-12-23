@@ -185,6 +185,11 @@ pub fn run(cfg: Config) -> RunSummary {
             session.set_control_rx(rx);
             *control_tx.lock().unwrap() = Some(tx);
         }
+        if cfg.car_forward {
+            let microphone = Arc::new(aahost::microphone::Microphone::default());
+            session.set_microphone(microphone.clone());
+            *hub.microphone.lock().unwrap() = Some(microphone);
+        }
         let online = Arc::new(Mutex::new(crate::identity::Online::default()));
         let picture = online.clone();
         session.on_first_picture(move || picture.lock().unwrap().set("aa-online", true));
@@ -252,6 +257,7 @@ pub fn run(cfg: Config) -> RunSummary {
         if report.end == SessionEnd::Reconfigure {
             eprintln!("[aacourier] 手机会话为按车机重新声明显示配置而结束，随即重建");
         }
+        *hub.microphone.lock().unwrap() = None;
         *input_tx.lock().unwrap() = None;
         *control_tx.lock().unwrap() = None;
         *state.connected_since.lock().unwrap() = None;

@@ -39,6 +39,7 @@
 pub mod audio_pipeline;
 pub mod input;
 pub mod link;
+pub mod microphone;
 pub mod nav_pipeline;
 pub mod proto;
 pub mod session;

@@ -54,6 +54,9 @@ pub mod aap_protobuf {
             }
             pub mod source {
                 include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.media.source.rs"));
+                pub mod message {
+                    include!(concat!(env!("OUT_DIR"), "/aap_protobuf.service.media.source.message.rs"));
+                }
             }
             pub mod shared {
                 pub mod message {

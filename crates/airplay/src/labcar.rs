@@ -38,7 +38,7 @@ use catplay_carplay::{
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
     audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer, RingSegment},
-    msg::{AudioFormat, AudioType, ControllerFeature, Display, HidDevice, InfoMessageResponse, StreamType},
+    msg::{AudioFormat, AudioType, Command, CommandRequestSiri, ControllerFeature, Display, HidDevice, InfoMessageResponse, SiriAction, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResult},
     rtsp_session::{RtspReceiver, RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
 };
@@ -341,8 +341,20 @@ pub struct LabInputInjector {
 impl LabInputInjector {
     /// 模拟车机用户选择投影界面（requestUI）。
     pub fn request_ui(&self) {
+        self.request_ui_url("");
+    }
+
+    /// 模拟车机请求打开特定 CarPlay 应用。
+    pub fn request_ui_url(&self, url: &str) {
         if let Some(handle) = self.handle.lock().unwrap().as_ref() {
-            handle.request_ui("");
+            handle.request_ui(url);
+        }
+    }
+
+    /// 模拟车机的语音键动作（requestSiri）。
+    pub fn request_siri(&self, siri_action: SiriAction) {
+        if let Some(handle) = self.handle.lock().unwrap().as_ref() {
+            handle.send_command_and_forget(Command::RequestSiri(CommandRequestSiri { siri_action }));
         }
     }
 

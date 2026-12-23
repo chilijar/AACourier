@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use catplay_carplay::{
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError},
     modes::{EntityEnum, Resource, ResourceConstraint, ResourceController, ResourceID, ResourceTransferPriority},
-    msg::{Command, CommandIApSendMessage},
+    msg::{Command, CommandIApSendMessage, SiriAction},
     rtsp_frame::HttpStatus,
 };
 use catplay_csm::{
@@ -1009,6 +1009,8 @@ const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 /// 长驻媒体泵的回调。导航恢复订阅时向手机要完整路线，避免发送停订期间的增量。
 pub struct ForwardControl<'a> {
+    /// Microphone lease for the current AA connection.
+    pub microphone: &'a (dyn Fn() -> Option<Arc<aahost::microphone::Microphone>> + Send + Sync),
     /// 车机或转发泵请求关键帧。
     pub keyframe: KeyframeRequest<'a>,
     /// 停订后重新订阅，或重建 iAP2 之后首次订阅。
@@ -1101,6 +1103,8 @@ pub async fn run_full(
     }
     let trace_input = std::env::var_os("AAC_INPUT_TRACE").is_some();
     let mut audio_open = true;
+    let mut mic_poll = tokio::time::interval(Duration::from_millis(40));
+    mic_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Phase 2 反向输入：HID 报文解码器（有状态——键盘释放报文记上一用法码）
     let mut hid_decoder = crate::input::HidDecoder::new();
     let mut car_input = crate::input::CarInput::default();
@@ -1206,6 +1210,12 @@ pub async fn run_full(
                 Some(p) => Some(p),
                 None => return Err(TunnelError::Closed),
             } },
+            _ = mic_poll.tick(), if control.is_some() && audio_pump.is_some() => {
+                let source = control.as_ref().and_then(|c| (c.microphone)());
+                audio_pump.as_mut().unwrap().update_capture(transmitter, source,
+                    modes.phone_call == EntityEnum::Controller).await?;
+                None
+            }
             _ = iap2.sleep() => { trace.tick(1); None },
             _ = drain.sleep() => { trace.tick(2); None },
             _ = sleep_until_opt(wake) => { trace.tick(3); None },
@@ -1316,7 +1326,7 @@ pub async fn run_full(
                     if bytes.starts_with(&[0xff, 0x5a]) { link_started = true; }
                     iap2.read_frame_buf(bytes);
                 }
-                Command::RequestUI(_) if pump.is_some() => {
+                Command::RequestUI(request) if pump.is_some() => {
                     if trace_audio { eprintln!("[audio] 车机请求投影界面 requestUI"); }
                     // BMW 会在 0x5200 后请求切到投影。即便已持有主屏，也要重申归属。
                     let priority = ResourceTransferPriority::UserInitiated;
@@ -1328,6 +1338,18 @@ pub async fn run_full(
                     }
                     refresh_screen = modes.screen.entity() == EntityEnum::Controller;
                     publish_modes = true;
+                    // ChairPlay 的应用快捷键以 URL 区分，由 AA 选择当前媒体或导航应用。
+                    let keycode = match request.url.as_deref() {
+                        Some("nowplaying:") => aahost::input::named_keycode("media"),
+                        Some("maps:") => aahost::input::named_keycode("nav"),
+                        Some("mobilephone:") => aahost::input::named_keycode("phone"),
+                        _ => None,
+                    };
+                    if let (Some(tx), Some(keycode)) = (input.as_ref(), keycode) {
+                        for down in [true, false] {
+                            let _ = tx.send(aahost::input::InputEvent::Key { keycode, down });
+                        }
+                    }
                 }
                 Command::ChangeModes(request) if pump.is_some() || audio_pump.is_some() => {
                     if trace_audio { eprintln!("[audio] changeModes resources={:?}", request.resources); }
@@ -1336,6 +1358,19 @@ pub async fn run_full(
                     publish_modes = true;
                 }
                 // Phase 2 反向输入：车机触摸/dpad 的 HID 报文 → 语义事件出口
+                Command::RequestSiri(request) => {
+                    // 与方向盘 HID 语音键一样，转给 AA 语音搜索。
+                    let down = match request.siri_action {
+                        SiriAction::Prewarm => None,
+                        SiriAction::ButtonDown => Some(true),
+                        SiriAction::ButtonUp => Some(false),
+                    };
+                    if let (Some(tx), Some(down), Some(keycode)) =
+                        (input.as_ref(), down, aahost::input::named_keycode("voice"))
+                    {
+                        let _ = tx.send(aahost::input::InputEvent::Key { keycode, down });
+                    }
+                }
                 Command::HidSendReport(hid) => {
                     if let Some(tx) = input.as_ref() {
                         if let Some(&layout) = input_layouts.get(hid.uuid.as_str()) {

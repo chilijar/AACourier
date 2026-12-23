@@ -23,15 +23,15 @@
 //! [`AudioPump`]（事件到达即写环；首事件启动传输）。
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use catplay_carplay::{
     audio::{
-        AudioRecorder, AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent,
+        AudioPlayer, AudioPlayerBox, AudioPlayerEvent, RingConsumer, RingSegment, AudioRecorder, AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent,
         AudioStreamBasicDescription, RingProducer, WriteReport,
     },
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, TeardownGuard},
-    msg::{AudioType, StreamType},
+    msg::{AudioFormat, AudioType, StreamType},
     rtsp_frame::{RtspError, RtspResult},
 };
 use tokio::sync::mpsc;
@@ -107,6 +107,61 @@ impl AudioRecorder for RelayRecorder {
     fn on_event(&mut self, _event: AudioRecorderEvent) {}
 }
 
+struct Capture {
+    source: Arc<aahost::microphone::Microphone>,
+    request: Instant,
+    ring: Option<RingConsumer<i16>>,
+    packet: [i16; aahost::microphone::SAMPLES],
+    filled: usize,
+    rate: u32,
+    phase: u32,
+    sum: i32,
+    count: i32,
+    received: usize,
+}
+
+impl AudioPlayer for Capture {
+    type Sample = i16;
+
+    fn init(&mut self, ring: RingConsumer<i16>, format: AudioStreamBasicDescription) -> RtspResult<()> {
+        if format.channels_per_frame != 1 || format.sample_rate < 16000 {
+            return Err(RtspError::NotSupported);
+        }
+        self.rate = format.sample_rate;
+        self.ring = Some(ring);
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: AudioPlayerEvent) {
+        if event != AudioPlayerEvent::AddedDataToRing { return; }
+        let Some(ring) = self.ring.as_mut() else { return };
+        let n = ring.stat().readable;
+        for seg in ring.iter_segments(n, false) {
+            let RingSegment::Data(samples) = seg else { continue };
+            for &sample in samples {
+                self.sum += i32::from(sample);
+                self.count += 1;
+                self.phase += 16000;
+                if self.phase >= self.rate {
+                    self.phase -= self.rate;
+                    self.packet[self.filled] = (self.sum / self.count) as i16;
+                    self.sum = 0;
+                    self.count = 0;
+                    self.filled += 1;
+                    if self.filled == self.packet.len() {
+                        self.source.push(self.request, self.packet);
+                        self.filled = 0;
+                        self.received += 1;
+                        if self.received == 1 || self.received.is_multiple_of(250) {
+                            eprintln!("[mic] CarPlay PCM packets={}", self.received);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 单条音频流的转发端（环槽 + 流守卫）。
 struct AudioStream {
     ring_slot: Arc<Mutex<Option<RecorderRing>>>,
@@ -161,7 +216,9 @@ impl AudioStream {
 /// 与 [`crate::video::VideoPump`] 同构：**不碰 pop_command**（命令循环归
 /// 承载泵），事件处理内联更新 [`AudioReport`]。
 pub struct AudioPump {
-    media: AudioStream,
+    media: Option<AudioStream>,
+    capture: Option<(Arc<aahost::microphone::Microphone>, Instant, TeardownGuard<StreamType>)>,
+    media_channels: Channels,
     guidance: AudioStream,
     report: AudioReport,
 }
@@ -170,11 +227,12 @@ impl AudioPump {
     /// 按车机 `/info` 分别选择媒体和辅助音频的 48 kHz PCM 声道数。
     pub async fn start(transmitter: &AirPlayTransmitterProxyRef) -> Result<Self, AudioError> {
         let formats = &transmitter.info_cached().audio_formats;
+        let media_channels = Channels::select(formats, true);
         let media = AudioStream::setup(
             transmitter,
             StreamType::MainAudio,
             AudioType::Media,
-            Channels::select(formats, true),
+            media_channels,
         )
         .await?;
         let guidance = AudioStream::setup(
@@ -184,13 +242,69 @@ impl AudioPump {
             Channels::select(formats, false),
         )
         .await?;
-        Ok(Self { media, guidance, report: AudioReport::default() })
+        Ok(Self { media: Some(media), capture: None, media_channels, guidance, report: AudioReport::default() })
+    }
+
+    pub(crate) async fn update_capture(
+        &mut self,
+        tx: &AirPlayTransmitterProxyRef,
+        source: Option<Arc<aahost::microphone::Microphone>>,
+        telephony: bool,
+    ) -> Result<(), AudioError> {
+        let request = source.and_then(|source| source.request().map(|at| (source, at)));
+        if let Some((old, at, _)) = &self.capture {
+            if request.as_ref().is_some_and(|(source, time)| Arc::ptr_eq(old, source) && at == time) {
+                return Ok(());
+            }
+            self.capture = None;
+            tx.drain_teardown_queue().await.map_err(AudioError::Setup)?;
+        }
+        if let Some((source, at)) = request {
+            let kind = if telephony { AudioType::Telephony } else { AudioType::SpeechRecognition };
+            let formats = tx.info_cached().audio_formats.iter().find(|f| {
+                f.stream_type == StreamType::MainAudio && f.audio_type == Some(kind)
+            }).and_then(|f| Some(f.audio_input_formats? & f.audio_output_formats?));
+            let format = [AudioFormat::PCM_16000_MONO, AudioFormat::PCM_24000_MONO,
+                          AudioFormat::PCM_32000_MONO, AudioFormat::PCM_48000_MONO]
+                .into_iter().find(|f| formats.is_some_and(|a| a.contains(*f)));
+            if let Some(format) = format {
+                self.media = None;
+                tx.drain_teardown_queue().await.map_err(AudioError::Setup)?;
+                if source.request() == Some(at) {
+                    let player: AudioPlayerBox<i16> = Box::new(Capture {
+                        source: source.clone(), request: at, ring: None,
+                        packet: [0; aahost::microphone::SAMPLES], filled: 0,
+                        rate: 0, phase: 0, sum: 0, count: 0, received: 0,
+                    });
+                    let recorder = Box::new(RelayRecorder { ring_slot: Arc::new(Mutex::new(None)) });
+                    match tx.setup_audio(AUDIO_LATENCY, StreamType::MainAudio, format, kind, Some(player), recorder).await {
+                        Ok(guard) => {
+                            source.ready(at, true);
+                            self.capture = Some((source, at, guard));
+                            eprintln!("[mic] CarPlay {kind:?} setup {format:?}");
+                            return Ok(());
+                        }
+                        Err(e) => eprintln!("[mic] CarPlay setup failed: {e}"),
+                    }
+                }
+            } else {
+                eprintln!("[mic] car has no compatible mono PCM {kind:?} input/output");
+            }
+            source.ready(at, false);
+        }
+        if self.media.is_none() {
+            self.media = Some(AudioStream::setup(tx, StreamType::MainAudio, AudioType::Media, self.media_channels).await?);
+        }
+        Ok(())
     }
 
     /// 处理一个音频事件（PCM 写环；环未装配时静默丢弃——RTP 任务未就绪）。
     pub fn on_event(&mut self, ev: AudioEvent) {
         let (stream, is_media) = match &ev {
-            AudioEvent::Media { .. } => (&mut self.media, true),
+            AudioEvent::Media { .. } => {
+                let Some(media) = &mut self.media else { return };
+                (media, true)
+            }
             AudioEvent::Guidance { .. } => (&mut self.guidance, false),
         };
         let samples = stream.channels.convert(ev.data(), is_media);

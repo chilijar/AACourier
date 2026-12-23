@@ -45,7 +45,7 @@
          let sent =
              if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
          eprintln!(
-@@ -462,13 +471,18 @@
+@@ -462,14 +471,19 @@
              hub.request_reconfigure();
          }
      };
@@ -57,6 +57,7 @@
 +            main_display: Some(main), ..Default::default()
 +        })
 +    };
+     let microphone = || hub.microphone.lock().unwrap().clone();
      let pump = airplay::tunnel::run_full(
          session,
          feed.letters,

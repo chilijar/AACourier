@@ -134,6 +134,30 @@ async fn aa_events_reach_the_lab_car() {
     let updates = car.report().controller_screen_updates;
     car.input_injector().request_ui();
     assert!(wait_until(Duration::from_secs(2), || car.report().controller_screen_updates > updates).await);
+    assert!(input_rx.try_recv().is_err(), "无目标的 requestUI 不应注入按键");
+    for (url, keycode) in [("nowplaying:", 65537), ("maps:", 65538), ("mobilephone:", 65540)] {
+        car.input_injector().request_ui_url(url);
+        for down in [true, false] {
+            let mut event = None;
+            assert!(wait_until(Duration::from_secs(2), || {
+                event = input_rx.try_recv().ok();
+                event.is_some()
+            }).await);
+            assert_eq!(event, Some(InputEvent::Key { keycode, down }), "{url}");
+        }
+    }
+    use catplay_carplay::msg::SiriAction;
+    let input = car.input_injector();
+    input.request_siri(SiriAction::Prewarm);
+    for (action, down) in [(SiriAction::ButtonDown, true), (SiriAction::ButtonUp, false)] {
+        input.request_siri(action);
+        let mut event = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            event = input_rx.try_recv().ok();
+            event.is_some()
+        }).await);
+        assert_eq!(event, Some(InputEvent::Key { keycode: 84, down }));
+    }
     let before = car.tunnel_report().letters.len();
     assert!(hub.send_letter(rgi::fixed_letter()));
     car.input_injector().send_touch(10, 20);
