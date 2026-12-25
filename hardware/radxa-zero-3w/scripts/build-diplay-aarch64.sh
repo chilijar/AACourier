@@ -10,12 +10,16 @@ cp -r crates vendor Cargo.toml Cargo.lock .cargo "$build/"
 mkdir "$build/hardware"
 cp hardware/cross-aarch64.sh "$build/hardware/"
 patch --batch --forward -d "$build" -p1 < "$scripts/diplay-airplay.patch"
-if [[ ${1:-} == --native-avc ]]; then
-    # 仅 Zero 3W 台架构建使用板端 GStreamer 1.22，普通发布版仍无此依赖。
+if [[ ${1:-} == --native-avc || ${1:-} == --a733-native-avc ]]; then
+    # 仅台架实验构建使用板端 GStreamer，普通发布版仍无此依赖。
     patch --batch --forward -d "$build" -p1 < "$scripts/av-timing.patch"
     cp "$scripts/av-timing.rs" "$build/crates/aahost/src/av_timing.rs"
     patch --batch --forward -d "$build" -p1 < "$scripts/native-avc.patch"
-    cp "$scripts/native-avc.rs" "$build/crates/aacourier/src/carlink/native.rs"
+    if [[ ${1:-} == --a733-native-avc ]]; then
+        cp "$scripts/../../radxa-cubie-a7z/scripts/native-avc.rs" "$build/crates/aacourier/src/carlink/native.rs"
+    else
+        cp "$scripts/native-avc.rs" "$build/crates/aacourier/src/carlink/native.rs"
+    fi
 fi
 if [[ ${1:-} == --avc-probe || ${1:-} == --test-avc-probe ]]; then
     # 仅实验构建读取临时标记，普通构建无此路径。
