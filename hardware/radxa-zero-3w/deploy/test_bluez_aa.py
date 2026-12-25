@@ -5,11 +5,12 @@ import socket
 from tempfile import TemporaryDirectory
 import time
 import unittest
+import dbus
 import uuid
 from unittest.mock import Mock, call, patch
 
 from bluez_aa import ADAPTER as ADAPTER_IFACE
-from bluez_aa import (DEVICE, DISCOVERABLE_LEASE, HFP_AG, PAIRING_WINDOW, Phones, Rejected, RepairAgent, SharedVisibility,
+from bluez_aa import (DEVICE, DISCOVERABLE_LEASE, HFP_AG, PAIRING_WINDOW, Phones, Rejected, RepairAgent, SharedVisibility, new_peer_role,
                       Wireless, bluetooth_control, set_discoverable, tcp_state, wait_for_adapter)
 from pair_phone import Pairing, run_window
 from roles import Roles, PHONE, CAR, CAR_EIR, IAP_SERVER
@@ -235,16 +236,14 @@ class SharedVisibilityTest(unittest.TestCase):
             self.visibility.tick()
             self.assertEqual(self.set_scan.call_count, 2)
 
-    @patch('bluez_aa.subprocess.run')
-    def test_management_command_preserves_page_scan_and_checks_kernel_ack(self, run):
-        run.return_value.stdout = 'hci0 Set Discoverable complete, settings: powered connectable'
-        set_discoverable('hci0', 0)
-        self.assertEqual(run.call_args.args[0], ['btmgmt', '-i', '0', 'discov', 'off'])
+    @patch('bluez_aa.dbus.Interface')
+    @patch('bluez_aa.dbus.SystemBus')
+    def test_discoverable_uses_bluez_dbus_without_blocking_mgmt(self, bus, interface):
         set_discoverable('hci0', DISCOVERABLE_LEASE)
-        self.assertEqual(run.call_args.args[0], ['btmgmt', '-i', '0', 'discov', 'on', str(DISCOVERABLE_LEASE)])
-        run.return_value.stdout = 'Set Discoverable failed with status 0x0b (Rejected)'
-        with self.assertRaises(OSError):
-            set_discoverable('hci0', DISCOVERABLE_LEASE)
+        interface.return_value.Set.assert_any_call(
+            'org.bluez.Adapter1', 'DiscoverableTimeout', dbus.UInt32(DISCOVERABLE_LEASE), timeout=2)
+        interface.return_value.Set.assert_any_call(
+            'org.bluez.Adapter1', 'Discoverable', dbus.Boolean(True), timeout=2)
 
 
 class RepairAgentTest(unittest.TestCase):
@@ -265,6 +264,20 @@ class RepairAgentTest(unittest.TestCase):
 
     def confirm(self, device, sender=':1.2'):
         return self.agent.RequestConfirmation(device, 123456, sender=sender)
+
+    def test_new_peer_classification_prefers_car_service_then_device_class(self):
+        self.assertEqual(new_peer_role(dict(Icon='phone', UUIDs=[CAR_EIR])), CAR)
+        self.assertEqual(new_peer_role(dict(Icon='computer')), CAR)
+        self.assertEqual(new_peer_role(dict(Icon='phone')), PHONE)
+        self.assertIsNone(new_peer_role(dict(Icon='audio-card')))
+
+    def test_unknown_confirmed_phone_is_staged_for_enrolment(self):
+        device = A + '_new'
+        self.props.GetAll.return_value = dict(OK, Icon='phone')
+        self.wireless.roles.role = Mock(return_value=None)
+        self.confirm(device)
+        self.assertEqual(self.agent.new_device, (device, PHONE))
+        self.assertFalse(self.roles.role(device))
 
     def test_known_phone_or_car_can_repair_without_accepting_an_unrelated_device(self):
         self.confirm(A)
@@ -287,7 +300,7 @@ class RepairAgentTest(unittest.TestCase):
         with bluetooth_control(self.state_dir):
             with self.assertRaises(Rejected):
                 self.confirm(A)
-        for path, sender in ((OTHER, ':1.2'), (A + '1', ':1.2'), (A, ':1.9')):
+        for path, sender in ((OTHER, ':1.2'), (A, ':1.9')):
             with self.assertRaises(Rejected):
                 self.confirm(path, sender)
         self.props.GetAll.return_value = dict(OK, Blocked=True)
@@ -301,6 +314,13 @@ class RepairAgentTest(unittest.TestCase):
         self.props.Set.assert_not_called()
         with self.assertRaises(Rejected):
             self.agent.RequestAuthorization(A, sender=':1.2')
+
+    def test_registered_trusted_peer_service_authorization(self):
+        self.props.GetAll.return_value = OK
+        self.agent.AuthorizeService(A, 'aa-service', sender=':1.2')
+        self.props.GetAll.return_value = dict(OK, Trusted=False)
+        with self.assertRaises(Rejected):
+            self.agent.AuthorizeService(A, 'aa-service', sender=':1.2')
 
 
 class PairingWindowTest(unittest.TestCase):
@@ -577,6 +597,80 @@ class PhoneHintTest(unittest.TestCase):
         w.tick()
         self.assertEqual(w.phones.next_try, 12)
 
+    @patch('bluez_aa.devices', return_value={A: OK, B: dict(OK, Connected=True, UUIDs=[HFP_AG])})
+    def test_reconfigure_reset_is_targeted_once_and_reconnects_after_disconnect(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        w.roles.remember(B, PHONE)
+        w.bound_phone = ('first', B)
+        for name in ('aa-ready', 'aa-reconfigure'):
+            self.path.with_name(name).write_text(f'{w.cfg.endpoint} first')
+        w.tick()
+        self.clock.return_value = 2
+        w.tick()
+        self.interface.ConnectProfile.call_args.kwargs['reply_handler']()
+        self.clock.return_value = 22
+        w.tick()
+        self.interface.Disconnect.assert_called_once()
+        self.assertEqual(w.bus.get_object.call_args.args[1], B)
+        self.interface.Disconnect.call_args.kwargs['reply_handler']()
+        self.clock.return_value = 23
+        w.tick()
+        self.interface.Connect.assert_called_once()
+        self.interface.Connect.call_args.kwargs['reply_handler']()
+        self.clock.return_value = 45
+        w.tick()
+        self.interface.Disconnect.assert_called_once()
+
+    def test_reconfigure_reset_cancels_for_new_session_or_expiry(self):
+        w = self.wireless
+        w.roles.remember(A, PHONE)
+        w.bound_phone = ('first', A)
+        self.path.with_name('aa-ready').write_text(f'{w.cfg.endpoint} second')
+        for now, token, expires in [(20, 'first', 60), (60, 'second', 60)]:
+            w.reconfigure_reset = (A, token, 18, expires)
+            self.assertFalse(w.reset_reconfigured_phone({A: dict(OK, Connected=True)}, now))
+            self.assertIsNone(w.reconfigure_reset)
+        self.interface.Disconnect.assert_not_called()
+
+    def test_reconfigure_reset_does_not_disconnect_untrusted_or_other_phone(self):
+        w = self.wireless
+        w.roles.remember(A, PHONE)
+        w.bound_phone = ('first', A)
+        self.path.with_name('aa-ready').write_text(f'{w.cfg.endpoint} first')
+        for known in ({A: dict(OK, Connected=True, Trusted=False)},
+                      {B: dict(OK, Connected=True)}, {A: dict(OK, Connected=False)}):
+            w.reconfigure_reset = (A, 'first', 18, 60)
+            self.assertFalse(w.reset_reconfigured_phone(known, 20))
+        self.interface.Disconnect.assert_not_called()
+
+    @patch('bluez_aa.devices', return_value={A: dict(OK, Connected=True)})
+    def test_active_aa_cancels_pending_reconfigure_reset(self, devices):
+        w = self.wireless
+        w.reconfigure_reset = (A, 'first', 18, 60)
+        self.tcp.return_value = (True, True)
+        self.clock.return_value = 20
+        w.tick()
+        self.assertIsNone(w.reconfigure_reset)
+        self.interface.Disconnect.assert_not_called()
+
+    @patch('bluez_aa.devices', return_value={A: dict(OK, Connected=True)})
+    def test_reset_callback_does_not_recall_after_user_exit(self, devices):
+        w = self.wireless
+        self.interface.Get.return_value = False
+        w.roles.remember(A, PHONE)
+        w.bound_phone = ('first', A)
+        self.path.with_name('aa-ready').write_text(f'{w.cfg.endpoint} first')
+        w.reconfigure_reset = (A, 'first', 18, 60)
+        self.clock.return_value = 20
+        w.tick()
+        self.interface.Disconnect.assert_called_once()
+        self.switch_event()
+        self.interface.Disconnect.call_args.kwargs['reply_handler']()
+        self.assertIsNone(w.recall_once)
+        self.assertEqual(w.phones.switch_until, 50)
+        self.interface.Connect.assert_not_called()
+
     def test_stale_switch_never_delays_ordinary_reconnect(self):
         for event, age in [('10.0.0.2:5277 first', 0), ('10.0.0.1:5277 old', 0),
                            ('malformed', 0), (None, 30), (None, -1)]:
@@ -739,6 +833,25 @@ class RolesTest(unittest.TestCase):
             fd.take.return_value = local.detach()
             accessory.NewConnection(B, fd, {}, path=CAR_PATH)
         self.assertEqual(accessory.owner, B)
+
+    @patch('bluez_car.dbus.Interface')
+    @patch('bluez_car.devices')
+    def test_registered_car_without_advertised_uuid_is_still_recalled(self, devices, interface):
+        from bluez_car import Accessory
+        roles = Roles('controller')
+        roles.remember(A, CAR)
+        wireless = Mock(roles=roles, phones=Phones(ADAPTER, roles), cfg=Mock(car_iface='wlan0'))
+        manager = Mock()
+        with patch.object(dbus.service.Object, '__init__', return_value=None), \
+             patch.object(dbus.service.Object, 'add_to_connection'):
+            accessory = Accessory(wireless, manager, shared=Mock())
+        accessory.next_try = 0
+        devices.return_value = {A: dict(OK, Icon='computer', UUIDs=[])}
+        interface.return_value.Get.return_value = '/'
+        accessory.step(10)
+        self.assertEqual(accessory.owner, A)
+        interface.return_value.ConnectProfile.assert_called_once()
+        self.assertEqual(interface.return_value.ConnectProfile.call_args.args[0], IAP_SERVER)
 
     @patch('shared_wifi.subprocess.Popen')
     def test_shared_waits_for_runtime_endpoint_and_uses_dhcp_address(self, popen):

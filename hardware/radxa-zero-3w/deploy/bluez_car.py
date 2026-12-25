@@ -199,7 +199,7 @@ class Accessory(dbus.service.Object):
         self.next_try = now + 15
         candidates = [p for p, props in devices(self.bus).items()
                       if self.wireless.phones.local(p) and roles.eligible(p, props, CAR)
-                       and has_car_service(props)]
+                       and (roles.role(p) == CAR or has_car_service(props))]
         if not candidates:
             return
         candidates.sort(key=lambda p: (not roles.preferred(p, CAR), p))

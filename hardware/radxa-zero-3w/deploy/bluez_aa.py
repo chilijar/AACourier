@@ -18,7 +18,7 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from roles import CAR, PHONE, Roles, authorized
+from roles import CAR, PHONE, Roles, authorized, has_car_service, phone_class
 from bluez_car import Accessory, devices
 from shared_wifi import SharedWifi, management_command
 
@@ -57,14 +57,14 @@ def bluetooth_control(state_dir):
 
 
 def set_discoverable(adapter, seconds):
-    # BlueZ 5.66 的 Discoverable=false 也会关闭 Page Scan。直接设置 Inquiry Scan，
-    # 由原有 connectable 服务独立维护 Page Scan；有限租约保证异常退出后自动隐藏。
-    args = ['btmgmt', '-i', adapter.removeprefix('hci'), 'discov']
-    args += ['on', str(seconds)] if seconds else ['off']
-    result = management_command(args)
-    # 部分 BlueZ 版本中，MGMT 错误也以退出码 0 报告。
-    if 'Set Discoverable complete, settings:' not in result.stdout:
-        raise OSError('控制器未确认 Inquiry Scan 设置')
+    # BlueZ 的 Adapter1 在 A733 控制器上可正常设置 Discoverable，
+    # 而 btmgmt discov 可能阻塞在控制器固件的 MGMT 命令上。优先走 D-Bus，
+    # 保证配对服务不会卡在可发现性维护前，导致 Agent 未注册。
+    bus = dbus.SystemBus()
+    props = dbus.Interface(bus.get_object(BLUEZ, f'/org/bluez/{adapter}'), PROPS)
+    if seconds:
+        props.Set(ADAPTER, 'DiscoverableTimeout', dbus.UInt32(seconds), timeout=2)
+    props.Set(ADAPTER, 'Discoverable', dbus.Boolean(bool(seconds)), timeout=2)
 
 
 def discoverable_name(props, adapter):
@@ -157,6 +157,15 @@ class Rejected(dbus.DBusException):
     _dbus_error_name = 'org.bluez.Error.Rejected'
 
 
+def new_peer_role(props):
+    """Classify an unregistered peer during the first confirmation window."""
+    if has_car_service(props) or props.get('Icon') == 'computer':
+        return CAR
+    if phone_class(props):
+        return PHONE
+    return None
+
+
 class RepairAgent(dbus.service.Object):
     """Re-pair a known offline peer using remote numeric confirmation."""
     def __init__(self, wireless, visibility):
@@ -164,6 +173,7 @@ class RepairAgent(dbus.service.Object):
         self.wireless = wireless
         self.visibility = visibility
         self.owner = None
+        self.new_device = None
         self.deadline = 0
 
     def busy(self):
@@ -174,6 +184,8 @@ class RepairAgent(dbus.service.Object):
         # profile reaching its normal protocol handoff is sufficient to resume recall.
         if self.owner == device:
             self.owner = None
+        if self.new_device is not None and self.new_device[0] == device:
+            self.new_device = None
 
     @dbus.service.method(AGENT, in_signature='ou', sender_keyword='sender')
     def RequestConfirmation(self, device, passkey, sender=None):
@@ -181,14 +193,27 @@ class RepairAgent(dbus.service.Object):
         wireless.check_sender(sender)
         device = str(device)
         role = wireless.roles.role(device)
+        props = dbus.Interface(wireless.bus.get_object(wireless.bluez, device), PROPS)
+        current = props.GetAll(DEVICE, timeout=2)
+        if role is None:
+            role = new_peer_role(current)
+            if (not wireless.phones.local(device) or role is None
+                    or self.visibility.online('aa' if role == PHONE else 'car') or self.busy()):
+                raise Rejected('Only an offline phone or car may be enrolled automatically')
+            with bluetooth_control(wireless.cfg.state_dir) as control:
+                if not control:
+                    raise Rejected('An explicit pairing window is already open')
+                self.new_device = (device, role)
+                self.deadline = time.monotonic() + PAIRING_WINDOW
+            print(('发现新手机' if role == PHONE else '发现新车机') + '，等待对端确认配对')
+            return
         if (not wireless.phones.local(device) or role not in (PHONE, CAR)
                 or self.visibility.online('aa' if role == PHONE else 'car') or self.busy()):
             raise Rejected('Only one known offline peer may re-pair')
         with bluetooth_control(wireless.cfg.state_dir) as control:
             if not control:
                 raise Rejected('An explicit pairing window is already open')
-            props = dbus.Interface(wireless.bus.get_object(wireless.bluez, device), PROPS)
-            if not authorized(props.GetAll(DEVICE, timeout=2)):
+            if not authorized(current):
                 raise Rejected('No trusted binding for this peer')
             self.owner = device
             self.deadline = time.monotonic() + PAIRING_WINDOW
@@ -202,12 +227,19 @@ class RepairAgent(dbus.service.Object):
     @dbus.service.method(AGENT, in_signature='os', sender_keyword='sender')
     def AuthorizeService(self, device, uuid, sender=None):
         self.wireless.check_sender(sender)
-        raise Rejected('Service authorization requires BlueZ trust')
+        device = str(device)
+        props = dbus.Interface(self.wireless.bus.get_object(self.wireless.bluez, device), PROPS)
+        current = props.GetAll(DEVICE, timeout=2)
+        role = self.wireless.roles.role(device)
+        if role in (PHONE, CAR) and authorized(current):
+            return
+        raise Rejected('Service authorization requires a trusted registered peer')
 
     @dbus.service.method(AGENT, sender_keyword='sender')
     def Cancel(self, sender=None):
         self.wireless.check_sender(sender)
         self.owner = None
+        self.new_device = None
 
     @dbus.service.method(AGENT, sender_keyword='sender')
     def Release(self, sender=None):
@@ -312,6 +344,7 @@ class Wireless(dbus.service.Object):
         self.returned_phone = None
         self.bound_phone = None
         self.recall_once = None
+        self.reconfigure_reset = None
         self.retried_wpp = set()
         self.child = None
         self.phone_hint_until = None
@@ -366,9 +399,23 @@ class Wireless(dbus.service.Object):
                 self.phones.switch_until = 0
 
     def bluetooth_changed(self, iface, changed, invalidated, path=None):
+        if iface != DEVICE:
+            return
+        if changed.get('Paired') and self.repair is not None and self.repair.new_device is not None and self.repair.new_device[0] == path:
+            props = dbus.Interface(self.bus.get_object(self.bluez, path), PROPS)
+            current = props.GetAll(DEVICE, timeout=2)
+            try:
+                role = self.repair.new_device[1]
+                if current.get('Paired'):
+                    props.Set(DEVICE, 'Trusted', dbus.Boolean(True), timeout=2)
+                    self.roles.remember(path, role)
+                    self.repair.new_device = None
+                    print(('新手机' if role == PHONE else '新车机') + '已自动配对并信任')
+            except (dbus.DBusException, ValueError, OSError) as exc:
+                print(('新手机' if self.repair.new_device[1] == PHONE else '新车机') + '登记失败：', type(exc).__name__)
         # A Bluetooth connection alone is not an AA session. A new connection from the
         # phone that just exited can, however, select the next targeted wake-up.
-        if iface != DEVICE or not changed.get('Connected') or not self.cfg.endpoint:
+        if not changed.get('Connected') or not self.cfg.endpoint:
             return
         now = time.monotonic()
         self.check_switch(now)
@@ -402,6 +449,7 @@ class Wireless(dbus.service.Object):
             if not self.roles.preferred(device, PHONE):
                 return
             self.recall_once = (device, token, now + 10)
+            self.reconfigure_reset = (device, token, now + 18, now + 60)
             self.phones.next_try = now + 2
             self.try_generic.discard(device)
             print('显示重配：留 2 秒等待手机自行连入，再优先召回原手机')
@@ -454,6 +502,7 @@ class Wireless(dbus.service.Object):
         self.phones.begin(str(device), props, time.monotonic(), tcp)
         self.recent_exit = self.returned_phone = None
         self.recall_once = None
+        self.reconfigure_reset = None
         self.before = self.session_event()
         self.clear_phone_hint()
         fd = None
@@ -526,6 +575,45 @@ class Wireless(dbus.service.Object):
                 self.connecting = True
                 peer.Connect(reply_handler=self.connected, error_handler=self.connected, timeout=15)
 
+    def reset_reconfigured_phone(self, known, now):
+        """重配后唤醒未恢复 AA 时，只重连原手机一次，不重置车侧蓝牙。"""
+        if self.reconfigure_reset is None:
+            return False
+        device, token, due, expires = self.reconfigure_reset
+        if (now >= expires or self.session_event() != token
+                or self.bound_phone != (token, device)):
+            self.reconfigure_reset = None
+            return False
+        if now < due:
+            return False
+        self.reconfigure_reset = None  # 包括失败在内，每次重配只尝试一次。
+        props = known.get(device, {})
+        if not self.phones.local(device) or not self.roles.eligible(device, props, PHONE):
+            return False
+        if not props.get('Connected'):
+            return False
+        endpoint = self.cfg.endpoint
+        peer = dbus.Interface(self.bus.get_object(BLUEZ, device), DEVICE)
+
+        def disconnected():
+            self.connecting = False
+            current = time.monotonic()
+            # Disconnect 的异步完成不能覆盖期间到达的新手机、AA 会话或主动退出。
+            self.check_switch(current)
+            ready, active = tcp_state(endpoint)
+            if (self.cfg.endpoint == endpoint and ready and not active
+                    and self.session_event() == token and self.switch_token is None
+                    and self.bound_phone == (token, device) and self.child is None
+                    and self.phones.owner is None and self.phones.pending is None):
+                self.recall_once = (device, token, current + 10)
+                self.try_generic.add(device)
+                self.phones.next_try = current + 1
+
+        self.connecting = True
+        print('显示重配后 AA 未恢复：仅断开并重连原手机蓝牙一次')
+        peer.Disconnect(reply_handler=disconnected, error_handler=self.connected, timeout=10)
+        return True
+
     def tick(self):
         now = time.monotonic()
         if self.phone_hint_until is not None and now >= self.phone_hint_until:
@@ -568,6 +656,7 @@ class Wireless(dbus.service.Object):
                 print('手机角色记录失败：', exc)
                 self.phones.pending = None
         if active or not ready or self.switch_token is not None:
+            self.reconfigure_reset = None
             self.recall_once = None
             if active:
                 self.recent_exit = self.returned_phone = None
@@ -590,6 +679,8 @@ class Wireless(dbus.service.Object):
                 if adapter.Get(ADAPTER, 'Pairable'):
                     return True
             known = devices(self.bus)
+            if self.reset_reconfigured_phone(known, now):
+                return True
             retry_token = None
             preferred = self.returned_phone or self.recall_once
             self.returned_phone = self.recall_once = None
