@@ -1364,9 +1364,7 @@ pub async fn run_full(
                         let _ = tx.send(aahost::input::InputEvent::Key { keycode, down });
                     }
                 }
-                Command::ChangeMapZoomLevel(request)
-                    if control.as_ref().and_then(|c| c.alt_display) == Some(request.uuid.as_str()) =>
-                {
+                Command::ChangeMapZoomLevel(request) => {
                     use aahost::input::{InputEvent, ZOOM_IN_KEYCODE, ZOOM_OUT_KEYCODE};
                     // DiPlay 的仪表命令约定：0 放大，1 缩小。
                     let keycode = match request.zoom_direction {
@@ -1374,11 +1372,18 @@ pub async fn run_full(
                         1 => Some(ZOOM_OUT_KEYCODE),
                         _ => None,
                     };
-                    if let (Some(tx), Some(keycode)) = (input.as_ref(), keycode) {
-                        for down in [true, false] {
-                            let _ = tx.send(InputEvent::ClusterKey { keycode, down });
+                    let selected = control.as_ref().and_then(|c| c.alt_display);
+                    let matched = selected == Some(request.uuid.as_str());
+                    let mut sent = 0;
+                    if matched {
+                        if let (Some(tx), Some(keycode)) = (input.as_ref(), keycode) {
+                            for down in [true, false] {
+                                if tx.send(InputEvent::ClusterKey { keycode, down }).is_ok() { sent += 1; }
+                            }
                         }
                     }
+                    eprintln!("[carplay] map zoom uuid={} direction={} selected={selected:?} keycode={keycode:?} queued={sent}",
+                        request.uuid, request.zoom_direction);
                 }
                 Command::HidSendReport(hid) => {
                     if let Some(tx) = input.as_ref() {

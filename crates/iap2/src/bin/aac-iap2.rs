@@ -8,10 +8,15 @@ use std::io::{self, Read, Write};
 #[cfg(test)]
 fn identify(mut rx: impl Read, mut tx: impl Write, identify_first: bool) -> io::Result<WifiConfig> {
     let mut session = CourierSession::wireless_bootstrap(identify_first);
-    receive_wifi(&mut rx, &mut tx, &mut session)
+    receive_wifi(&mut rx, &mut tx, &mut session, &mut None)
 }
 
-fn receive_wifi(mut rx: impl Read, mut tx: impl Write, session: &mut CourierSession) -> io::Result<WifiConfig> {
+fn receive_wifi(
+    mut rx: impl Read,
+    mut tx: impl Write,
+    session: &mut CourierSession,
+    subscription: &mut Option<iap2::msg::StartRouteGuidance>,
+) -> io::Result<WifiConfig> {
     let mut linked = false;
     let mut authenticated = false;
     let mut wireless = false;
@@ -23,11 +28,14 @@ fn receive_wifi(mut rx: impl Read, mut tx: impl Write, session: &mut CourierSess
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        let mut wifi = None;
         for event in session.feed(&buf[..n]) {
             match event {
                 Event::Out(bytes) => tx.write_all(&bytes)?,
                 Event::LinkEstablished => {
                     linked = true;
+                    *subscription = None;
+                    wifi = None;
                     authenticated = false;
                     wireless = false;
                 }
@@ -37,9 +45,10 @@ fn receive_wifi(mut rx: impl Read, mut tx: impl Write, session: &mut CourierSess
                         && info.recvmsgs.contains(&msg_id::REQUEST_WIFI_CONFIG);
                 }
                 Event::WifiConfigReceived(cfg) if authenticated && wireless && !cfg.ssid.is_empty() => {
-                    tx.flush()?;
-                    return Ok(cfg);
+                    wifi = Some(cfg);
                 }
+                Event::Subscribed(request) => *subscription = Some(request),
+                Event::Unsubscribed => *subscription = None,
                 Event::Cancelled | Event::WifiConfigReceived(_) => {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -47,6 +56,7 @@ fn receive_wifi(mut rx: impl Read, mut tx: impl Write, session: &mut CourierSess
             }
         }
         tx.flush()?;
+        if let Some(cfg) = wifi { return Ok(cfg); }
     }
 }
 
@@ -76,7 +86,8 @@ fn main() -> io::Result<()> {
     if let Ok(uuid) = std::env::var("AAC_IAP2_DEVICE_UUID") {
         session.set_device_uuid(uuid);
     }
-    let cfg = receive_wifi(&mut rx, &mut tx, &mut session)?;
+    let mut subscription = None;
+    let cfg = receive_wifi(&mut rx, &mut tx, &mut session, &mut subscription)?;
     let mut socket = io::stdout().lock();
     let security = match cfg.security {
         Some(iap2::wifi::WifiSecurity::Wpa2Wpa3Transition) => 2,
@@ -99,6 +110,9 @@ fn main() -> io::Result<()> {
     eprintln!("[iap2] 已通告 0x4300，等待车机端点");
     let mut buf = [0; 4096];
     let mut announced = false;
+    // 台架对照：只在主动指定时，在车机订阅的 RFCOMM 上回一封固定信件。
+    let probe = std::env::var("AAC_RGI_RFCOMM_PROBE").as_deref() == Ok("1");
+    let mut sent_probe = false;
     loop {
         let n = rx.read(&mut buf)?;
         if n == 0 { return Ok(()); }
@@ -112,12 +126,51 @@ fn main() -> io::Result<()> {
                     socket.flush()?;
                     announced = true;
                 }
+                Event::Subscribed(request) => subscription = Some(request),
+                Event::Unsubscribed | Event::LinkEstablished => subscription = None,
                 Event::Cancelled => return Ok(()),
                 _ => {}
             }
         }
+        if let Some(letter) = subscription.as_ref().filter(|_| probe && announced && !sent_probe)
+            .and_then(|request| probe_letter(&session, request))
+        {
+            for frame in session.pack_letter(&letter) { tx.write_all(&frame)?; }
+            sent_probe = true;
+            eprintln!("[rgi] RFCOMM 台架信件已发送");
+        }
         tx.flush()?;
     }
+}
+
+fn probe_letter(session: &CourierSession, request: &iap2::msg::StartRouteGuidance) -> Option<rgi::Letter> {
+    use rgi::msg_id::{ROUTE_GUIDANCE_MANEUVER_INFORMATION, ROUTE_GUIDANCE_UPDATE};
+    let info = session.ident_info()?;
+    let component = info.rgi_component.as_ref()?;
+    if !session.subscribed() || !info.rgi_supported()
+        || component.identifier != request.component_id
+        || ![ROUTE_GUIDANCE_UPDATE, ROUTE_GUIDANCE_MANEUVER_INFORMATION].iter().all(|id| info.recvmsgs.contains(id))
+    {
+        return None;
+    }
+    let mut letter = rgi::fixed_letter();
+    // 本次只验证路线与转向，不声明车道。
+    letter.lanes.clear();
+    letter.route.lane_guidance_current_index = None;
+    letter.route.lane_guidance_total_count = None;
+    letter.route.present_lane_guidance = Some(false);
+    letter.route.component_id = request.component_id;
+    for maneuver in &mut letter.maneuvers { maneuver.component_id = request.component_id; }
+    if !request.wants_source_name { letter.route.source_name = None; }
+    Some(rgi::enforce_letter(letter, &rgi::IdentifyCaps {
+        recvmsgs: info.recvmsgs.clone(),
+        max_current_road_name: component.max_current_road_name_length.map(usize::from),
+        max_destination_name: component.max_destination_name_length.map(usize::from),
+        max_after_maneuver_road_name: component.max_after_maneuver_road_name_length.map(usize::from),
+        max_maneuver_description: component.max_maneuver_description_length.map(usize::from),
+        maneuver_slots: component.max_guidance_maneuver_storage_capacity,
+        ..Default::default()
+    }))
 }
 
 #[cfg(test)]
@@ -137,6 +190,40 @@ mod tests {
         body.push_u32(2, 7100);
         assert_eq!(start_endpoint(body.as_bytes()), Some("192.168.0.11:7100".parse().unwrap()));
         assert!(start_endpoint(&body.as_bytes()[..body.as_bytes().len() - 1]).is_none());
+    }
+
+    #[test]
+    fn rgi_probe_requires_subscription_on_the_same_component() {
+        use iap2::identify::{pid_ident, pid_rg_comp};
+        use iap2::msg::pid_start;
+        let mut session = CourierSession::with_sess(10);
+        let mut car = Link::new();
+        let mut component = TlvBuf::new();
+        component.push_u16(pid_rg_comp::IDENTIFIER, 42);
+        component.push_u16(pid_rg_comp::MAX_GUIDANCE_MANEUVER_STORAGE_CAPACITY, 2);
+        let mut ident = TlvBuf::new();
+        ident.push_u16_array(pid_ident::MESSAGES_SENT_BY_ACCESSORY, &[0x5200, 0x5203]);
+        ident.push_u16_array(pid_ident::MESSAGES_RECEIVED_FROM_DEVICE, &[0x5201, 0x5202]);
+        ident.push_group(pid_ident::ROUTE_GUIDANCE_DISPLAY_COMPONENT, &component);
+        session.feed(&car.build_msg(10, 0x1d01, ident.as_bytes()));
+        let mut body = TlvBuf::new();
+        body.push_u16(pid_start::COMPONENT_ID, 42);
+        let request = iap2::msg::parse_start_body(body.as_bytes());
+        assert!(probe_letter(&session, &request).is_none());
+        session.feed(&car.build_msg(10, 0x5200, body.as_bytes()));
+        let letter = probe_letter(&session, &request).unwrap();
+        let messages = letter.encode();
+        assert_eq!(messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), [0x5202, 0x5201]);
+        assert!(messages.iter().all(|m| m.payload.starts_with(&[0, 6, 0, 0, 0, 42])));
+        let frames = session.pack_letter(&letter);
+        let frame = car.parse(&frames[0]).unwrap();
+        assert_eq!(frame.sess, 10);
+        assert_eq!(iap2::link::parse_msg_id(&frame.payload), Some(0x5202));
+        let mut other = request.clone();
+        other.component_id = 99;
+        assert!(probe_letter(&session, &other).is_none());
+        session.feed(&car.build_msg(10, 0x5203, &[]));
+        assert!(probe_letter(&session, &request).is_none());
     }
 
     #[test]
@@ -169,8 +256,15 @@ mod tests {
             ident.as_bytes(),
         ));
         frames.extend(response);
+        // A reply and subscription can be delivered by the same RFCOMM read.
+        let mut subscribe = TlvBuf::new();
+        subscribe.push_u16(iap2::msg::pid_start::COMPONENT_ID, 42);
+        frames.extend(car.build_msg(0x0a, 0x5200, subscribe.as_bytes()));
         let mut out = Vec::new();
-        assert_eq!(identify(&frames[..], &mut out, false).unwrap().ssid, "lab");
+        let mut session = CourierSession::wireless_bootstrap(false);
+        let mut subscription = None;
+        assert_eq!(receive_wifi(&frames[..], &mut out, &mut session, &mut subscription).unwrap().ssid, "lab");
+        assert_eq!(subscription.unwrap().component_id, 42);
         let mut phone = Link::new();
         let syn_ack = phone.parse(&out[6..]).expect("SYN-ACK");
         assert!(syn_ack.is_syn_ack());

@@ -5,7 +5,7 @@ mod support;
 
 use aacourier::{CarTarget, Config};
 use aahost::link::LinkStrategy;
-use airplay::labcar::{CarIdentity, LabCar, LabMode};
+use airplay::labcar::{CarIdentity, LabAltDisplay, LabCar, LabMode};
 use airplay::tunnel::CarTunnelMode;
 use catplay_hap::HomekitStorageFile;
 use std::{fs, time::Duration};
@@ -30,7 +30,7 @@ async fn late_wide_display_reconnects_on_the_original_car_session() {
     assert!(phone.wait_for(Duration::from_secs(2), |o| !o.acks.is_empty()));
     let ready = dir.join("aa-ready");
     let old = fs::read(&ready).unwrap();
-    let car = LabCar::spawn_full(
+    let car = LabCar::spawn_full_with_alt(
         LabMode::Lenient,
         HomekitStorageFile::memory(),
         CarIdentity {
@@ -38,6 +38,7 @@ async fn late_wide_display_reconnects_on_the_original_car_session() {
             ..Default::default()
         },
         CarTunnelMode::Live,
+        LabAltDisplay::default(),
     )
     .unwrap();
     let notice = dir.join("aa-reconfigure");
@@ -60,6 +61,31 @@ async fn late_wide_display_reconnects_on_the_original_car_session() {
     })
     .await
     .unwrap();
+    // Exercise the daemon wiring as well as the CarPlay and AA protocol layers.
+    car.input_injector().send_touch(100, 200);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while phone.obs().input_reports == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("车机输入必须经守护进程送达当前手机会话");
+    for (direction, keycode) in [(0, 168), (1, 169)] {
+        let before = phone.obs().cluster_input_reports.len();
+        car.input_injector().change_map_zoom_level("labcar-cluster", direction);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while phone.obs().cluster_input_reports.len() < before + 2 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("仪表缩放按下和释放必须到达手机 ch11");
+        let obs = phone.obs();
+        use aahost::proto::aap_protobuf::service::inputsource::message::InputReport;
+        use prost::Message;
+        let actual: Vec<_> = obs.cluster_input_reports[before..].iter().map(|body| {
+            let report = InputReport::decode(body.as_slice()).unwrap();
+            let key = &report.key_event.unwrap().keys[0];
+            (key.keycode, key.down)
+        }).collect();
+        assert_eq!(actual, [(keycode, true), (keycode, false)]);
+    }
     assert_ne!(fs::read(ready).unwrap(), old);
     assert_eq!(phone.obs().main_configs.last(), Some(&(3, 3)));
     while !daemon.is_finished() {

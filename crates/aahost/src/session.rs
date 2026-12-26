@@ -1017,6 +1017,8 @@ impl AaHostSession {
     pub fn send_input_event(&mut self, ev: &crate::input::InputEvent) -> Result<(), SessionError> {
         let channel = if matches!(ev, crate::input::InputEvent::ClusterKey { .. }) {
             if self.cluster.is_none() || !self.report.channels_opened.contains(&CLUSTER_INPUT_CHANNEL) {
+                eprintln!("[aahost] 仪表输入未发送：cluster={} ch11_open={} event={ev:?}",
+                    self.cluster.is_some(), self.report.channels_opened.contains(&CLUSTER_INPUT_CHANNEL));
                 return Ok(());
             }
             CLUSTER_INPUT_CHANNEL
@@ -1029,8 +1031,8 @@ impl AaHostSession {
             .unwrap_or(0);
         let body = crate::input::encode_input_report(ts, ev);
         self.send_encrypted(channel, input_msg::INPUT_REPORT, &body)?;
-        if std::env::var_os("AAC_INPUT_TRACE").is_some() {
-            eprintln!("[aahost] 已发送 ch{channel} INPUT_REPORT（{} 字节）", body.len());
+        if channel == CLUSTER_INPUT_CHANNEL || std::env::var_os("AAC_INPUT_TRACE").is_some() {
+            eprintln!("[aahost] 已发送 ch{channel} INPUT_REPORT（{} 字节）event={ev:?}", body.len());
         }
         Ok(())
     }
@@ -1758,12 +1760,10 @@ impl AaHostSession {
             }
             // ch3（主屏）/ ch11（仪表显示屏）按键绑定请求：手机声明它可注入的键码表
             (3 | CLUSTER_INPUT_CHANNEL, input_msg::KEY_BINDING_REQUEST) => {
-                if std::env::var_os("AAC_INPUT_TRACE").is_some() {
+                if channel == CLUSTER_INPUT_CHANNEL || std::env::var_os("AAC_INPUT_TRACE").is_some() {
                     use proto::aap_protobuf::service::media::sink::message::KeyBindingRequest;
                     if let Ok(request) = KeyBindingRequest::decode(body) {
-                        eprintln!("[aahost] ch{channel} 绑定旋钮={} 确认={} 方向键={}",
-                            request.keycodes.contains(&65536), request.keycodes.contains(&23),
-                            (19..=22).all(|key| request.keycodes.contains(&key)));
+                        eprintln!("[aahost] ch{channel} 按键绑定 {:?}", request.keycodes);
                     }
                 }
                 // KeyBindingRequest{keycodes} → KeyBindingResponse{status=0}
