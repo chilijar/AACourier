@@ -73,9 +73,6 @@ pub fn run(cfg: Config) -> RunSummary {
     let hub = Arc::new(ForwardHub::default());
     // 仪表屏的声明跟着车机走（--cluster-display 手动指定时，没有车机信息也声明）
     let plan = Arc::new(ClusterPlan::new(cfg.cluster_display));
-    if let Some(dir) = cfg.car_pairing.as_deref().and_then(|path| path.parent()) {
-        plan.set_directory(dir.to_owned());
-    }
     eprintln!(
         "[aacourier] 仪表屏声明：{}",
         if cfg.cluster_display { "手动指定（没有车机信息时也声明）" } else { "跟随车机——车机有仪表屏才向手机声明" }
@@ -195,16 +192,13 @@ pub fn run(cfg: Config) -> RunSummary {
         let picture = online.clone();
         session.on_first_picture(move || picture.lock().unwrap().set("aa-online", true));
         if cfg.car_forward {
-            let hint = sup.listen_addr().and_then(|_| crate::identity::phone_hint());
             let select = plan.clone();
-            session.set_display_selector(move |instance| {
-                let id = instance.map(crate::video_policy::phone_id).or(hint);
-                let (main, generation) = select.choose(id);
+            session.set_display_selector(move || {
+                let (main, generation) = select.choose();
                 let (width, height) = main.codec.size();
                 let (vw, vh) = main.visible();
-                eprintln!("[aacourier] 向手机声明主屏（编码 {width}x{height}，有效 {vw}x{vh}，{}，{}）",
-                    if main.uses_hevc() { "HEVC" } else { "H.264" },
-                    if instance.is_some() { "AA 偏好" } else if hint.is_some() { "WPP 偏好" } else { "临时偏好" });
+                eprintln!("[aacourier] 向手机声明主屏（编码 {width}x{height}，有效 {vw}x{vh}，{}）",
+                    if main.uses_hevc() { "HEVC" } else { "H.264" });
                 (main, generation)
             });
         }
@@ -254,7 +248,7 @@ pub fn run(cfg: Config) -> RunSummary {
         // 旧视频出口不得跨过清空边界，把旧手机的 SPS 留给新会话。
         for thread in video_threads { let _ = thread.join(); }
         hub.clear_video_configs();
-        plan.finish(&report);
+        plan.finish();
         if report.end == SessionEnd::Reconfigure {
             eprintln!("[aacourier] 手机会话为按车机重新声明显示配置而结束，随即重建");
         }

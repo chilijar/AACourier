@@ -11,9 +11,11 @@ use catplay_hap::HomekitStorageFile;
 use catplay_util::AsyncShutdown;
 use std::time::Duration;
 
+/// 车机声明 HEVC 而手机拒绝时**不再降档**：每次重建会话都重新声明同一档位，
+/// 车机会话保持在线，但一直没有主屏画面。
 #[tokio::test]
-async fn phone_rejects_two_hevc_tiers_then_runs_avc_on_the_same_car_session() {
-    let dir = support::temp_dir("auto-fallback");
+async fn phone_rejects_hevc_and_every_retry_keeps_the_native_tier() {
+    let dir = support::temp_dir("no-downgrade");
     std::env::set_var("AAC_RUNTIME_DIR", &dir);
     std::env::set_var("AAC_CAR_LOCAL_IP", "127.0.0.1");
     std::env::set_var("AAC_VIDEO_MODE", "auto");
@@ -34,7 +36,7 @@ async fn phone_rejects_two_hevc_tiers_then_runs_avc_on_the_same_car_session() {
         car: Some(CarTarget::Address(car.addr())),
         car_forward: true,
         link: LinkStrategy::Connect(phone.addr),
-        run_for: Some(Duration::from_secs(7)),
+        run_for: Some(Duration::from_secs(8)),
         ..Default::default()
     };
     let thread = std::thread::spawn(move || aacourier::daemon::run(cfg));
@@ -42,26 +44,22 @@ async fn phone_rejects_two_hevc_tiers_then_runs_avc_on_the_same_car_session() {
         std::fs::read_to_string(dir.join(name)).ok() == Some(std::process::id().to_string())
     };
     tokio::time::timeout(Duration::from_secs(6), async {
-        while !(online("aa-online") && online("car-online") && car.report().screen.frames > 0) {
+        while phone.obs().main_configs.len() < 3 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("两次拒绝后应改用 AVC，并在原车机会话恢复画面");
-    assert_eq!(phone.obs().main_configs, [(5, 7), (4, 7), (3, 3)]);
-    assert_eq!(car.report().screen_opened, 1);
-    assert!(!car.report().screen.hevc);
+    .expect("至少三次建链都应重新声明 4K HEVC");
+    assert!(
+        phone.obs().main_configs.iter().all(|&(resolution, codec)| (resolution, codec) == (5, 7)),
+        "每次建链的主屏声明都应是 3840x2160 HEVC，实际 {:?}",
+        phone.obs().main_configs
+    );
+    assert!(!online("aa-online"), "手机从未出关键帧，不应出现 aa-online");
+    assert_eq!(car.report().screen.frames, 0);
     phone.close();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while online("aa-online") {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(online("car-online"));
     while !thread.is_finished() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(50));
     }
     thread.join().unwrap();
     assert!(!online("aa-online") && !online("car-online"));

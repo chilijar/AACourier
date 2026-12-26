@@ -127,12 +127,3 @@ impl Drop for Online {
     }
 }
 
-/// WPP 关联只用于显示偏好。一条新引导只绑定一次，过期或不存在时交给 SDR 标识。
-pub(crate) fn phone_hint() -> Option<Uuid> {
-    let path = Path::new(&std::env::var_os("AAC_RUNTIME_DIR")?).join("phone-hint");
-    let meta = fs::metadata(&path).ok()?;
-    let value = fs::read_to_string(&path).ok()?;
-    fs::remove_file(path).ok()?;
-    if meta.modified().ok()?.elapsed().ok()? > std::time::Duration::from_secs(50) {return None;}
-    Uuid::parse_str(value.trim()).ok()
-}

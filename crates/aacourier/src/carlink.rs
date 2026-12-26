@@ -247,7 +247,7 @@ fn run(
                         "[aacourier] 车机会话建立：{endpoint}｜厂商 {}｜型号 {}｜显示 {} 个｜特征 {:?}",
                         summary.car_manufacturer, summary.car_model, summary.displays, summary.enabled_features
                     );
-                    let active = hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref(), car_id);
+                    let active = hold(&session, &stop, &status, cfg.forward.as_ref(), cfg.cluster.as_ref());
                     tokio::pin!(active);
                     if let (Some(mut service), Some(id)) = (control, car_id) {
                         let mut last = None;
@@ -330,7 +330,6 @@ async fn hold(
     status: &Arc<Mutex<CarStatus>>,
     forward: Option<&Arc<ForwardHub>>,
     cluster: Option<&Arc<ClusterPlan>>,
-    car_id: Option<Uuid>,
 ) -> HoldEnd {
     let Some(hub) = forward else {
         return hold_idle(session, stop, status).await;
@@ -350,7 +349,7 @@ async fn hold(
             extent
         }).unwrap_or((800, 480));
         let hevc = session.enabled_features().contains(&ControllerFeature::Hevc);
-        let screen = Screen { id: car_id, width, height, hevc };
+        let screen = Screen { width, height, hevc };
         if plan.screen(screen, alt.as_ref().map(|(_, r)| *r), info.right_hand_drive.to_bool()) {
             align_phone_session(plan, hub, stop).await;
         }
@@ -360,8 +359,7 @@ async fn hold(
             return if stopped(stop) { HoldEnd::Stopped } else { HoldEnd::Closed("手机显示配置尚未就绪".into()) };
         }
     }
-    let end = hold_forward(session, stop, cluster, hub, main, alt).await;
-    if let Some(plan) = cluster { plan.set_online(false); }
+    let end = hold_forward(session, stop, hub, main, alt).await;
     end
 }
 
@@ -408,7 +406,6 @@ async fn hold_idle(session: &Session, stop: &AtomicBool, status: &Arc<Mutex<CarS
 async fn hold_forward(
     session: &Session,
     stop: &AtomicBool,
-    plan: Option<&Arc<ClusterPlan>>,
     hub: &Arc<ForwardHub>,
     main: MainDisplay,
     // 车机的仪表显示屏（uuid + 分辨率）：有就把仪表画面转发过去，没有则丢弃
@@ -454,15 +451,6 @@ async fn hold_forward(
     let marker = Mutex::new(crate::identity::Online::default());
     let online = |ready| {
         marker.lock().unwrap().set("car-online", ready);
-        if let Some(plan) = plan { plan.set_online(ready); }
-    };
-    let picture = |generation| {
-        if let Some(plan) = plan { plan.pushed(generation); }
-    };
-    let video_failed = |generation| {
-        if plan.is_some_and(|plan| plan.car_video_failed(generation)) {
-            hub.request_reconfigure();
-        }
     };
     let microphone = || hub.microphone.lock().unwrap().clone();
     let night_mode = |night| hub.set_night_mode(night);
@@ -479,7 +467,7 @@ async fn hold_forward(
         Some(airplay::tunnel::ForwardControl {
             alt_display: alt_display.as_deref(),
             keyframe: &request_keyframe, resync: &resync, online: &online,
-            picture: &picture, video_failed: &video_failed, microphone: &microphone, night_mode: &night_mode,
+            microphone: &microphone, night_mode: &night_mode,
         }),
     );
     tokio::pin!(pump);
@@ -502,13 +490,9 @@ async fn hold_forward(
     };
     tokio::pin!(alt_pump);
     let mut alt_running = alt_display.is_some();
-    let mut confirm = tokio::time::interval(Duration::from_secs(1));
     let result = loop {
         tokio::select! {
             result = &mut pump => break result,
-            _ = confirm.tick(), if plan.is_some() => {
-                if let Some(plan) = plan { plan.confirm(); }
-            }
             result = &mut alt_pump, if alt_running => {
                 // 仪表那一路收尾不影响主屏的转发
                 alt_running = false;

@@ -1,9 +1,8 @@
 //! 手机和车机独立建链；只有车机的显示配置改变时才重建手机会话。
 
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use crate::video_policy::{Mode, Screen, VideoPolicy};
-use uuid::Uuid;
 
 use aahost::session::{ClusterResolution, MainDisplay};
 
@@ -46,9 +45,8 @@ struct State {
     /// 手动指定：没有车机信息时也声明。
     forced: bool,
     phone: Phone,
+    /// 主屏档位选择（无自动降档，无档位记忆）。
     video: VideoPolicy,
-    active_generation: Option<u64>,
-    car_online: bool,
 }
 
 impl ClusterPlan {
@@ -59,65 +57,22 @@ impl ClusterPlan {
         Self { state: Mutex::new(state), ..Self::default() }
     }
 
-    pub(crate) fn set_directory(&self, path: std::path::PathBuf) {
-        lock(self).video.directory = Some(path);
-    }
-
     pub(crate) fn screen(&self, screen: Screen, cluster: Option<ClusterResolution>, right_hand_drive: bool) -> bool {
         let mut state = lock(self);
         let main = state.video.connect(screen);
         state.car = Some(Displays { main, cluster, right_hand_drive });
-        state.car_online = false;
         self.display_ready.notify_all();
         matches!(state.phone, Phone::Online(declared) if declared != wanted(&state))
     }
 
-    pub(crate) fn choose(&self, id: Option<Uuid>) -> (MainDisplay, u64) {
+    pub(crate) fn choose(&self) -> (MainDisplay, u64) {
         let mut state = lock(self);
-        let main = state.video.begin(id).unwrap_or_else(|| wanted(&state).main);
-        let generation = state.video.generation();
-        state.active_generation = Some(generation);
-        if let Some(car) = &mut state.car { car.main = main; }
-        if let Phone::Online(declared) = &mut state.phone { declared.main = main; }
-        (main, generation)
+        let main = state.video.begin().unwrap_or_else(|| wanted(&state).main);
+        (main, state.video.generation())
     }
 
-    pub(crate) fn set_online(&self, online: bool) {
-        lock(self).car_online = online;
-    }
-
-    pub(crate) fn pushed(&self, generation: u64) {
-        let mut state = lock(self);
-        if state.active_generation == Some(generation) {
-            state.video.pushed(generation, Instant::now());
-        }
-    }
-
-    pub(crate) fn confirm(&self) {
-        let mut state = lock(self);
-        if state.car_online && state.active_generation.is_some() {
-            state.video.confirm(Instant::now());
-        }
-    }
-
-    pub(crate) fn car_video_failed(&self, generation:u64) -> bool {
-        let mut state = lock(self);
-        if state.active_generation != Some(generation) { return false; }
-        let Some(next) = state.video.lower(generation, "主屏启动时发送失败") else {return false;};
-        if let Some(car) = &mut state.car { car.main = next; }
-        true
-    }
-
-    pub(crate) fn finish(&self, report:&aahost::session::SessionReport) {
-        let mut state = lock(self);
-        if let Some(generation) = state.active_generation.take() {
-            if VideoPolicy::phone_failure(report) {
-                if let Some(next) = state.video.lower(generation, "手机主屏 SETUP 后未出关键帧") {
-                    if let Some(car) = &mut state.car { car.main = next; }
-                }
-            }
-        }
-        state.phone = Phone::Offline;
+    pub(crate) fn finish(&self) {
+        lock(self).phone = Phone::Offline;
     }
 
     /// 共享网络首连时，在开放 AA 监听前等车机给出实际显示配置。

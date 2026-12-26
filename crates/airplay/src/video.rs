@@ -291,7 +291,6 @@ impl VideoPump {
         Ok(())
     }
 
-    pub(crate) fn generation(&self) -> Option<u64> { self.generation }
     pub(crate) fn visible(&self) -> (u32, u32) { self.cfg.visible() }
 
     /// 待发帧数（发送队列长度——收尾排空判据）。

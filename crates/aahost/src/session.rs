@@ -612,7 +612,7 @@ impl Write for TunnelIo {
     }
 }
 
-type DisplaySelector = Box<dyn FnOnce(Option<&str>) -> (MainDisplay, u64) + Send>;
+type DisplaySelector = Box<dyn FnOnce() -> (MainDisplay, u64) + Send>;
 
 /// AA 宿主会话（同步实验室形态）。
 pub struct AaHostSession {
@@ -1516,10 +1516,8 @@ impl AaHostSession {
                 return Ok(Some(end));
             }
             (CHANNEL_CONTROL, control_msg::SERVICE_DISCOVERY_REQUEST) => {
-                let req = proto::ServiceDiscoveryRequest::decode(body)?;
                 if let Some(select) = self.display_selector.take() {
-                    let id = req.phone_info.as_ref().and_then(|p| p.instance_id.as_deref()).filter(|s| !s.is_empty());
-                    let (main, generation) = select(id);
+                    let (main, generation) = select();
                     self.main = main;
                     self.generation = Some(generation);
                 }
@@ -1881,8 +1879,8 @@ impl AaHostSession {
         self.night_mode = night_mode;
     }
 
-    /// 在手机发来服务发现请求时选择主屏配置。只有偏好匹配可使用这个可选实例标识。
-    pub fn set_display_selector(&mut self, selector: impl FnOnce(Option<&str>) -> (MainDisplay, u64) + Send + 'static) {
+    /// 在手机发来服务发现请求时选择主屏配置。
+    pub fn set_display_selector(&mut self, selector: impl FnOnce() -> (MainDisplay, u64) + Send + 'static) {
         self.display_selector = Some(Box::new(selector));
     }
 

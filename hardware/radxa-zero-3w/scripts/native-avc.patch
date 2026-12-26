@@ -23,13 +23,13 @@
 +++ b/crates/aacourier/src/carlink.rs
 @@ -22,6 +22,7 @@
  //! 会因 JoinError::Cancelled 恐慌——vendor 已知问题，零改动原则下绕开）。
-
+ 
  mod video_survey;
 +pub(crate) mod native;
-
+ 
  use std::collections::HashSet;
  use std::fs;
-@@ -433,7 +434,15 @@
+@@ -432,7 +433,15 @@
      // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
      // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
      // 那一路补发，其余都在主屏
@@ -45,9 +45,9 @@
          let sent =
              if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
          eprintln!(
-@@ -462,15 +471,20 @@
-             hub.request_reconfigure();
-         }
+@@ -452,15 +461,20 @@
+     let online = |ready| {
+         marker.lock().unwrap().set("car-online", ready);
      };
 +    let (video, cfg) = if transcode {
 +        (native::bridge(feed.video, Arc::clone(hub), Arc::clone(&refresh)), airplay::video::VideoRelayConfig { width: 2732, height: 794, ..Default::default() })
@@ -70,21 +70,28 @@
          Some(feed.input_tx),
          Some(feed.audio),
          TUNNEL_FOREVER,
-@@ -502,6 +516,10 @@
+@@ -490,9 +504,17 @@
+     };
+     tokio::pin!(alt_pump);
+     let mut alt_running = alt_display.is_some();
++    // 转码运行时巡检：GStreamer 管线失效时不能留在无画面的会话里，重建直通。
++    let mut confirm = tokio::time::interval(Duration::from_secs(1));
+     let result = loop {
          tokio::select! {
              result = &mut pump => break result,
-             _ = confirm.tick(), if plan.is_some() => {
-+                if transcode && !native::available() {
++            _ = confirm.tick(), if transcode => {
++                if !native::available() {
 +                    hub.close();
 +                    return HoldEnd::Closed("原生转码停止，重建直通会话".into());
 +                }
-                 if let Some(plan) = plan { plan.confirm(); }
-             }
++            }
              result = &mut alt_pump, if alt_running => {
+                 // 仪表那一路收尾不影响主屏的转发
+                 alt_running = false;
 --- a/crates/aacourier/src/daemon.rs
 +++ b/crates/aacourier/src/daemon.rs
 @@ -66,6 +66,7 @@
-
+ 
  /// 运行守护进程，直到 [`Config::run_for`] 时限（`None` = 一直运行）。
  pub fn run(cfg: Config) -> RunSummary {
 +    crate::carlink::native::init();
@@ -93,7 +100,7 @@
      // AA 侧出口 → 车机会话的转发桥（未配 --car-forward 时桥上没有车机会话，
 --- a/crates/aacourier/src/video_policy.rs
 +++ b/crates/aacourier/src/video_policy.rs
-@@ -46,6 +46,9 @@
+@@ -37,6 +37,9 @@
  impl Screen {
      fn options(self) -> Vec<MainDisplay> {
          let (w, h) = (self.width, self.height);
@@ -103,17 +110,9 @@
          let Some(native) = MainDisplay::native(w, h) else {
              // 奇数边长向下对齐；超出最大画布仍按比例适配。
              if w < 800 || h < 480 {
-@@ -107,6 +110,7 @@
-
- impl VideoPolicy {
-     fn file(&self) -> Option<PathBuf> {
-+        if (self.screen?.width, self.screen?.height) == (2732, 794) && !self.screen?.hevc { return None; }
-         let car = self.screen?.id?;
-         let phone = self.phone?;
-         Some(
-@@ -143,7 +147,7 @@
+@@ -96,7 +99,7 @@
      }
-
+ 
      pub fn connect(&mut self, screen: Screen) -> MainDisplay {
 -        if self.screen != Some(screen) {
 +        if self.screen != Some(screen) || (!screen.hevc && !crate::carlink::native::available() && self.options.first().is_some_and(|d|d.uses_hevc())) {

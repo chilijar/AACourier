@@ -1021,10 +1021,6 @@ pub struct ForwardControl<'a> {
     pub resync: &'a (dyn Fn() + Send + Sync),
     /// iAP2 握手就绪或重置。
     pub online: &'a (dyn Fn(bool) + Send + Sync),
-    /// 本次 AA 会话的关键帧已进入主屏发送队列。
-    pub picture: &'a (dyn Fn(u64) + Send + Sync),
-    /// 明确的主屏视频配置或发送错误；不包括普通会话结束。
-    pub video_failed: &'a (dyn Fn(u64) + Send + Sync),
 }
 
 /// 在已建立的 AirPlay 会话上跑 iAP2 控制隧道 + 屏幕视频流（**合并泵——
@@ -1239,19 +1235,10 @@ pub async fn run_full(
                     trace.tick(5);
                     // 视频事件 → 屏幕流（VideoPump 不碰命令循环——归本泵独占）
                     if let Some(p) = pump.as_mut() {
-                        let before = p.report().keyframes_pushed;
                         if let Err(err) = p.on_event(ev).await {
-                            if let (Some(control), Some(generation)) = (&control, p.generation()) {
-                                (control.video_failed)(generation);
-                            }
                             return Err(err.into());
                         }
                         aa_size = Some(p.visible());
-                        if p.report().keyframes_pushed > before {
-                            if let (Some(control), Some(generation)) = (&control, p.generation()) {
-                                (control.picture)(generation);
-                            }
-                        }
                     }
                     None
                 }
