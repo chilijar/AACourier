@@ -29,13 +29,18 @@
  
  use std::collections::HashSet;
  use std::fs;
-@@ -432,7 +433,15 @@
+@@ -432,7 +433,20 @@
      // 转发泵拿到编码配置却在等关键帧时（手机先于车机建链），请手机补发。
      // 参数是车机请求关键帧时指明的显示 uuid：指向仪表屏的请求请手机在仪表
      // 那一路补发，其余都在主屏
++    // 宽屏 1:1 原则：非 HEVC 车机的原生档由板端转码交付；转码器不可用时
++    // 不出画面，不退回按比例缩放的信箱档，也不重建直通会话。
 +    let transcode = main.visible() == (2732, 794) && main.uses_hevc() && !session.enabled_features().contains(&ControllerFeature::Hevc);
 +    let mut native_marker = crate::identity::Online::default();
-+    native_marker.set("native-avc", transcode);
++    native_marker.set("native-avc", transcode && native::available());
++    if transcode && !native::available() {
++        eprintln!("[native] GStreamer 不可用：主屏保持原生档但不会出画面");
++    }
 +    let refresh = Arc::new(AtomicBool::new(false));
      let ask = |cluster: bool| {
 +        if transcode && !cluster {
@@ -45,7 +50,7 @@
          let sent =
              if cluster { hub.request_cluster_keyframe() } else { hub.request_video_keyframe() };
          eprintln!(
-@@ -452,15 +461,20 @@
+@@ -452,15 +466,20 @@
      let online = |ready| {
          marker.lock().unwrap().set("car-online", ready);
      };
@@ -70,24 +75,6 @@
          Some(feed.input_tx),
          Some(feed.audio),
          TUNNEL_FOREVER,
-@@ -490,9 +504,17 @@
-     };
-     tokio::pin!(alt_pump);
-     let mut alt_running = alt_display.is_some();
-+    // 转码运行时巡检：GStreamer 管线失效时不能留在无画面的会话里，重建直通。
-+    let mut confirm = tokio::time::interval(Duration::from_secs(1));
-     let result = loop {
-         tokio::select! {
-             result = &mut pump => break result,
-+            _ = confirm.tick(), if transcode => {
-+                if !native::available() {
-+                    hub.close();
-+                    return HoldEnd::Closed("原生转码停止，重建直通会话".into());
-+                }
-+            }
-             result = &mut alt_pump, if alt_running => {
-                 // 仪表那一路收尾不影响主屏的转发
-                 alt_running = false;
 --- a/crates/aacourier/src/daemon.rs
 +++ b/crates/aacourier/src/daemon.rs
 @@ -66,6 +66,7 @@
@@ -100,25 +87,17 @@
      // AA 侧出口 → 车机会话的转发桥（未配 --car-forward 时桥上没有车机会话，
 --- a/crates/aacourier/src/video_policy.rs
 +++ b/crates/aacourier/src/video_policy.rs
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,10 @@
  impl Screen {
      fn options(self) -> Vec<MainDisplay> {
          let (w, h) = (self.width, self.height);
-+        if (w, h) == (2732, 794) && !self.hevc && crate::carlink::native::available() {
-+            return vec![MainDisplay::native(w, h).unwrap(), MainDisplay::fit(Size::W1920H1080, w, h)];
++        if (w, h) == (2732, 794) && !self.hevc {
++            // 1:1 或转码：不给这类屏按比例缩放的信箱档；转码器不可用即无画面。
++            return vec![MainDisplay::native(w, h).unwrap()];
 +        }
          let Some(native) = MainDisplay::native(w, h) else {
              // 奇数边长向下对齐；超出最大画布仍按比例适配。
              if w < 800 || h < 480 {
-@@ -96,7 +99,7 @@
-     }
- 
-     pub fn connect(&mut self, screen: Screen) -> MainDisplay {
--        if self.screen != Some(screen) {
-+        if self.screen != Some(screen) || (!screen.hevc && !crate::carlink::native::available() && self.options.first().is_some_and(|d|d.uses_hevc())) {
-             self.screen = Some(screen);
-             self.select();
-         }
 --- a/crates/airplay/src/video.rs
 +++ b/crates/airplay/src/video.rs
 @@ -247,6 +247,9 @@
