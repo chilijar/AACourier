@@ -1,0 +1,41 @@
+--- a/vendor/catplay/carplay/catplay_audio/src/codec/aac/aac_encoder.rs
++++ b/vendor/catplay/carplay/catplay_audio/src/codec/aac/aac_encoder.rs
+@@ -16,8 +16,8 @@
+     input: AudioStreamBasicDescription,
+     output: AudioStreamBasicDescription,
+     frame_samples: usize,
+-    max_output_bytes: usize,
+     pending: Vec<i16>,
++    encoded: Vec<u8>,
+ }
+
+ struct FdkEncoder {
+@@ -154,8 +154,8 @@
+             input,
+             output,
+             frame_samples,
+-            max_output_bytes,
+             pending: Vec::with_capacity(frame_samples),
++            encoded: vec![0; max_output_bytes],
+         })
+     }
+ }
+@@ -187,11 +187,13 @@
+                 }
+             }
+
+-            if output.len() - written < self.max_output_bytes {
+-                break;
+-            }
+-
+-            let (output_size, input_consumed) = self.encoder.encode(&self.pending, &mut output[written..])?;
++            // FDK's conservative maxOutBufBytes can exceed the RTP payload budget.
++            // Encode into its required scratch space, then validate the actual packet.
++            let (output_size, input_consumed) = self.encoder.encode(&self.pending, &mut self.encoded)?;
++            if output_size > output.len() - written {
++                return Err(AacError::Encoder("AAC packet exceeds RTP payload capacity".into()));
++            }
++            output[written..written + output_size].copy_from_slice(&self.encoded[..output_size]);
+             let accepted = input_consumed.min(self.pending.len());
+             if accepted > 0 {
+                 self.pending.drain(..accepted);

@@ -1290,8 +1290,8 @@ pub async fn run_full(
             },
         };
         if let Some(mut pending) = pending {
-            if trace_link && !matches!(pending.command(), Command::IApSendMessage(_) | Command::HidSendReport(_)) {
-                eprintln!("[iap-link] AirPlay rx {}", pending.command().get_type().as_str());
+            if (trace_link || trace_input || trace_audio) && !matches!(pending.command(), Command::IApSendMessage(_) | Command::HidSendReport(_)) {
+                eprintln!("[iap-link] AirPlay rx {:?}", pending.command());
             }
             let mut publish_modes = false;
             let mut refresh_screen = false;
@@ -1394,7 +1394,7 @@ pub async fn run_full(
                         }
                         if trace_input {
                             let device = car_info.hid_devices.iter().position(|d| d.uuid == hid.uuid);
-                            eprintln!("[carplay] HID #{device:?} 收到 {} 字节，解码 {} 条输入", hid.hid_report.as_ref().len(), input_events.len());
+                            eprintln!("[carplay] HID #{device:?} 收到 {} 字节，解码 {} 条输入 raw={:02x?}", hid.hid_report.as_ref().len(), input_events.len(), hid.hid_report.as_ref());
                         }
                         for event in input_events.drain(..) {
                             let event = match car_size.zip(aa_size) {
@@ -1417,12 +1417,19 @@ pub async fn run_full(
             }
             if publish_modes {
                 let state = modes.serialize_to_state();
-                transmitter.assert_modes(state).await.map_err(TunnelError::Modes)?;
+                let modes_accepted = match transmitter.assert_modes(state).await {
+                    Ok(()) => true,
+                    Err(catplay_carplay::rtsp_frame::RtspError::Code(status)) => {
+                        eprintln!("[iap-link] modesChanged 被拒绝 {status:?} state={state:?}，保留车机会话");
+                        false
+                    }
+                    Err(e) => return Err(TunnelError::Modes(e)),
+                };
                 // 车机刚切到投影时，先前的 IDR 可能在原生界面期间被丢弃。
                 if refresh_screen && keyframe_poll.ready() {
                     keyframe_poll.ask(None, pump.as_mut(), keyframe_request);
                 }
-                if trace_link || trace_audio {
+                if modes_accepted && (trace_link || trace_audio) {
                     eprintln!("[iap-link] modesChanged 通告成功 screen={:?} audio={:?}", state.screen, state.main_audio);
                 }
             }

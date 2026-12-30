@@ -101,3 +101,56 @@ async fn pcm_fixture_relay_to_audio_streams() {
 
     drop(car);
 }
+
+/// BMW 实抓能力选择 AAC-LC/Opus 后，实验室车机必须实际解码出两路 PCM。
+#[tokio::test]
+#[ignore = "requires AAC RTP compatibility patch, run build-diplay-aarch64.sh --test-audio"]
+async fn bmw_advertised_codecs_reach_receiver() {
+    use airplay::labcar::CarIdentity;
+    use catplay_carplay::msg::{AudioFormat, AudioFormatStruct, AudioType, StreamType};
+    let formats = vec![
+        AudioFormatStruct {
+            stream_type: StreamType::MainHighAudio,
+            audio_type: Some(AudioType::Media),
+            audio_input_formats: None,
+            audio_output_formats: Some(AudioFormat::AAC_LC_48000_STEREO),
+        },
+        AudioFormatStruct {
+            stream_type: StreamType::AltAudio,
+            audio_type: Some(AudioType::Default),
+            audio_input_formats: None,
+            audio_output_formats: Some(AudioFormat::OPUS_48000_MONO),
+        },
+    ];
+    let car = LabCar::spawn_full(LabMode::Lenient, HomekitStorageFile::memory(),
+        CarIdentity { audio_formats: Some(formats), ..Default::default() }, CarTunnelMode::Live).unwrap();
+    let session = airplay::client::connect(car.addr(), HomekitStorageFile::memory(), TIMEOUT).await.unwrap();
+    let (ltx, lrx) = tokio::sync::mpsc::channel(1);
+    let (atx, arx) = tokio::sync::mpsc::channel(16);
+    let pump = tokio::spawn(async move {
+        tunnel::run_full(&session, lrx, None, None, Some(arx), TIMEOUT, None).await
+    });
+    let msgs = load_replay(include_bytes!("../../aahost/fixtures/audio-replay.bin"));
+    // 使用既有合成音频 fixture 重复填充，让 AAC 编码延迟后的有效样本到达解码端。
+    for _ in 0..4 {
+        for (i, (mid, body)) in msgs.iter().enumerate() {
+            if let Some(event) = on_av_message(if i < 6 { 4 } else { 5 }, *mid, body) {
+                if atx.send(event).await.is_err() { panic!("pump exited: {:?}", pump.await); }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let audio = car.report().audio;
+    assert!(audio.main_peak > 1000 && audio.alt_peak > 1000, "{audio:?}");
+    assert_eq!(audio.opens, 2, "{audio:?}");
+    assert_eq!(audio.formats, vec![
+        (StreamType::MainHighAudio, AudioFormat::AAC_LC_48000_STEREO),
+        (StreamType::AltAudio, AudioFormat::OPUS_48000_MONO),
+    ]);
+    drop(atx);
+    drop(ltx);
+    let report = pump.await.unwrap().unwrap();
+    assert_eq!(report.audio.unready_samples, 0);
+    assert_eq!(report.audio.overflow_samples, 0);
+}

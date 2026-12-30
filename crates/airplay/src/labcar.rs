@@ -69,6 +69,8 @@ pub struct CarReport {
     pub recorded: bool,
     /// 车机收到主屏归属于手机的 modesChanged 次数。
     pub controller_screen_updates: usize,
+    /// 测试车机按配置拒绝 modesChanged 的次数。
+    pub modes_rejected: usize,
     /// 手机请求建立屏幕流的次数（W3 记录探测；Phase 2 起真实收流）。
     pub screen_opened: usize,
     /// 屏幕流统计（Phase 2：LabScreenSink 写入，测试断言用）。
@@ -111,6 +113,8 @@ pub struct ScreenStats {
 pub struct AudioStats {
     /// open_audio 次数（媒体/导航流各计一次）。
     pub opens: usize,
+    /// 每次 SETUP 实际收到的流类型和线上编码。
+    pub formats: Vec<(StreamType, AudioFormat)>,
     /// 时间线锚定事件（首个 UDP 包到达）。
     pub anchors: usize,
     /// Start/Pause/Stop 生命周期事件数。
@@ -131,8 +135,12 @@ pub struct AudioStats {
 }
 
 /// 车机身份（注入 `/info` 应答，用于端到端内容断言）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CarIdentity {
+    /// 替换实验室车机的音频能力声明，用于重放实车协商。
+    pub audio_formats: Option<Vec<catplay_carplay::msg::AudioFormatStruct>>,
+    /// 对 modesChanged 返回 409，验证控制请求被拒绝时会话继续。
+    pub reject_modes: bool,
     pub manufacturer: String,
     pub model: String,
     /// 指定实验室车机主屏的像素尺寸，默认沿用 catplay 的声明。
@@ -148,7 +156,7 @@ pub struct CarIdentity {
 
 impl Default for CarIdentity {
     fn default() -> Self {
-        Self { manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, main_view: None, hevc: false, right_hand_drive: false, night_mode: false }
+        Self { audio_formats: None, reject_modes: false, manufacturer: "AACourier".into(), model: "labcar-1".into(), main_size: None, main_view: None, hevc: false, right_hand_drive: false, night_mode: false }
     }
 }
 
@@ -266,6 +274,7 @@ impl LabCar {
         let tunnel_report = Arc::new(Mutex::new(CarTunnelReport::default()));
         let input_handle: Arc<Mutex<Option<catplay_carplay::carplay_rx::AirPlayReceiverHandleRef>>> =
             Arc::new(Mutex::new(None));
+        let reject_modes = identity.reject_modes;
         let sink = LabSink {
             report: report.clone(),
             identity,
@@ -286,7 +295,7 @@ impl LabCar {
             Box::new(sink),
             AirPlayReceiverProfile::CarPlay,
         );
-        let session = RtspReceiver::new(LabReceiver { receiver, mode, report: report.clone() });
+        let session = RtspReceiver::new(LabReceiver { receiver, mode, reject_modes, report: report.clone() });
         // 绑址可配（LABCAR_BIND=0.0.0.0——模拟器/真机跨网段直连形态：
         // 事件通道是车机监听的独立端口，adb reverse 只映主端口会拒连）。
         // 支持 "IP" 或 "IP:PORT"（默认随机；7000 = AirPlay 标准——盒子/真机
@@ -410,6 +419,7 @@ impl AsyncShutdown for LabCar {
 // 在 catplay 获取初始 SETUP 锁之前拒绝明文，否则升级后第二个 SETUP 会撞锁。
 // 预置密钥本身不是本次会话执行过 pair-verify 的证据。
 struct LabReceiver {
+    reject_modes: bool,
     receiver: AirPlayReceiver,
     mode: LabMode,
     report: Arc<Mutex<CarReport>>,
@@ -425,6 +435,16 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for LabReceiver {
                 if self.receiver.pairing.shared_secret().is_none() && request.url != "/pair-verify" {
                     self.report.lock().unwrap().setup_rejected += 1;
                     return RtspReceiverEventResult::new(Err(RtspError::Code(HttpStatus::Forbidden)));
+                }
+            }
+        }
+        if self.reject_modes {
+            if let RtspReceiverEvent::Request { request, .. } = &event {
+                if request.url == "/command" {
+                    if let Ok(Command::ModesChanged(_)) = Command::deserialize(request.payload.as_ref()) {
+                        self.report.lock().unwrap().modes_rejected += 1;
+                        return RtspReceiverEventResult::new(Err(RtspError::Code(HttpStatus::Conflict)));
+                    }
                 }
             }
         }
@@ -520,6 +540,7 @@ impl AirPlayReceiverSink for LabSink {
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
         info.manufacturer = self.identity.manufacturer.clone();
         info.model = self.identity.model.clone();
+        if let Some(formats) = &self.identity.audio_formats { info.audio_formats = formats.clone(); }
         info.right_hand_drive = self.identity.right_hand_drive.into();
         info.night_mode = Some(self.identity.night_mode.into());
         // 手机侧建视频流需要至少一个显示声明（catplay 自测试同款）。
@@ -596,13 +617,14 @@ impl AirPlayReceiverSink for LabSink {
         _latency: Duration,
         stream_type: StreamType,
         _audio_type: AudioType,
-        _audio_format: AudioFormat,
+        audio_format: AudioFormat,
         _pcm_format: AudioStreamBasicDescription,
         _duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
         {
             let mut r = self.report.lock().unwrap();
             r.audio.opens += 1;
+            r.audio.formats.push((stream_type, audio_format));
             r.audio.last_stream = Some(format!("{stream_type:?}"));
         }
         // Phase 2：真实收流——观测 player
@@ -718,7 +740,7 @@ impl AudioPlayer for LabAudioPlayer {
                         r.audio.bytes += pcm.len() * 2;
                         let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
                         match self.stream_type {
-                            StreamType::MainAudio => r.audio.main_peak = r.audio.main_peak.max(peak),
+                            StreamType::MainAudio | StreamType::MainHighAudio => r.audio.main_peak = r.audio.main_peak.max(peak),
                             StreamType::AltAudio => r.audio.alt_peak = r.audio.alt_peak.max(peak),
                             _ => {}
                         }

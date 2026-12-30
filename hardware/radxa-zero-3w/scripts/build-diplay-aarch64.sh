@@ -10,6 +10,11 @@ cp -r crates vendor Cargo.toml Cargo.lock .cargo "$build/"
 mkdir "$build/hardware"
 cp hardware/cross-aarch64.sh "$build/hardware/"
 patch --batch --forward -d "$build" -p1 < "$scripts/diplay-airplay.patch"
+patch --batch --forward -d "$build" -p1 < "$scripts/aac-rtp-buffer.patch"
+if [[ ${1:-} == --test-audio ]]; then
+    CARGO_TARGET_DIR="$root/target/diplay-link-test" cargo test --manifest-path "$build/Cargo.toml" -p airplay --test audio_replay -- --include-ignored
+    exit 0
+fi
 if [[ ${1:-} == --native-avc || ${1:-} == --a733-native-avc ]]; then
     # 仅台架实验构建使用板端 GStreamer，普通发布版仍无此依赖。
     patch --batch --forward -d "$build" -p1 < "$scripts/av-timing.patch"

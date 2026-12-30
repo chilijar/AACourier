@@ -1597,3 +1597,134 @@ SHA-256 为 `5564117aaed7c9347b1263c3412765026b01224d18d25b7181296e41122d01a9`�
 真正可用时置位（DMC 升频不空转）。手动 `h264` / `1440p` 对这类屏失效。补丁经独立
 副本逐字节验证应用结果，并用同接口的 GStreamer 桩在宿主机 `cargo check` 通过；真实
 `native-avc.rs` 本轮未改。普通构建不变，BMW 上车应部署转码构建。
+
+
+#### 2026-12-28：BMW 原生画幅通过，双路音频仍无声
+
+车主确认上次实车已实现完整 2732×794 画幅，音乐及导航播报仍无声。
+取回启动周期 `e12a5b0106e64cd8becab448cb504385` 的共享服务日志，确认主屏为
+3840×2160 HEVC 输入、有效 2732×794，板端持续输出 AVC。会话持续约 22 分钟，
+媒体 PCM 累计 126124032 个样本，导航 PCM 累计 3125248 个样本。
+MainAudio SETUP 为 48 kHz 立体声，AltAudio 为 48 kHz 单声道，后者仍提示未声明
+对应的 48 kHz PCM 能力。该会话未开启详细音频日志，无法据此确认 PCM 非静音、
+写环成功或车机已授予主音频资源。
+
+Zero 3W 主程序 SHA-256 仍为 `5564117aaed7c9347b1263c3412765026b01224d18d25b7181296e41122d01a9`。
+已在 `/etc/aacourier/aacourier.conf` 开启 `AAC_AUDIO_TRACE=1` 并重启共享服务，
+状态 active、NRestarts=0。原配置及权限记录备份在 `/var/backups/aac-audio-dec28/`。
+下次车机会话将记录 `/info` 音频能力、初始及变化后的归属、两路写环与丢弃计数。
+板上时间仍未同步，按启动 ID 对照日志。
+
+
+本轮上车前已确认 `AAC_AUDIO_TRACE=1` 写入持久 EnvironmentFile，当前共享服务进程
+已继承，且 `aacourier-shared` 开机启用。此开关同时覆盖 AA 音频焦点、START 配置索引、
+STOP，以及 CarPlay 音频能力、归属与写环计数。日志使用持久 journal，并在
+`/etc/systemd/journald.conf.d/60-aacourier-field.conf` 明确设置 `Storage=persistent`、
+`SyncIntervalSec=5s`，减少意外断电时末尾日志丢失。原 drop-in 是否存在的记录保存在
+`/var/backups/aac-audio-dec28/journald-field-state.json`。已执行 `journalctl --sync` 与 `sync`。
+此配置不采集 PCM 内容或逐包 UDP，单凭这些日志仍不能证明车机实际收到或播放音频。
+
+
+#### 2026-12-29：车主实测无声、下一首无效、Media 退出投影
+
+本轮实车反馈为显示正常、旋钮正常、无声音；下一首无反应，按 Media 后 CarPlay 退出。
+当前启动 ID `fc7a581f52e84f4c855e5ffd62256383` 只有蓝牙引导循环，未记录 AACourier
+车机会话。对应实车会话在前一启动 ID `b6baf3fbcaa4453093aabf6a4038e486`，
+持久日志已落盘并取回。
+
+该会话 41s 建立 BMW MGU-43，车机 `/info` 声明 MainHighAudio/Media 只支持
+AAC-LC 48 kHz stereo，AltAudio/Default 只支持 Opus 48 kHz mono。现代码仍为
+MainAudio/Media SETUP PCM 48 kHz stereo、AltAudio/Default SETUP PCM 48 kHz mono。
+AA 媒体峰值 250 事件/1.024M 样本，导航峰值 61 事件/124,928 样本；两路写环
+`unready_samples=0`、`overflow_samples=0`。这证明板端送入 CarPlay 发送环，不能证明
+BMW 接收、解码或混音。初始音频归属为 Accessory，媒体开始后本地状态转为 Controller。
+日志未见 BMW 对该变更的后续资源应答记录。
+
+本轮内 CarPlay Screen socket 曾关闭，随后会话重建。AA ch5 START config=0 持续，
+ch4 导航 START config=1 后收到 STOP，说明手机确实停止导航音频通道。用户按 Media
+后车机退出的时间点没有 HID 逐条追踪，无法判断是按键导致主动退出还是按键无效后
+车机自身关闭会话。当前会话的两次 CarPlay 建立也都因 `iAP2 Link(RetransmissionsExceeded)`
+结束，需将链路不稳定与按键现象一并考虑。
+
+本次已在持久配置中追加 `AAC_INPUT_TRACE=1` 并重启共享服务；下次实车会记录 HID
+报文长度、设备和解码事件，以便确认下一首及 Media 是否送达输入翻译层。
+
+
+#### 2026-12-30：实车复测，输入追踪已生效
+
+车主反馈表现未变。回工作室后取回上一启动
+`0240edb8deae4c1195fe0211060e778e` 的完整可读 journal，当前工作室启动为
+`f2182ff1c17f4ec88939602785103db3`。板上时钟仍落后，按启动 ID 和单调时间对照。
+本机日志位于 `~/tmp/aac-bmw-20261230/`，另提取 `field-service.log` 和
+`field-events.log` 方便核对。板上程序 SHA-256 仍为
+`5564117aaed7c9347b1263c3412765026b01224d18d25b7181296e41122d01a9`。
+当前服务环境确认继承 `AAC_AUDIO_TRACE=1` 和 `AAC_INPUT_TRACE=1`。
+
+- 45.026s 建立 BMW MGU-43 会话，继续使用原生 2732×794 画幅转码路径。
+  65.797s 收到 AA ch5 START config=0，65.819s 通告借用主音频。
+  108.238s 写环计数为 1000 个媒体事件、4,096,000 样本，未就绪和溢出均为零。
+  109.789s AA 接收侧心跳为 1036 个媒体事件、4,243,456 样本。
+  两者是不同统计位置及时间点，不能把后者当成已发送或车机已播放。
+- `/info` 仍仅在 MainHighAudio/Media 声明 AAC-LC 48 kHz stereo，
+  AltAudio/Default 声明 Opus 48 kHz mono。实际 SETUP 仍为
+  MainAudio/Media PCM 48 kHz stereo 和 AltAudio/Default PCM 48 kHz mono。
+  这两项选择没有对应的声明支持，需继续查格式及流类型匹配。
+  保存区间内导航事件与样本均为零，没有 ch4 START，不能用本轮验证导航播报。
+- 输入追踪保存了 38 个 HID 报告，对应 38 条已发送 AA ch3 的语义事件。
+  其中旋钮正向 18 条、反向 6 条，确认键 23 的按下/释放各 5 条，
+  右方向键 22 的按下/释放各 2 条。没有下一首 87 或媒体 65537 的发送记录。
+  两份 HID 描述符分别是触摸屏和旋钮/选择/返回/方向控制，未声明媒体换曲按键。
+  现有日志不能确认实车物理下一首或 Media 是否经其他控制消息到达。
+- 保存下来的整个启动周期截至 117.277s，末条仍为转码画面发送计数。
+  未记录会话关闭、Screen socket 关闭、`RetransmissionsExceeded` 或正常关机。
+  109.886s 车机请求过关键帧，随后仍继续发送画面。
+  因为缺少 Media 的明确事件和退出时刻，不能建立 Media 与拆链的因果关系，
+  也不能把上一轮重传超限直接套用到本轮。
+
+本轮只取证及更新记录，未改板端程序或配置。现有输入追踪记录 HID 设备、长度和
+解码数量，不保存报告原始字节；非 HID 控制消息的完整种类还依赖单独的
+`AAC_IAP_LINK_TRACE`，本轮未见其启用，后续补诊断需考虑这些观测缺口。
+
+
+#### 2026-12-30：按实车能力选择音频编码并修复控制拒绝后的退出
+
+车主明确确认物理 Media 按下后车机立即断开 CarPlay，作为后续复现步骤。
+本轮代码处理了两个已验证缺陷，Media 实车断开的内部原因仍待验证。
+
+- `audio_policy::Output` 按输出能力选择流类型、编码与声道，BMW 现在选择
+  MainHighAudio/Media AAC-LC 48 kHz stereo 和 AltAudio/Default Opus 48 kHz mono。
+  输入仍为 AA PCM，由 catplay 编码。旧实验室 PCM 能力保持优先。
+  能力表非空而没有可用输出时返回不支持，完全省略能力表的旧接收端保留 PCM 默认。
+- 新的 AAC 端到端测试暴露 catplay 编码器保守的 `maxOutBufBytes` 大于 RTP 可用空间，
+  导致编码器返回零消费、发送器报 Overflow 并关闭会话。新增
+  `scripts/aac-rtp-buffer.patch`，仅在独立兼容构建副本应用。编码先写复用的 FDK
+  暂存缓冲，再校验实际输出长度并拷入 RTP 载荷。vendor 原树保持原样。
+- 控制消息处理后的 modesChanged 遇到 HTTP 拒绝码时记录错误并保留会话。
+  真实传输错误仍结束会话。实验室回归使用 nowplaying: 请求后拒绝通告，确认
+  媒体快捷键及随后下一首事件都送达，泵持续运行。这是代码风险修复，尚不能证明
+  BMW 本轮确实发送了该请求或拒绝码。
+- 音频或输入追踪开启时也记录非 HID 的 AirPlay 控制命令及参数，HID 增补原始字节。
+  板端追加持久 `AAC_IAP_LINK_TRACE=1`，原音频、输入开关保留。
+
+`cargo test --workspace` 通过。`cargo clippy -p airplay --all-targets` 完成，有既存警告。
+`hardware/radxa-zero-3w/scripts/build-diplay-aarch64.sh --test-audio` 验证
+AAC-LC 与 Opus 两路真实 RTP 接收解码且峰值非零，SETUP 类型和编码逐项匹配。
+此测试依赖临时兼容补丁，普通全仓测试会明确忽略它，须单独运行上述命令。
+原生画幅构建仍使用 `--native-avc`。板上部署前旧程序和配置及服务状态保存于
+`/var/backups/aac-bmw-dec30/`，工作室检查服务 active、enabled、NRestarts=0，
+三项追踪环境变量生效，共享库依赖齐全。实车声音、下一首及 Media 断开待复测。
+
+本轮最终部署程序 SHA-256 为 `eb87383ee86d6adca7b29ce19c5eb1c99d7fbb88afd4af2ae019191e749d786e`。
+
+
+后续媒体协议工作待办（本轮尚未实现）
+
+- 将 AA 媒体元数据映射到 CarPlay Now Playing，包括播放状态、曲名与进度。
+- 打通 AA 音频焦点与 CarPlay 音频资源归属、播报压低和恢复，核查 BMW
+  物理下一首及 Media 的实际控制消息。Media 按下触发断开已由车主确认，内部原因待定位。
+- 跟踪 AA START 的实际音频配置，将采样率随事件传递；导航 16 kHz 到
+  CarPlay 48 kHz 需要重采样。当前输出选择仅覆盖 48 kHz，44.1 kHz 尚未适配。
+- 核查车机音频延迟声明、AA 时间戳与输出播放时间线，当前 SETUP 延迟固定 30 ms。
+- 补全通话状态与通话音频、行驶中 UI 限制等控制语义。
+
+提交前尝试的独立评审代理因配置模型不可用未能运行，本轮由主代理完成代码复核。

@@ -1,8 +1,9 @@
 //! # audio — Phase 2：AA 音频流 → CarPlay 音频流转发
 //!
-//! **零转码 PCM 直投**：本仓 SDR 的音频 sink 声明即 PCM（ch4 导航播报
+//! **PCM 输入，按车机能力编码输出**：本仓 SDR 的音频 sink 声明即 PCM（ch4 导航播报
 //! 16k/48k 单声道 / ch5 媒体音乐 48k 双声道）——AA App 因此直接发 PCM，
-//! 按车机输出声道数写入 PCM 环，声道不同时仅做复制或下混。
+//! 按车机输出声道数写入 PCM 环，声道不同时做复制或下混。
+//! catplay 根据协商的 PCM、AAC-LC 或 Opus 格式编码并发送。
 //!
 //! ```text
 //! aahost（ch4/ch5）                          AirPlay 手机角色
@@ -37,7 +38,7 @@ use catplay_carplay::{
 use tokio::sync::mpsc;
 
 use aahost::audio_pipeline::AudioEvent;
-use crate::audio_policy::Channels;
+use crate::audio_policy::{Channels, Output};
 
 /// 音频流延迟（RTSP SETUP 声明——语音导航要求低延迟，30ms 形态）。
 const AUDIO_LATENCY: Duration = Duration::from_millis(30);
@@ -172,11 +173,10 @@ struct AudioStream {
 impl AudioStream {
     async fn setup(
         transmitter: &AirPlayTransmitterProxyRef,
-        stream_type: StreamType,
+        output: Output,
         audio_type: AudioType,
-        channels: Channels,
     ) -> Result<Self, AudioError> {
-        let format = channels.format();
+        let Output { stream: stream_type, format, channels } = output;
         eprintln!("[audio] SETUP {stream_type:?}/{audio_type:?} {format:?}");
         let ring_slot: Arc<Mutex<Option<RecorderRing>>> = Arc::new(Mutex::new(None));
         let recorder = RelayRecorder { ring_slot: ring_slot.clone() };
@@ -218,31 +218,22 @@ impl AudioStream {
 pub struct AudioPump {
     media: Option<AudioStream>,
     capture: Option<(Arc<aahost::microphone::Microphone>, Instant, TeardownGuard<StreamType>)>,
-    media_channels: Channels,
+    media_output: Output,
     guidance: AudioStream,
     report: AudioReport,
 }
 
 impl AudioPump {
-    /// 按车机 `/info` 分别选择媒体和辅助音频的 48 kHz PCM 声道数。
+    /// 按车机 `/info` 选择媒体和辅助音频的流类型、48 kHz 编码与声道数。
     pub async fn start(transmitter: &AirPlayTransmitterProxyRef) -> Result<Self, AudioError> {
         let formats = &transmitter.info_cached().audio_formats;
-        let media_channels = Channels::select(formats, true);
-        let media = AudioStream::setup(
-            transmitter,
-            StreamType::MainAudio,
-            AudioType::Media,
-            media_channels,
-        )
-        .await?;
-        let guidance = AudioStream::setup(
-            transmitter,
-            StreamType::AltAudio,
-            AudioType::Default,
-            Channels::select(formats, false),
-        )
-        .await?;
-        Ok(Self { media: Some(media), capture: None, media_channels, guidance, report: AudioReport::default() })
+        let media_output = Output::select(formats, true)
+            .ok_or(AudioError::Setup(RtspError::NotSupported))?;
+        let guidance_output = Output::select(formats, false)
+            .ok_or(AudioError::Setup(RtspError::NotSupported))?;
+        let media = AudioStream::setup(transmitter, media_output, AudioType::Media).await?;
+        let guidance = AudioStream::setup(transmitter, guidance_output, AudioType::Default).await?;
+        Ok(Self { media: Some(media), capture: None, media_output, guidance, report: AudioReport::default() })
     }
 
     pub(crate) async fn update_capture(
@@ -293,7 +284,7 @@ impl AudioPump {
             source.ready(at, false);
         }
         if self.media.is_none() {
-            self.media = Some(AudioStream::setup(tx, StreamType::MainAudio, AudioType::Media, self.media_channels).await?);
+            self.media = Some(AudioStream::setup(tx, self.media_output, AudioType::Media).await?);
         }
         Ok(())
     }

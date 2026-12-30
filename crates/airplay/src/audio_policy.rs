@@ -1,4 +1,4 @@
-//! 按接收端声明匹配 PCM 输出；只在媒体播放期间临时借用主音频。
+//! 按接收端声明匹配输出编码和 PCM 输入声道；只在媒体播放期间临时借用主音频。
 use catplay_carplay::{
     modes::{
         EntityEnum, Resource, ResourceConstraint, ResourceID, ResourceManager,
@@ -22,47 +22,6 @@ impl Channels {
         }
     }
 
-    pub(crate) fn select(formats: &[AudioFormatStruct], media: bool) -> Self {
-        let (stream, kind, native, other) = if media {
-            (
-                StreamType::MainAudio,
-                AudioType::Media,
-                Self::Stereo,
-                Self::Mono,
-            )
-        } else {
-            (
-                StreamType::AltAudio,
-                AudioType::Default,
-                Self::Mono,
-                Self::Stereo,
-            )
-        };
-        // 同一用途可能拆成多条；有明确用途时不混用旧版通用能力。
-        for usage in [Some(kind), None, Some(AudioType::Compatibility)] {
-            let mut outputs = AudioFormat::empty();
-            for entry in formats {
-                if entry.stream_type == stream && entry.audio_type == usage {
-                    if let Some(mask) = entry.audio_output_formats {
-                        outputs |= mask;
-                    }
-                }
-            }
-            if outputs.is_empty() {
-                continue;
-            }
-            if outputs.contains(native.format()) {
-                return native;
-            }
-            if outputs.contains(other.format()) {
-                return other;
-            }
-            eprintln!("[audio] {stream:?}/{usage:?} 未声明可用的 48k PCM，沿用原配置");
-            break;
-        }
-        native
-    }
-
     pub(crate) fn convert(self, data: &[u8], media: bool) -> Vec<i16> {
         match (media, self) {
             (false, Self::Stereo) => data
@@ -79,6 +38,57 @@ impl Channels {
                 .collect(),
             _ => aahost::audio_pipeline::pcm_le_i16(data),
         }
+    }
+}
+
+/// 车机声明的输出流类型、线上编码及 PCM 输入声道。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Output {
+    pub(crate) stream: StreamType,
+    pub(crate) format: AudioFormat,
+    pub(crate) channels: Channels,
+}
+
+impl Output {
+    pub(crate) fn select(formats: &[AudioFormatStruct], media: bool) -> Option<Self> {
+        let kind = if media { AudioType::Media } else { AudioType::Default };
+        let streams: &[StreamType] = if media {
+            &[StreamType::MainAudio, StreamType::MainHighAudio]
+        } else {
+            &[StreamType::AltAudio]
+        };
+        for usage in [Some(kind), None, Some(AudioType::Compatibility)] {
+            for &stream in streams {
+                let outputs = formats.iter()
+                    .filter(|entry| entry.stream_type == stream && entry.audio_type == usage)
+                    .filter_map(|entry| entry.audio_output_formats)
+                    .fold(AudioFormat::empty(), |mask, next| mask | next);
+                let candidates = if media {
+                    [
+                        (AudioFormat::PCM_48000_STEREO, Channels::Stereo),
+                        (AudioFormat::AAC_LC_48000_STEREO, Channels::Stereo),
+                        (AudioFormat::PCM_48000_MONO, Channels::Mono),
+                        (AudioFormat::OPUS_48000_MONO, Channels::Mono),
+                    ]
+                } else {
+                    [
+                        (AudioFormat::PCM_48000_MONO, Channels::Mono),
+                        (AudioFormat::PCM_48000_STEREO, Channels::Stereo),
+                        (AudioFormat::OPUS_48000_MONO, Channels::Mono),
+                        (AudioFormat::AAC_LC_48000_STEREO, Channels::Stereo),
+                    ]
+                };
+                if let Some((format, channels)) = candidates.into_iter().find(|(f, _)| outputs.contains(*f)) {
+                    return Some(Self { stream, format, channels });
+                }
+            }
+        }
+        // 老接收端可能完全省略 audioFormats，保留其 PCM 互通方式。
+        if formats.is_empty() {
+            let channels = if media { Channels::Stereo } else { Channels::Mono };
+            return Some(Self { stream: streams[0], format: channels.format(), channels });
+        }
+        None
     }
 }
 
@@ -142,11 +152,11 @@ mod tests {
             audio_input_formats: Some(mono),
             audio_output_formats: Some(stereo),
         });
-        assert_eq!(Channels::select(&formats, false), Channels::Stereo);
-        assert_eq!(Channels::select(&formats, true), Channels::Stereo);
+        assert_eq!(Output::select(&formats, false).unwrap().channels, Channels::Stereo);
+        assert_eq!(Output::select(&formats, true), None);
         formats[1].audio_output_formats = Some(mono | stereo);
-        assert_eq!(Channels::select(&formats, false), Channels::Mono);
-        assert_eq!(Channels::select(&[], false), Channels::Mono);
+        assert_eq!(Output::select(&formats, false).unwrap().channels, Channels::Mono);
+        assert_eq!(Output::select(&[], false).unwrap().channels, Channels::Mono);
         assert_eq!(
             Channels::Stereo.convert(&[0, 128, 255, 127], false),
             [-32768, -32768, 32767, 32767]
@@ -155,6 +165,41 @@ mod tests {
             Channels::Mono.convert(&[0, 128, 0, 128, 255, 127, 255, 127], true),
             [-32768, 32767]
         );
+    }
+
+    #[test]
+    fn bmw_dec30_advertised_outputs_select_matching_stream_and_codec() {
+        // 实车 /info 的输出能力，禁止把 MainHighAudio 的 AAC 当作 MainAudio PCM。
+        let formats = [
+            AudioFormatStruct {
+                stream_type: StreamType::MainAudio,
+                audio_type: Some(AudioType::Default),
+                audio_input_formats: Some(AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO),
+                audio_output_formats: Some(AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO),
+            },
+            AudioFormatStruct {
+                stream_type: StreamType::MainHighAudio,
+                audio_type: Some(AudioType::Media),
+                audio_input_formats: None,
+                audio_output_formats: Some(AudioFormat::AAC_LC_48000_STEREO),
+            },
+            AudioFormatStruct {
+                stream_type: StreamType::AltAudio,
+                audio_type: Some(AudioType::Default),
+                audio_input_formats: None,
+                audio_output_formats: Some(AudioFormat::OPUS_48000_MONO),
+            },
+        ];
+        assert_eq!(Output::select(&formats, true), Some(Output {
+            stream: StreamType::MainHighAudio,
+            format: AudioFormat::AAC_LC_48000_STEREO,
+            channels: Channels::Stereo,
+        }));
+        assert_eq!(Output::select(&formats, false), Some(Output {
+            stream: StreamType::AltAudio,
+            format: AudioFormat::OPUS_48000_MONO,
+            channels: Channels::Mono,
+        }));
     }
 
     #[test]

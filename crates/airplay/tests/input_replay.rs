@@ -83,3 +83,35 @@ async fn car_input_reaches_phone_as_events() {
         media_report.tunnel
     );
 }
+
+/// 车机拒绝媒体界面请求后的 modesChanged，输入及投影会话仍应保持。
+#[tokio::test]
+async fn rejected_modes_after_media_request_preserve_session() {
+    use airplay::{labcar::CarIdentity, video::VideoRelayConfig};
+    let car = LabCar::spawn_full(LabMode::Lenient, HomekitStorageFile::memory(),
+        CarIdentity { reject_modes: true, ..Default::default() }, CarTunnelMode::Live).unwrap();
+    let session = airplay::client::connect(car.addr(), HomekitStorageFile::memory(), TIMEOUT).await.unwrap();
+    let (ltx, lrx) = tokio::sync::mpsc::channel(1);
+    let (vtx, vrx) = tokio::sync::mpsc::channel(1);
+    let (itx, irx) = std::sync::mpsc::channel();
+    let pump = tokio::spawn(async move {
+        tunnel::run_full(&session, lrx, Some((vrx, VideoRelayConfig::default())), Some(itx), None, TIMEOUT, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    car.input_injector().request_ui_url("nowplaying:");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    car.input_injector().send_key(0xB5);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let events: Vec<_> = irx.try_iter().collect();
+    assert_eq!(events, vec![
+        InputEvent::Key { keycode: 65537, down: true },
+        InputEvent::Key { keycode: 65537, down: false },
+        InputEvent::Key { keycode: 87, down: true },
+        InputEvent::Key { keycode: 87, down: false },
+    ]);
+    assert_eq!(car.report().modes_rejected, 1);
+    assert!(!pump.is_finished(), "control rejection terminated session");
+    drop(vtx);
+    drop(ltx);
+    pump.await.unwrap().unwrap();
+}
